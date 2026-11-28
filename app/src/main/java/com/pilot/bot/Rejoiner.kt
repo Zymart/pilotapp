@@ -1,10 +1,17 @@
 package com.pilot.bot
 
 import android.content.Context
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -13,6 +20,7 @@ data class FamousGame(val name: String, val placeId: String)
 data class CloneSlot(
     val pkg: String,
     @Volatile var username: String = "",
+    @Volatile var userId: Long = 0L,
     @Volatile var status: String = "EMPTY", // ACTIVE, FROZEN, NO_DELTA_KEY, LOGGED_OUT, PAUSED, REVOKED, EMPTY, COOLDOWN
     @Volatile var placeId: String = "",
     @Volatile var jobId: String = "",
@@ -40,9 +48,9 @@ data class RejoinConfig(
     val nousigiKeyPath: String = "",
     val autoGetDeltaKey: Boolean = false,
     val deltaPlatoUrl: String = "",
-    val startupGraceSec: Int = 210,
-    val pingTimeoutSec: Int = 180,
-    val staggerDelaySec: Int = 14
+    val startupGraceSec: Int = 90,
+    val pingTimeoutSec: Int = 75,
+    val staggerDelaySec: Int = 4
 )
 
 object Rejoiner {
@@ -59,11 +67,18 @@ object Rejoiner {
     )
 
     val slots = ConcurrentHashMap<String, CloneSlot>()
+    private val userIdCache = ConcurrentHashMap<String, Long>()
     private val running = AtomicBoolean(false)
     private val forceStopped = AtomicBoolean(false)
     private val sessionGeneration = AtomicLong(0L)
+    private val launchGeneration = AtomicLong(0L)
     private val launchExec = Executors.newSingleThreadExecutor()
     private var watchdogThread: Thread? = null
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .build()
 
     @Volatile private var vipIndex = 0
     @Volatile private var screenshot3dHoldUntilMs = 0L
@@ -87,9 +102,9 @@ object Rejoiner {
             nousigiKeyPath = p.getString("rj_nousigi_key_path", "").orEmpty(),
             autoGetDeltaKey = p.getBoolean("rj_auto_delta", false),
             deltaPlatoUrl = p.getString("rj_delta_url", "").orEmpty(),
-            startupGraceSec = p.getInt("rj_startup_grace", 210).coerceAtLeast(180),
-            pingTimeoutSec = p.getInt("rj_ping_timeout", 180).coerceAtLeast(150),
-            staggerDelaySec = p.getInt("rj_stagger_sec", 14).coerceAtLeast(10)
+            startupGraceSec = p.getInt("rj_startup_grace", 90).coerceIn(60, 240),
+            pingTimeoutSec = p.getInt("rj_ping_timeout", 75).coerceIn(45, 240),
+            staggerDelaySec = p.getInt("rj_stagger_sec", 4).coerceIn(2, 15)
         )
     }
 
@@ -121,7 +136,7 @@ object Rejoiner {
         val end = System.currentTimeMillis() + ms
         while (System.currentTimeMillis() < end) {
             if (!isBotActive(gen)) return false
-            val step = (end - System.currentTimeMillis()).coerceIn(1L, 500L)
+            val step = (end - System.currentTimeMillis()).coerceIn(1L, 350L)
             try {
                 Thread.sleep(step)
             } catch (_: InterruptedException) {
@@ -131,11 +146,90 @@ object Rejoiner {
         return isBotActive(gen)
     }
 
+    private fun sleepWhileLaunchActive(ms: Long, expectedLaunchGen: Long): Boolean {
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) {
+            if (forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return false
+            val step = (end - System.currentTimeMillis()).coerceIn(1L, 250L)
+            try {
+                Thread.sleep(step)
+            } catch (_: InterruptedException) {
+                return false
+            }
+        }
+        return !forceStopped.get() && launchGeneration.get() == expectedLaunchGen
+    }
+
     fun discoverClones(): List<CloneSlot> {
         val pkgs = SuShell.execLines("pm list packages | grep 'com.roblox.clien' | sed 's/package://' | sort")
             .filter { it.startsWith("com.roblox.clien") }
         pkgs.forEach { pkg -> slots.putIfAbsent(pkg, CloneSlot(pkg)) }
         return pkgs.mapNotNull { slots[it] }
+    }
+
+    /** Force-stops every installed Roblox clone in one fast batched root command. */
+    fun killAllRobloxInstances(): Int {
+        val all = discoverClones()
+        if (all.isEmpty()) return 0
+        val cmd = all.joinToString("; ") { "am force-stop ${it.pkg}" }
+        SuShell.exec(cmd)
+        return all.size
+    }
+
+    /** Resolves Roblox numeric userId from username (cached in memory). */
+    private fun resolveUserId(username: String): Long {
+        if (username.isBlank()) return 0L
+        userIdCache[username.lowercase()]?.let { return it }
+        return runCatching {
+            val payload = JSONObject()
+                .put("usernames", JSONArray().put(username))
+                .put("excludeBannedUsers", false)
+                .toString()
+                .toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url("https://users.roblox.com/v1/usernames/users")
+                .post(payload)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use 0L
+                val data = JSONObject(resp.body?.string().orEmpty()).optJSONArray("data")
+                val id = data?.optJSONObject(0)?.optLong("id", 0L) ?: 0L
+                if (id > 0L) userIdCache[username.lowercase()] = id
+                id
+            }
+        }.getOrDefault(0L)
+    }
+
+    /**
+     * Checks Roblox Presence API directly without needing Delta's Lua /ping.
+     * Returns: 2 = In-Game, 1 = Online (Website/Lobby), 0 = Offline, -1 = API error/unknown.
+     */
+    private fun checkRobloxPresence(slot: CloneSlot): Int {
+        if (slot.username.isBlank()) return -1
+        if (slot.userId <= 0L) {
+            slot.userId = resolveUserId(slot.username)
+        }
+        if (slot.userId <= 0L) return -1
+
+        return runCatching {
+            val payload = JSONObject()
+                .put("userIds", JSONArray().put(slot.userId))
+                .toString()
+                .toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url("https://presence.roblox.com/v1/presence/users")
+                .post(payload)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use -1
+                val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("userPresences")
+                val obj = arr?.optJSONObject(0) ?: return@use -1
+                val pType = obj.optInt("userPresenceType", -1)
+                val place = obj.optLong("placeId", 0L)
+                if (place > 0L) slot.placeId = place.toString()
+                pType
+            }
+        }.getOrDefault(-1)
     }
 
     fun forceRescanSlot(ctx: Context, pkg: String): CloneSlot {
@@ -219,7 +313,7 @@ object Rejoiner {
         }
         deployBridgeLua(ctx, loadConfig(ctx))
         SuShell.exec("am force-stop $pkg")
-        runCatching { Thread.sleep(1000) }
+        runCatching { Thread.sleep(450) }
         val uri = "roblox://experiences/start?placeId=$placeId"
         SuShell.exec("am start -p $pkg -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1")
         slots[pkg]?.apply {
@@ -276,9 +370,9 @@ object Rejoiner {
 
     fun onBridgeTeleport(user: String) {
         val slot = slots.values.firstOrNull { it.username.equals(user, ignoreCase = true) } ?: return
-        slot.teleportGraceUntilMs = System.currentTimeMillis() + 65_000L
+        slot.teleportGraceUntilMs = System.currentTimeMillis() + 55_000L
         slot.gameState = "Teleporting"
-        PilotCore.log("[REJOINER] $user teleporting — granted 65s freeze grace window")
+        PilotCore.log("[REJOINER] $user teleporting — granted 55s freeze grace window")
     }
 
     fun hold3dRenderForScreenshot(ms: Long = 6000L) {
@@ -320,7 +414,7 @@ object Rejoiner {
             code == "267" -> {
                 PilotCore.onAlert?.invoke(
                     "⚠️ Game/Script Kick (Error 267)",
-                    "**$user** kicked: `$msg`. Rejoining after 8s..."
+                    "**$user** kicked: `$msg`. Rejoining now..."
                 )
                 queueStaggeredLaunch(ctx, slot, "Error 267 kick")
             }
@@ -357,6 +451,10 @@ object Rejoiner {
         return s
     }
 
+    /**
+     * Starts Auto-Rejoiner: always kills ALL running Roblox instances and immediately relaunches
+     * all active logged-in clones fresh, then monitors them every 5 seconds.
+     */
     fun start(ctx: Context) {
         val cfg = loadConfig(ctx)
         if (!cfg.enabled) {
@@ -369,24 +467,25 @@ object Rejoiner {
 
         deployBridgeLua(ctx, cfg)
         restorePausedState(ctx)
-        PilotCore.scanRbx(ctx)
-        discoverClones()
 
         watchdogThread = Thread {
-            PilotCore.log("[REJOINER] Watchdog started (gen=$gen, ${slots.size} clones found)")
+            PilotCore.log("[REJOINER] Watchdog started (gen=$gen) — killing all clones & launching fresh")
+            runCatching { killAllAndStaggeredRejoin(ctx, reason = "Auto-Rejoiner started") }
+
             var cycle = 0
             while (running.get() && isBotActive(gen)) {
+                if (!sleepWhileActive(5_000L, gen)) break
                 runCatching { tickWatchdog(ctx, cycle++, gen) }
-                if (!sleepWhileActive(10_000L, gen)) break
             }
             PilotCore.log("[REJOINER] Watchdog exited cleanly (gen=$gen)")
         }.apply { isDaemon = true; start() }
     }
 
-    /** Hard stop: immediately invalidates all queued launches, key watcher, and watchdog thread. */
+    /** Hard stop: immediately cancels all queued launches, key watcher, and watchdog thread. */
     fun stop() {
         forceStopped.set(true)
         sessionGeneration.incrementAndGet()
+        launchGeneration.incrementAndGet()
         running.set(false)
         KeyAutomator.cancel()
         watchdogThread?.interrupt()
@@ -412,7 +511,7 @@ object Rejoiner {
     private fun isProcessActivelyRunningCpu(pid: String, gen: Long): Boolean {
         val t1 = readProcessCpuTicks(pid)
         if (t1 < 0L) return false
-        if (!sleepWhileActive(4500L, gen)) return true
+        if (!sleepWhileActive(3500L, gen)) return true
         val t2 = readProcessCpuTicks(pid)
         if (t2 < 0L) return false
         return (t2 - t1) > 0L
@@ -426,11 +525,11 @@ object Rejoiner {
         val list = discoverClones()
         val now = System.currentTimeMillis()
 
-        if (cycle > 0 && cycle % 12 == 0) {
+        if (cycle > 0 && cycle % 24 == 0) {
             val bridgeExists = SuShell.exec("[ -f /storage/emulated/0/Delta/Autoexecute/pilot_bridge.lua ] && echo OK").trim()
             if (bridgeExists != "OK") deployBridgeLua(ctx, cfg)
         }
-        if (cycle > 0 && (cycle % 180 == 0 || getFreeRamMb() < 320)) {
+        if (cycle > 0 && (cycle % 360 == 0 || getFreeRamMb() < 300)) {
             list.forEach { SuShell.exec("rm -rf /data/data/${it.pkg}/files/logs/* /data/data/${it.pkg}/cache/* 2>/dev/null") }
             KeyAutomator.cleanBakFiles()
         }
@@ -456,24 +555,39 @@ object Rejoiner {
                 continue
             }
 
-            if (slot.username.isNotBlank() && cycle % 30 == 0) {
+            if (slot.username.isNotBlank() && cycle % 60 == 0) {
                 SessionVault.snapshot(ctx, slot.pkg, slot.username)
             }
 
             val pid = SuShell.exec("pidof ${slot.pkg}").trim().split(Regex("\\s+")).firstOrNull().orEmpty()
             if (pid.isBlank()) {
-                val backoffMs = (30_000L + (slot.consecutiveFails.coerceAtMost(4) * 15_000L))
+                val backoffMs = (8_000L + (slot.consecutiveFails.coerceAtMost(3) * 4_000L))
                 if (now - slot.lastLaunchMs > backoffMs) {
                     slot.status = "OFFLINE"
                     slot.gameState = "Offline"
+                    slot.lastLaunchMs = now
                     queueStaggeredLaunch(ctx, slot, "Process closed", gen)
                 }
                 continue
             }
 
+            val sinceLaunch = now - slot.lastLaunchMs
+
+            // Fast Minimized / Closed-to-Icon Check: if the clone window vanished (minimized to bubble or closed via X), rejoin fast!
+            if (sinceLaunch > 12_000L) {
+                val winBounds = PilotCore.findOuterWindowBounds(slot.pkg)
+                if (winBounds == null) {
+                    slot.status = "OFFLINE"
+                    slot.gameState = "Minimized / Icon"
+                    slot.lastLaunchMs = now
+                    PilotCore.log("[REJOINER] ${slot.pkg} (${slot.username}) minimized/closed to icon -> fast rejoining")
+                    queueStaggeredLaunch(ctx, slot, "Minimized / Closed to icon", gen)
+                    continue
+                }
+            }
+
             if (now < slot.teleportGraceUntilMs || now < slot.lagGraceUntilMs) continue
 
-            val sinceLaunch = now - slot.lastLaunchMs
             val isBootingScript = (slot.lastPingMs == 0L)
             val requiredGraceMs = if (isBootingScript) {
                 cfg.startupGraceSec * 1000L
@@ -494,48 +608,70 @@ object Rejoiner {
                     continue
                 }
 
-                if (isProcessActivelyRunningCpu(pid, gen)) {
+                // Lag-Proof Layer 1: Check Roblox Presence API directly (works even if Delta failed to execute /ping!)
+                val presence = checkRobloxPresence(slot)
+                if (presence == 2) {
+                    slot.status = "ACTIVE"
+                    slot.gameState = "In-Game (Presence OK)"
                     slot.lagGraceUntilMs = System.currentTimeMillis() + 60_000L
-                    slot.gameState = "Script Lag (Grace +60s)"
-                    PilotCore.log("[REJOINER] ${slot.pkg} (${slot.username}) lagging while executing script — extending grace 60s")
+                    slot.consecutiveFails = 0
+                    PilotCore.log("[REJOINER] ${slot.pkg} (${slot.username}) confirmed IN-GAME via Roblox Presence API (skipping rejoin)")
+                    continue
+                }
+
+                // Lag-Proof Layer 2: If Presence API failed/unknown (-1), check if process is actively burning CPU ticks
+                if (presence == -1 && isProcessActivelyRunningCpu(pid, gen)) {
+                    slot.lagGraceUntilMs = System.currentTimeMillis() + 45_000L
+                    slot.gameState = "Script Lag (Grace +45s)"
+                    PilotCore.log("[REJOINER] ${slot.pkg} (${slot.username}) lagging while executing script — extending grace 45s")
                     continue
                 }
 
                 slot.consecutiveFails += 1
                 slot.status = "FROZEN"
-                slot.gameState = "Frozen"
-                PilotCore.log("[REJOINER] ${slot.pkg} (${slot.username}) deadlocked (0 CPU ticks + no ping) -> restarting")
-                queueStaggeredLaunch(ctx, slot, "Frozen / deadlocked", gen)
+                slot.gameState = if (presence == 0 || presence == 1) "Not In-Game" else "Frozen"
+                slot.lastLaunchMs = now
+                PilotCore.log("[REJOINER] ${slot.pkg} (${slot.username}) not in-game/deadlocked (presence=$presence) -> restarting")
+                queueStaggeredLaunch(ctx, slot, "Not in-game / frozen", gen)
             }
         }
     }
 
     private fun isDeltaKeyMissingOnScreen(): Boolean {
-        SuShell.exec("uiautomator dump --compressed /sdcard/pilot_ui.xml >/dev/null 2>&1")
+        SuShell.exec("timeout 3 uiautomator dump --compressed /sdcard/pilot_ui.xml >/dev/null 2>&1")
         val xml = SuShell.exec("cat /sdcard/pilot_ui.xml 2>/dev/null").lowercase()
         return xml.contains("receive key") || xml.contains("enter key") || xml.contains("delta key")
     }
 
-    fun queueStaggeredLaunch(ctx: Context, slot: CloneSlot, reason: String, expectedGen: Long = sessionGeneration.get()) {
+    fun queueStaggeredLaunch(
+        ctx: Context,
+        slot: CloneSlot,
+        reason: String,
+        expectedGen: Long = sessionGeneration.get(),
+        expectedLaunchGen: Long = launchGeneration.get(),
+        alreadyKilled: Boolean = false
+    ) {
+        forceStopped.set(false)
+        slot.lastLaunchMs = System.currentTimeMillis()
         launchExec.execute {
-            if (!isBotActive(expectedGen)) return@execute
+            if (forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return@execute
+            if (running.get() && expectedGen != sessionGeneration.get()) return@execute
             if (slot.paused || !hasLoggedInAccount(ctx, slot.pkg)) {
                 PilotCore.log("[REJOINER] Skipped ${slot.pkg} ($reason — Logged Out / Empty / Paused)")
                 return@execute
             }
 
-            var ramChecks = 0
-            while (getFreeRamMb() < 280 && ramChecks < 4) {
-                if (!sleepWhileActive(3000L, expectedGen)) return@execute
-                ramChecks++
+            if (getFreeRamMb() < 220) {
+                if (!sleepWhileLaunchActive(1500L, expectedLaunchGen)) return@execute
             }
 
-            if (!isBotActive(expectedGen)) return@execute
             val cfg = loadConfig(ctx)
-            val launchStart = System.currentTimeMillis()
-            PilotCore.log("[REJOINER] Launching ${slot.pkg} (${slot.username}) ($reason)")
-            SuShell.exec("am force-stop ${slot.pkg}")
-            if (!sleepWhileActive(1200L, expectedGen)) return@execute
+            PilotCore.log("[REJOINER] Fast-launching ${slot.pkg} (${slot.username}) ($reason)")
+
+            if (!alreadyKilled) {
+                SuShell.exec("am force-stop ${slot.pkg}")
+                if (!sleepWhileLaunchActive(350L, expectedLaunchGen)) return@execute
+            }
 
             val deepLink = buildLaunchUri(cfg, slot)
             if (deepLink.isNotBlank()) {
@@ -548,23 +684,38 @@ object Rejoiner {
             slot.lagGraceUntilMs = 0L
             slot.gameState = "Loading Scripts"
 
-            val minDelayMs = (cfg.staggerDelaySec.coerceIn(10, 30)) * 1000L
-            if (!sleepWhileActive(minDelayMs, expectedGen)) return@execute
-            val extraDeadline = launchStart + 32_000L
-            while (System.currentTimeMillis() < extraDeadline && slot.lastPingMs < launchStart) {
-                if (!sleepWhileActive(1500L, expectedGen)) return@execute
-            }
+            val staggerMs = (cfg.staggerDelaySec.coerceIn(2, 15)) * 1000L
+            sleepWhileLaunchActive(staggerMs, expectedLaunchGen)
         }
     }
 
+    /**
+     * Always kills ALL Roblox instances in one batched command, cancels any stale launch queue,
+     * and rapidly relaunches all eligible logged-in clones.
+     */
     fun killAllAndStaggeredRejoin(ctx: Context, reason: String = "Manual rejoin") {
         KeyAutomator.cancel()
+        forceStopped.set(false)
         val gen = sessionGeneration.get()
+        val lGen = launchGeneration.incrementAndGet()
+
+        deployBridgeLua(ctx, loadConfig(ctx))
+        val killedCount = killAllRobloxInstances()
         PilotCore.scanRbx(ctx)
         val eligible = discoverClones().filter { !it.paused && hasLoggedInAccount(ctx, it.pkg) }
-        PilotCore.log("[REJOINER] Rejoining ${eligible.size} active clone(s) ($reason)...")
-        eligible.forEach { SuShell.exec("am force-stop ${it.pkg}") }
-        eligible.forEach { queueStaggeredLaunch(ctx, it, reason, gen) }
+
+        PilotCore.log("[REJOINER] Killed $killedCount Roblox instance(s) -> fast-launching ${eligible.size} active clone(s) ($reason)")
+        if (eligible.isEmpty()) return
+
+        if (!sleepWhileLaunchActive(500L, lGen)) return
+        val now = System.currentTimeMillis()
+        eligible.forEach { slot ->
+            slot.lastLaunchMs = now
+            slot.lastPingMs = 0L
+            slot.lagGraceUntilMs = 0L
+            slot.gameState = "Queued"
+            queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = true)
+        }
     }
 
     private fun buildLaunchUri(cfg: RejoinConfig, slot: CloneSlot): String {
