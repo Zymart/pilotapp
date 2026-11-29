@@ -283,6 +283,12 @@ object PilotCore {
 
     fun getLogs(): List<String> = logLines.toList()
 
+    fun clearLogs() {
+        logLines.clear()
+        logs = ""
+        onLog?.invoke()
+    }
+
     fun prefs(c: Context): SharedPreferences =
         c.applicationContext.getSharedPreferences("pilot_cfg", Context.MODE_PRIVATE)
 
@@ -2038,7 +2044,7 @@ class DiscordBot(private val ctx: Context) {
                     if (targetCloud.isEmpty()) {
                         val won = postSingleCoordinatorEmbed(
                             ch, msgId, "🔑 Chrome Key Helper Started",
-                            "Started Delta key helper on **$cl** (portrait-locked + safe Ctrl+W ad bypass)...",
+                            "Started Delta key helper on **$cl** (0s ad-bait -> 6s PlatoRelay + LootLabs task solver)...",
                             COLOR_PURPLE, null
                         )
                         if (!won) return@execute
