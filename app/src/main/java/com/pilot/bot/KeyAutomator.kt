@@ -27,13 +27,14 @@ data class KeyInspectReport(
 
 /**
  * In-Browser DOM Key Automator:
- * - Launches Chrome with local DevTools (127.0.0.1:9222) so we operate INSIDE the page DOM
- *   via Runtime.evaluate (keeping real Discord/Linkvertise logins & Cloudflare clearance).
- * - Closes ad/redirect tabs directly via CDP /json/close/<id> with zero ad-baiting.
- * - Targets the 2nd Roblox clone (Rejoiner.pickBestTestClone) for Delta Baseplate 'Receive Key'.
+ * - Targets Classic Baseplate (Place ID 1818) on the 2nd Roblox clone (Rejoiner.pickBestTestClone)
+ *   to tap Delta's 'Receive Key' button.
+ * - Detects expired/invalid auth.platorelay.com links automatically, clears the stale URL,
+ *   and re-fetches a fresh link from the 2nd Roblox clone.
+ * - Operates INSIDE Chrome's page DOM via CDP Runtime.evaluate (127.0.0.1:9222) with zero ad-baiting.
  */
 object KeyAutomator {
-    const val BASEPLATE_PLACE_ID = "4483381587"
+    const val BASEPLATE_PLACE_ID = "1818" // Official Roblox Classic Baseplate
     private const val CDP_BASE = "http://127.0.0.1:9222"
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -53,6 +54,12 @@ object KeyAutomator {
         "doubleclick", "googlesyndication", "popads", "popcash", "propellerads",
         "adsterra", "exoclick", "clickadu", "hilltopads", "monetag", "trafficjunky",
         "admaven", "juicyads", "richpush", "onclickalgo", "acscdn", "bet365", "1xbet"
+    )
+
+    private val EXPIRED_LINK_KEYWORDS = listOf(
+        "link expired", "has expired", "token expired", "session expired",
+        "invalid link", "invalid token", "invalid session", "session not found",
+        "no longer valid", "request a new", "generate a new", "link is invalid"
     )
 
     private data class UiNode(
@@ -99,7 +106,6 @@ object KeyAutomator {
         return !cancelFlag.get() && runGeneration.get() == gen
     }
 
-    /** Ensures Chrome is running with local DevTools debugging enabled on 127.0.0.1:9222. */
     private fun ensureChromeWithCdp(url: String) {
         PilotCore.enableSystemAdBlocker()
         val clean = url.trim()
@@ -127,7 +133,6 @@ object KeyAutomator {
         ensureChromeWithCdp(url)
     }
 
-    /** Evaluates JavaScript directly inside a Chrome tab via Chrome DevTools WebSocket. */
     private fun evalJsInTab(wsUrl: String, jsCode: String): String {
         if (wsUrl.isBlank()) return ""
         var resultStr = ""
@@ -304,7 +309,7 @@ object KeyAutomator {
             KeyInspectReport(
                 title = "⚠️ Delta Key Not Cached",
                 summary = "No cached Delta key file found on disk (Delta verifies key in-memory on game launch).",
-                details = "Use **⏳ DELTA KEY** in the app (targets **2nd Roblox instance** on Baseplate) to renew automatically.",
+                details = "Use **⏳ DELTA KEY** in the app (targets **2nd Roblox instance** on Classic Baseplate `1818`) to renew automatically.",
                 keyFound = "None",
                 isHealthy = false
             )
@@ -350,7 +355,60 @@ object KeyAutomator {
         return updateNousigiKeyEverywhere(ctx, clean)
     }
 
-    // --- Delta Key Renewal (2nd Roblox Instance -> Baseplate -> Receive Key -> In-Browser DOM Solver) ---
+    // --- Delta Key Renewal (2nd Roblox Instance -> Classic Baseplate 1818 -> Receive Key -> In-Browser DOM Solver) ---
+
+    /**
+     * Launches the 2nd Roblox clone directly into Classic Baseplate (Place ID 1818)
+     * and taps Delta's 'Receive Key' button to copy a fresh PlatoRelay URL.
+     */
+    private fun fetchFreshDeltaUrlFromSecondClone(ctx: Context, gen: Long): String {
+        val clone = Rejoiner.pickBestTestClone(ctx)
+        if (clone == null) {
+            liveStatus = "IDLE (NO LOGGED-IN CLONE)"
+            PilotCore.log("[DELTA-KEY] No logged-in Roblox clone available")
+            return ""
+        }
+
+        val slotLabel = clone.pkg.removePrefix("com.roblox.")
+        liveStatus = "DELTA KEY: JOINING BASEPLATE ($slotLabel)"
+        PilotCore.log("[DELTA-KEY] Launching 2nd instance ($slotLabel / ${clone.username}) into Classic Baseplate ($BASEPLATE_PLACE_ID)...")
+
+        Rejoiner.deployBridgeLua(ctx, Rejoiner.loadConfig(ctx))
+        SuShell.exec("am force-stop ${clone.pkg}")
+        if (!sleepSafe(400L, gen)) return ""
+
+        // Use direct roblox://placeId=1818 URI so cloned APKs join Classic Baseplate (1818) directly
+        SuShell.exec("am start -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1")
+        clone.lastLaunchMs = System.currentTimeMillis()
+        clone.lastPingMs = 0L
+        clone.launchPending = false
+        clone.reportedOnline = false
+
+        val searchDeadline = System.currentTimeMillis() + 40_000L
+        while (System.currentTimeMillis() < searchDeadline) {
+            if (!sleepSafe(2500L, gen)) return ""
+            SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+            val nodes = dumpAndParseUi()
+            val receiveBtn = nodes.firstOrNull { n ->
+                val l = n.label.lowercase()
+                n.enabled && (l.contains("receive key") || l.contains("get key") || l.contains("copy key link"))
+            }
+            if (receiveBtn != null) {
+                liveStatus = "DELTA KEY: TAPPING RECEIVE KEY"
+                PilotCore.log("[DELTA-KEY] Tapping '${receiveBtn.label}' on $slotLabel...")
+                SuShell.exec("input tap ${receiveBtn.cx} ${receiveBtn.cy}")
+                if (!sleepSafe(1500L, gen)) return ""
+                val clip = readClipboard(ctx)
+                if (clip.startsWith("http", true)) {
+                    val cfg = Rejoiner.loadConfig(ctx)
+                    Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clip))
+                    PilotCore.log("[DELTA-KEY] Caught fresh key URL: $clip")
+                    return clip
+                }
+            }
+        }
+        return ""
+    }
 
     fun startDeltaRenewal(ctx: Context, explicitUrl: String = "") {
         PilotCore.enableSystemAdBlocker()
@@ -364,46 +422,28 @@ object KeyAutomator {
                 var targetUrl = explicitUrl.trim().ifEmpty { Rejoiner.loadConfig(ctx).deltaPlatoUrl }
 
                 if (targetUrl.isEmpty()) {
-                    val clone = Rejoiner.pickBestTestClone(ctx)
-                    if (clone == null) {
-                        liveStatus = "IDLE (NO LOGGED-IN CLONE)"
-                        PilotCore.log("[DELTA-KEY] No logged-in Roblox clone available")
-                        return@Thread
-                    }
-
-                    val slotLabel = clone.pkg.removePrefix("com.roblox.")
-                    liveStatus = "DELTA KEY: LAUNCHING $slotLabel"
-                    PilotCore.log("[DELTA-KEY] Opening 2nd instance ($slotLabel / ${clone.username}) on Baseplate ($BASEPLATE_PLACE_ID)...")
-                    Rejoiner.launchSingleCloneToPlace(ctx, clone.pkg, BASEPLATE_PLACE_ID)
-
-                    val searchDeadline = System.currentTimeMillis() + 35_000L
-                    while (System.currentTimeMillis() < searchDeadline) {
-                        if (!sleepSafe(2500L, gen)) return@Thread
-                        SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-                        val nodes = dumpAndParseUi()
-                        val receiveBtn = nodes.firstOrNull { n ->
-                            val l = n.label.lowercase()
-                            n.enabled && (l.contains("receive key") || l.contains("get key") || l.contains("copy key link"))
-                        }
-                        if (receiveBtn != null) {
-                            liveStatus = "DELTA KEY: TAPPING RECEIVE KEY"
-                            PilotCore.log("[DELTA-KEY] Tapping '${receiveBtn.label}' on $slotLabel...")
-                            SuShell.exec("input tap ${receiveBtn.cx} ${receiveBtn.cy}")
-                            if (!sleepSafe(1500L, gen)) return@Thread
-                            val clip = readClipboard(ctx)
-                            if (clip.startsWith("http", true)) {
-                                targetUrl = clip
-                                val cfg = Rejoiner.loadConfig(ctx)
-                                Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clip))
-                                PilotCore.log("[DELTA-KEY] Caught key URL: $clip")
-                            }
-                            break
-                        }
-                    }
+                    targetUrl = fetchFreshDeltaUrlFromSecondClone(ctx, gen)
+                    if (cancelFlag.get() || runGeneration.get() != gen) return@Thread
                 }
 
                 ensureChromeWithCdp(targetUrl)
-                solvePortalInsideBrowser(ctx, gen, isNousigiPool = false)
+                val outcome = solvePortalInsideBrowser(ctx, gen, isNousigiPool = false)
+
+                // If the PlatoRelay link was expired/invalid, clear it and automatically get a fresh link from the 2nd Roblox clone
+                if (outcome == PortalOutcome.EXPIRED_LINK && !cancelFlag.get() && runGeneration.get() == gen) {
+                    PilotCore.log("[DELTA-KEY] PlatoRelay link is EXPIRED/INVALID — clearing saved URL & fetching fresh link from 2nd clone...")
+                    liveStatus = "EXPIRED LINK -> RE-FETCHING FROM 2ND CLONE"
+                    val cfg = Rejoiner.loadConfig(ctx)
+                    Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = ""))
+
+                    val freshUrl = fetchFreshDeltaUrlFromSecondClone(ctx, gen)
+                    if (freshUrl.isNotEmpty() && !cancelFlag.get() && runGeneration.get() == gen) {
+                        ensureChromeWithCdp(freshUrl)
+                        solvePortalInsideBrowser(ctx, gen, isNousigiPool = false)
+                    } else if (!cancelFlag.get()) {
+                        PilotCore.onAlert?.invoke("⚠️ Delta Link Expired", "Your PlatoRelay link expired. Open the 2nd Roblox clone on Baseplate (`1818`) and tap **Receive Key**.")
+                    }
+                }
             } finally {
                 if (runGeneration.get() == gen) {
                     running.set(false)
@@ -433,24 +473,33 @@ object KeyAutomator {
         }.apply { isDaemon = true; start() }
     }
 
-    /**
-     * Operates INSIDE Chrome's page DOM via CDP Runtime.evaluate (no external coordinate guessing):
-     * 1. Inspects all open tabs at http://127.0.0.1:9222/json and closes any ad/redirect tab via /json/close/<id>.
-     * 2. Runs JS inside the active portal tab to click real DOM buttons ("Continue", "Free Access", "Get Key", "Copy", etc.)
-     *    and extract the generated key straight from the DOM or clipboard.
-     * 3. Falls back to UI node tapping only if the ROM blocks Chrome's DevTools port.
-     */
-    private fun solvePortalInsideBrowser(ctx: Context, gen: Long, isNousigiPool: Boolean) {
+    private enum class PortalOutcome {
+        SUCCESS,
+        EXPIRED_LINK,
+        CANCELLED_OR_TIMEOUT
+    }
+
+    private fun solvePortalInsideBrowser(ctx: Context, gen: Long, isNousigiPool: Boolean): PortalOutcome {
         val collectedKeys = LinkedHashSet<String>()
         val targetCount = if (isNousigiPool) 5 else 1
         val deadline = System.currentTimeMillis() + (if (isNousigiPool) 240_000L else 120_000L)
 
         val domAutomationJs = """
             (function() {
-                // 1. Remove overlay ad iframes/modals inside the page DOM
+                const bodyText = (document.body ? document.body.innerText : '').toLowerCase();
+                const expiredPhrases = [
+                    'link expired', 'has expired', 'token expired', 'session expired',
+                    'invalid link', 'invalid token', 'invalid session', 'session not found',
+                    'no longer valid', 'request a new', 'generate a new', 'link is invalid'
+                ];
+                if (expiredPhrases.some(p => bodyText.includes(p))) {
+                    return 'EXPIRED';
+                }
+
+                // Remove overlay ad iframes/modals inside the page DOM
                 document.querySelectorAll('iframe[src*="ads"], iframe[src*="doubleclick"], div[id*="ad-overlay"], div[class*="popup-ad"]').forEach(el => el.remove());
 
-                // 2. Check if the generated key is already rendered on the page (PlatoRelay / LootLabs / Nousigi)
+                // Check if the generated key is already rendered on the page
                 const keyCandidates = Array.from(document.querySelectorAll('input[readonly], code, pre, span, div, p'))
                     .map(el => (el.value || el.innerText || '').trim())
                     .filter(t => /^[A-Za-z0-9_-]{16,64}$/.test(t) && !t.startsWith('http'));
@@ -458,7 +507,7 @@ object KeyAutomator {
                     return 'KEY:' + keyCandidates[0];
                 }
 
-                // 3. Find and click real DOM progression buttons inside the page
+                // Click real DOM progression buttons inside the page
                 const targets = [
                     'copy key', 'copy', 'get key', 'receive key', 'create key', 'generate key',
                     'continue', 'next', 'go to destination', 'proceed to target', 'free access', 'authorize', 'allow'
@@ -480,13 +529,14 @@ object KeyAutomator {
         """.trimIndent()
 
         while (System.currentTimeMillis() < deadline) {
-            if (!sleepSafe(2200L, gen)) return
+            if (!sleepSafe(2200L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
             PilotCore.enableSystemAdBlocker()
 
-            // Check clipboard first
             val clip = readClipboard(ctx)
             if (looksLikeValidKey(clip) && clip !in collectedKeys) {
-                if (onCapturedKey(ctx, clip, collectedKeys, targetCount, isNousigiPool)) return
+                if (onCapturedKey(ctx, clip, collectedKeys, targetCount, isNousigiPool)) {
+                    return PortalOutcome.SUCCESS
+                }
             }
 
             // Try in-browser CDP DOM execution first
@@ -506,7 +556,6 @@ object KeyAutomator {
                         val tabId = tab.optString("id")
                         val tabUrl = tab.optString("url").lowercase()
 
-                        // Close any rogue ad/redirect tab directly via CDP
                         if (AD_REDIRECT_KEYWORDS.any { tabUrl.contains(it) }) {
                             PilotCore.log("[ADBLOCK] Closed ad tab via CDP ($tabUrl)")
                             runCatching {
@@ -522,11 +571,17 @@ object KeyAutomator {
                     if (activeWs.isNotEmpty()) {
                         val domRes = evalJsInTab(activeWs, domAutomationJs)
                         when {
+                            domRes == "EXPIRED" -> {
+                                liveStatus = "EXPIRED LINK DETECTED"
+                                return PortalOutcome.EXPIRED_LINK
+                            }
                             domRes.startsWith("KEY:") -> {
                                 val extractedKey = domRes.removePrefix("KEY:").trim()
                                 if (looksLikeValidKey(extractedKey) && extractedKey !in collectedKeys) {
                                     setClipboard(ctx, extractedKey)
-                                    if (onCapturedKey(ctx, extractedKey, collectedKeys, targetCount, isNousigiPool)) return
+                                    if (onCapturedKey(ctx, extractedKey, collectedKeys, targetCount, isNousigiPool)) {
+                                        return PortalOutcome.SUCCESS
+                                    }
                                 }
                             }
                             domRes.startsWith("CLICKED:") -> {
@@ -546,6 +601,12 @@ object KeyAutomator {
             // Fallback UI XML check if CDP socket isn't exposed on this ROM
             val nodes = dumpAndParseUi()
             if (nodes.isEmpty()) continue
+
+            val combinedPageText = nodes.joinToString(" ") { it.label.lowercase() }
+            if (EXPIRED_LINK_KEYWORDS.any { combinedPageText.contains(it) }) {
+                liveStatus = "EXPIRED LINK DETECTED"
+                return PortalOutcome.EXPIRED_LINK
+            }
 
             val urlNode = nodes.firstOrNull { it.resId.contains("url_bar", ignoreCase = true) }
             val currentUrl = urlNode?.label?.lowercase().orEmpty()
@@ -570,6 +631,7 @@ object KeyAutomator {
                 SuShell.exec("input tap ${actionBtn.cx} ${actionBtn.cy}")
             }
         }
+        return PortalOutcome.CANCELLED_OR_TIMEOUT
     }
 
     private fun onCapturedKey(
