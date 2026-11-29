@@ -285,6 +285,30 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
+        // Top Stop Button pinned at the very top so it is always visible and tappable
+        stopAutoRejoinBigBtn = Button(this).apply {
+            text = "■  STOP AUTO-REJOINER (STOP ALL)"
+            textSize = 12.5f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = cardBg("#991B1B", "#EF4444")
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply {
+                bottomMargin = dp(6)
+            }
+            setOnClickListener {
+                Rejoiner.stop()
+                autoRejoinSwitch.isChecked = false
+                syncPowerButton()
+                toast("Stopping Auto-Rejoiner & closing all Roblox clones...")
+                Thread {
+                    val curCfg = Rejoiner.loadConfig(this@MainActivity)
+                    Rejoiner.saveConfig(this@MainActivity, curCfg.copy(enabled = false))
+                    Rejoiner.killAllRobloxInstances()
+                }.start()
+            }
+        }
+        wrap.addView(stopAutoRejoinBigBtn)
+
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -344,7 +368,6 @@ class MainActivity : Activity() {
             setPadding(dp(10), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 topMargin = dp(4)
-                bottomMargin = dp(4)
             }
         }
         logShell.addView(TextView(this).apply {
@@ -366,27 +389,6 @@ class MainActivity : Activity() {
         blackLogScrollView.addView(blackEventLogTv)
         logShell.addView(blackLogScrollView)
         wrap.addView(logShell)
-
-        stopAutoRejoinBigBtn = Button(this).apply {
-            text = "■  STOP AUTO-REJOINER (STOP ALL)"
-            textSize = 12.5f
-            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            background = cardBg("#991B1B", "#EF4444")
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply {
-                topMargin = dp(4)
-            }
-            setOnClickListener {
-                val curCfg = Rejoiner.loadConfig(this@MainActivity)
-                Rejoiner.saveConfig(this@MainActivity, curCfg.copy(enabled = false))
-                autoRejoinSwitch.isChecked = false
-                Rejoiner.stop()
-                Thread { Rejoiner.killAllRobloxInstances() }.start()
-                syncPowerButton()
-                toast("Stopped Auto-Rejoiner & closed all Roblox clones")
-            }
-        }
-        wrap.addView(stopAutoRejoinBigBtn)
 
         return wrap
     }
@@ -455,11 +457,14 @@ class MainActivity : Activity() {
             setOnClickListener {
                 val curCfg = Rejoiner.loadConfig(this@MainActivity)
                 if (Rejoiner.isRunning() || curCfg.enabled) {
-                    Rejoiner.saveConfig(this@MainActivity, curCfg.copy(enabled = false))
-                    autoRejoinSwitch.isChecked = false
                     Rejoiner.stop()
-                    Thread { Rejoiner.killAllRobloxInstances() }.start()
+                    autoRejoinSwitch.isChecked = false
+                    syncPowerButton()
                     toast("Auto-Rejoiner stopped")
+                    Thread {
+                        Rejoiner.saveConfig(this@MainActivity, curCfg.copy(enabled = false))
+                        Rejoiner.killAllRobloxInstances()
+                    }.start()
                 } else {
                     saveFieldsSilent()
                     Rejoiner.saveConfig(this@MainActivity, Rejoiner.loadConfig(this@MainActivity).copy(enabled = true))
@@ -470,8 +475,8 @@ class MainActivity : Activity() {
                         Rejoiner.start(this@MainActivity)
                     }
                     toast("Auto-Rejoiner started!")
+                    syncPowerButton()
                 }
-                syncPowerButton()
             }
         }
 
