@@ -19,7 +19,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -96,6 +98,7 @@ class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var currentTab = 0 // 0 = FLEET, 1 = CONFIG, 2 = CONSOLE
     private var pausedAtMs = 0L
+    private var isPopulatingFields = false
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var normalHudContainer: LinearLayout
@@ -106,7 +109,6 @@ class MainActivity : Activity() {
     private lateinit var blackEventLogTv: TextView
     private lateinit var stopAutoRejoinBigBtn: Button
 
-    private lateinit var powerBtn: Button
     private lateinit var rejoinPowerBtn: Button
     private lateinit var statusPill: TextView
     private lateinit var cloudBadge: TextView
@@ -153,6 +155,12 @@ class MainActivity : Activity() {
     private var lastNormalMatrixSig = ""
     private var cachedRjEnabled = false
 
+    private val autoConnectRunnable = Runnable {
+        if (isPopulatingFields) return@Runnable
+        saveFieldsSilent()
+        ensureBotAutoConnected(requestOverlay = false)
+    }
+
     private val refreshTick = object : Runnable {
         override fun run() {
             syncPowerButton()
@@ -172,10 +180,32 @@ class MainActivity : Activity() {
         buildHud()
         loadFieldsFromPrefs()
 
-        if (PilotCore.shouldAutoStart(this) && PilotCore.getToken(this).isNotEmpty() && !PilotCore.isRunning) {
-            PilotCore.startService(this)
-        }
+        // Automatically connect Discord bot whenever a valid token is present (no button press needed)
+        ensureBotAutoConnected(requestOverlay = true)
         uiHandler.post(refreshTick)
+    }
+
+    /** Automatically connects PilotService whenever a valid Bot Token is configured. */
+    private fun ensureBotAutoConnected(requestOverlay: Boolean = false) {
+        val tok = PilotCore.getToken(this)
+        if (tok.length >= 30 && tok.contains(".")) {
+            PilotCore.setShouldAutoStart(this, true)
+            if (::autoStartBotSwitch.isInitialized && !autoStartBotSwitch.isChecked) {
+                isPopulatingFields = true
+                autoStartBotSwitch.isChecked = true
+                isPopulatingFields = false
+            }
+            if (requestOverlay && !Settings.canDrawOverlays(this)) {
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                }
+            }
+            if (!PilotCore.isRunning) {
+                Thread { PilotCore.autoGrantRootAndPerms(this) }.start()
+                PilotCore.startService(this)
+            }
+        }
+        syncPowerButton()
     }
 
     override fun onRestart() {
@@ -204,6 +234,7 @@ class MainActivity : Activity() {
         pausedAtMs = 0L
         KeyAutomator.setAppForeground(true)
         cachedRjEnabled = Rejoiner.loadConfig(this).enabled
+        ensureBotAutoConnected(requestOverlay = false)
         refreshHostPoolSummary()
         syncPowerButton()
         if (::rootLayout.isInitialized) {
@@ -226,6 +257,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacks(autoConnectRunnable)
         uiHandler.removeCallbacks(refreshTick)
         super.onDestroy()
     }
@@ -362,7 +394,11 @@ class MainActivity : Activity() {
             setOnClickListener {
                 Rejoiner.stop()
                 cachedRjEnabled = false
-                if (::autoRejoinSwitch.isInitialized) autoRejoinSwitch.isChecked = false
+                if (::autoRejoinSwitch.isInitialized) {
+                    isPopulatingFields = true
+                    autoRejoinSwitch.isChecked = false
+                    isPopulatingFields = false
+                }
                 syncPowerButton()
                 toast("Stopping Auto-Rejoiner & closing all Roblox clones...")
                 Thread {
@@ -480,51 +516,23 @@ class MainActivity : Activity() {
     private fun buildFleetTab(): LinearLayout {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        val reactorCard = makeCard("REACTOR POWER & SYSTEM TELEMETRY")
-        val powerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
+        val reactorCard = makeCard("AUTO-REJOINER & SYSTEM TELEMETRY")
 
-        powerBtn = Button(this).apply {
-            textSize = 11.5f
-            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(6) }
-            setOnClickListener {
-                if (PilotCore.isRunning) {
-                    PilotCore.setShouldAutoStart(this@MainActivity, false)
-                    autoStartBotSwitch.isChecked = false
-                    PilotCore.stopService(this@MainActivity)
-                    toast("Discord bot stopped")
-                } else {
-                    saveFieldsSilent()
-                    if (!Settings.canDrawOverlays(this@MainActivity)) {
-                        runCatching {
-                            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-                        }
-                    }
-                    Thread { PilotCore.autoGrantRootAndPerms(this@MainActivity) }.start()
-                    PilotCore.startService(this@MainActivity)
-                    toast("Connecting UGPhone to Discord bot...")
-                }
-                syncPowerButton()
-            }
-        }
-
+        // Single Full-Width Auto-Rejoiner Toggle Button (Requires Bot Connected)
         rejoinPowerBtn = Button(this).apply {
-            textSize = 11.5f
+            textSize = 12.5f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
             setOnClickListener {
+                saveFieldsSilent()
                 val curCfg = Rejoiner.loadConfig(this@MainActivity)
                 if (Rejoiner.isRunning() || curCfg.enabled) {
                     Rejoiner.stop()
                     cachedRjEnabled = false
+                    isPopulatingFields = true
                     autoRejoinSwitch.isChecked = false
+                    isPopulatingFields = false
                     syncPowerButton()
                     toast("Auto-Rejoiner stopped")
                     Thread {
@@ -532,24 +540,25 @@ class MainActivity : Activity() {
                         Rejoiner.killAllRobloxInstances()
                     }.start()
                 } else {
-                    saveFieldsSilent()
+                    val tok = PilotCore.getToken(this@MainActivity)
+                    if (tok.length < 30 || !tok.contains(".")) {
+                        switchTab(1)
+                        toast("Add your Discord Bot Token in CONFIG first!")
+                        return@setOnClickListener
+                    }
+                    ensureBotAutoConnected(requestOverlay = true)
                     cachedRjEnabled = true
                     Rejoiner.saveConfig(this@MainActivity, Rejoiner.loadConfig(this@MainActivity).copy(enabled = true))
+                    isPopulatingFields = true
                     autoRejoinSwitch.isChecked = true
-                    if (!PilotCore.isRunning) {
-                        PilotCore.startService(this@MainActivity)
-                    } else {
-                        Rejoiner.start(this@MainActivity)
-                    }
+                    isPopulatingFields = false
+                    Rejoiner.start(this@MainActivity)
                     toast("Auto-Rejoiner started!")
                     syncPowerButton()
                 }
             }
         }
-
-        powerRow.addView(powerBtn)
-        powerRow.addView(rejoinPowerBtn)
-        reactorCard.addView(powerRow)
+        reactorCard.addView(rejoinPowerBtn)
 
         arcGauge = TelemetryArcView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(105)).apply {
@@ -627,8 +636,8 @@ class MainActivity : Activity() {
     private fun buildConfigTab(): LinearLayout {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        val idCard = makeCard("ALL-IN-ONE SYNC CODE & BOT IDENTITY")
-        syncCodeInput = makeInput("Paste XXXXXXX-... Sync Code (restores ALL settings)")
+        val idCard = makeCard("ALL-IN-ONE SYNC CODE & BOT IDENTITY (AUTO-CONNECTS)")
+        syncCodeInput = makeInput("Paste XXXXXXX-... Sync Code (auto-connects bot immediately)")
         val codeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -641,12 +650,12 @@ class MainActivity : Activity() {
                 toast("Paste a sync code first")
             } else {
                 Thread {
-                    val (ok, _) = PilotCore.applyCode(this, code, startSvc = false)
+                    val (ok, _) = PilotCore.applyCode(this, code, startSvc = true)
                     uiHandler.post {
                         if (ok) {
                             loadFieldsFromPrefs()
-                            syncPowerButton()
-                            toast("Config applied! Tap RUN BOT when ready.")
+                            ensureBotAutoConnected(requestOverlay = true)
+                            toast("Config applied & Discord bot connected!")
                         } else {
                             toast("Invalid sync code")
                         }
@@ -662,11 +671,24 @@ class MainActivity : Activity() {
             toast("Full config sync code copied!")
         })
 
-        tokenInput = makeInput("Discord Bot Token", password = true)
+        tokenInput = makeInput("Discord Bot Token (auto-connects as soon as pasted)", password = true)
+        tokenInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (isPopulatingFields) return
+                val clean = PilotCore.cleanBotToken(s?.toString().orEmpty())
+                if (clean.length >= 30 && clean.contains(".")) {
+                    uiHandler.removeCallbacks(autoConnectRunnable)
+                    uiHandler.postDelayed(autoConnectRunnable, 450L)
+                }
+            }
+        })
+
         allowedIdsInput = makeInput("Allowed User/Role IDs (comma-separated)")
         cloudInput = makeInput("Cloud Phone Name (e.g. Cloud Phone 30)")
         updateUrlInput = makeInput("Google Drive APK Update URL (optional)")
-        autoStartBotSwitch = makeSwitch("Auto-Start Discord Bot (On App Open & Device Reboot)")
+        autoStartBotSwitch = makeSwitch("Auto-Start Discord Bot on Device Boot & Restart")
 
         idCard.addView(syncCodeInput)
         idCard.addView(codeRow)
@@ -752,7 +774,7 @@ class MainActivity : Activity() {
         col.addView(hostCard)
 
         val rjCard = makeCard("REJOINER & PERFORMANCE")
-        autoRejoinSwitch = makeSwitch("Enable Auto-Rejoin Watchdog (Restart Closed/Offline Clones)")
+        autoRejoinSwitch = makeSwitch("Enable Auto-Rejoin Watchdog (Also resumes after reboot if ON)")
         rjCard.addView(autoRejoinSwitch)
         rjCard.addView(makeLabel("Famous Game Preset"))
         gameSpinner = Spinner(this).apply {
@@ -800,6 +822,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(10) }
             setOnClickListener {
                 saveFieldsSilent()
+                ensureBotAutoConnected(requestOverlay = false)
                 cloudBadge.text = "${PilotCore.getCloud(this@MainActivity)} • ${PilotCore.APP_VERSION}"
                 toast("All settings saved & synced!")
             }
@@ -847,30 +870,34 @@ class MainActivity : Activity() {
 
     private fun syncPowerButton() {
         val botOnline = PilotCore.isRunning
+        val hasToken = PilotCore.getToken(this).length >= 30
         if (botOnline) {
-            powerBtn.text = "■ STOP BOT"
-            powerBtn.background = cardBg("#B91C1C", "#F87171")
-            statusPill.text = "● BOT ONLINE"
+            statusPill.text = "● BOT AUTO-CONNECTED"
             statusPill.setTextColor(Color.parseColor("#4ADE80"))
             statusPill.background = cardBg("#052E16", "#166534")
+        } else if (hasToken) {
+            statusPill.text = "⏳ CONNECTING BOT..."
+            statusPill.setTextColor(Color.parseColor("#38BDF8"))
+            statusPill.background = cardBg("#0C4A6E", "#0284C7")
         } else {
-            powerBtn.text = "▶ RUN BOT"
-            powerBtn.background = cardBg("#15803D", "#4ADE80")
-            statusPill.text = "○ OFFLINE"
+            statusPill.text = "○ ADD TOKEN IN CONFIG"
             statusPill.setTextColor(Color.parseColor("#94A3B8"))
             statusPill.background = cardBg("#0F172A", "#334155")
         }
 
         val rjRunning = Rejoiner.isRunning()
         val rjArmed = rjRunning || cachedRjEnabled
-        if (rjRunning) {
-            rejoinPowerBtn.text = "■ STOP REJOINER"
+        if (!botOnline) {
+            rejoinPowerBtn.text = "🔒 AUTO-REJOIN (NEEDS BOT TOKEN)"
+            rejoinPowerBtn.background = cardBg("#1E293B", "#475569")
+        } else if (rjRunning) {
+            rejoinPowerBtn.text = "■ STOP AUTO-REJOINER"
             rejoinPowerBtn.background = cardBg("#B45309", "#FBBF24")
         } else if (rjArmed) {
-            rejoinPowerBtn.text = "⏳ REJOIN ARMED"
+            rejoinPowerBtn.text = "⏳ AUTO-REJOIN ARMED"
             rejoinPowerBtn.background = cardBg("#0369A1", "#38BDF8")
         } else {
-            rejoinPowerBtn.text = "▶ RUN AUTO-REJOINER"
+            rejoinPowerBtn.text = "▶ START AUTO-REJOINER"
             rejoinPowerBtn.background = cardBg("#1D4ED8", "#60A5FA")
         }
 
@@ -1096,40 +1123,46 @@ class MainActivity : Activity() {
     }
 
     private fun loadFieldsFromPrefs() {
-        val cfg = Rejoiner.loadConfig(this)
-        cachedRjEnabled = cfg.enabled
-        tokenInput.setText(PilotCore.getToken(this))
-        allowedIdsInput.setText(PilotCore.getAllowedIdsRaw(this))
-        cloudInput.setText(PilotCore.getCloud(this))
-        updateUrlInput.setText(PilotCore.getUpdateUrl(this))
-        autoStartBotSwitch.isChecked = PilotCore.shouldAutoStart(this)
+        isPopulatingFields = true
+        try {
+            val cfg = Rejoiner.loadConfig(this)
+            cachedRjEnabled = cfg.enabled
+            tokenInput.setText(PilotCore.getToken(this))
+            allowedIdsInput.setText(PilotCore.getAllowedIdsRaw(this))
+            cloudInput.setText(PilotCore.getCloud(this))
+            updateUrlInput.setText(PilotCore.getUpdateUrl(this))
+            autoStartBotSwitch.isChecked = PilotCore.shouldAutoStart(this)
 
-        val isHost = PilotCore.isKeyHost(this)
-        keyHostSwitch.isChecked = isHost
-        hostActionsContainer.visibility = if (isHost) View.VISIBLE else View.GONE
-        nousigiGetUrlInput.setText(PilotCore.prefs(this).getString("nousigi_get_url", "https://getkey.nousigi.com/"))
-        refreshHostPoolSummary()
+            val isHost = PilotCore.isKeyHost(this)
+            keyHostSwitch.isChecked = isHost
+            hostActionsContainer.visibility = if (isHost) View.VISIBLE else View.GONE
+            nousigiGetUrlInput.setText(PilotCore.prefs(this).getString("nousigi_get_url", "https://getkey.nousigi.com/"))
+            refreshHostPoolSummary()
 
-        autoRejoinSwitch.isChecked = cfg.enabled
-        placeIdInput.setText(cfg.targetPlaceId)
-        vipInput.setText(cfg.privateServerLinks)
-        fpsSwitch.isChecked = cfg.fpsOptimization
-        render3dSwitch.isChecked = cfg.render3dOff
-        keyPathInput.setText(cfg.nousigiKeyPath)
-        deltaSwitch.isChecked = cfg.autoGetDeltaKey
-        deltaUrlInput.setText(cfg.deltaPlatoUrl)
+            autoRejoinSwitch.isChecked = cfg.enabled
+            placeIdInput.setText(cfg.targetPlaceId)
+            vipInput.setText(cfg.privateServerLinks)
+            fpsSwitch.isChecked = cfg.fpsOptimization
+            render3dSwitch.isChecked = cfg.render3dOff
+            keyPathInput.setText(cfg.nousigiKeyPath)
+            deltaSwitch.isChecked = cfg.autoGetDeltaKey
+            deltaUrlInput.setText(cfg.deltaPlatoUrl)
 
-        val presetIdx = Rejoiner.FAMOUS_GAMES.indexOfFirst { it.placeId == cfg.targetPlaceId }
-            .takeIf { it >= 0 } ?: (Rejoiner.FAMOUS_GAMES.size - 1)
-        gameSpinner.setSelection(presetIdx)
+            val presetIdx = Rejoiner.FAMOUS_GAMES.indexOfFirst { it.placeId == cfg.targetPlaceId }
+                .takeIf { it >= 0 } ?: (Rejoiner.FAMOUS_GAMES.size - 1)
+            gameSpinner.setSelection(presetIdx)
+        } finally {
+            isPopulatingFields = false
+        }
     }
 
     private fun saveFieldsSilent() {
+        if (isPopulatingFields) return
         val cloud = cloudInput.text.toString().trim().ifBlank { PilotCore.getCloud(this) }
         val tok = tokenInput.text.toString().trim()
         val ids = allowedIdsInput.text.toString().trim()
         val upd = updateUrlInput.text.toString().trim()
-        val wantAutoBot = autoStartBotSwitch.isChecked
+        val wantAutoBot = autoStartBotSwitch.isChecked || PilotCore.cleanBotToken(tok).length >= 30
         val wantRj = autoRejoinSwitch.isChecked
         cachedRjEnabled = wantRj
 

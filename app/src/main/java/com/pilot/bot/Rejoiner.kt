@@ -43,7 +43,7 @@ data class CloneSlot(
 )
 
 data class RejoinConfig(
-    val enabled: Boolean = true,
+    val enabled: Boolean = false, // Defaults to OFF until user starts Auto-Rejoiner; persisted across reboots
     val autoStartOnBoot: Boolean = true,
     val targetPlaceId: String = "8304191830",
     val privateServerLinks: String = "",
@@ -97,7 +97,7 @@ object Rejoiner {
     fun loadConfig(ctx: Context): RejoinConfig {
         val p = PilotCore.prefs(ctx)
         return RejoinConfig(
-            enabled = p.getBoolean("rj_enabled", true),
+            enabled = p.getBoolean("rj_enabled", false),
             autoStartOnBoot = p.getBoolean("rj_boot", true),
             targetPlaceId = p.getString("rj_place", "8304191830").orEmpty(),
             privateServerLinks = p.getString("rj_vip", "").orEmpty(),
@@ -266,7 +266,6 @@ object Rejoiner {
         }.getOrDefault(-1)
     }
 
-    /** Extracts .ROBLOSECURITY from SQLite Cookies AND its Cookies-wal journal so unflushed logins are never missed. */
     fun extractCookieWithWalFallback(pkg: String): String {
         val primary = SessionVault.extractCookie(pkg)
         if (primary.length >= 40) return primary
@@ -277,7 +276,6 @@ object Rejoiner {
         return if (raw.length >= 40) raw else ""
     }
 
-    /** Reads both UserName and positive UserId from Roblox's appStorage.json / shared_prefs (Roblox writes UserId=-1 on logout). */
     fun readDiskAccount(pkg: String): Pair<String, Long> {
         val raw = SuShell.exec(
             "cat '/data/data/$pkg/files/appData/LocalStorage/appStorage.json' 2>/dev/null; " +
@@ -297,10 +295,6 @@ object Rejoiner {
         return slot
     }
 
-    /**
-     * Checks disk session (Cookies + Cookies-wal + appStorage.json UserName/UserId) first so
-     * rate-limited or offline API checks never falsely mark an active account as Logged Out.
-     */
     fun hasLoggedInAccount(ctx: Context, pkg: String): Boolean {
         val slot = slots.getOrPut(pkg) { CloneSlot(pkg) }
         val hp = ctx.applicationContext.getSharedPreferences("pilot_hist", Context.MODE_PRIVATE)
@@ -309,7 +303,6 @@ object Rejoiner {
         val (diskUser, diskUid) = readDiskAccount(pkg)
         val histUser = hp.getString(pkg, "").orEmpty()
 
-        // 1. Active session on disk: either a .ROBLOSECURITY cookie exists OR appStorage.json has UserName + positive UserId
         if (cookie.length >= 40 || (diskUser.isNotEmpty() && diskUid > 0L)) {
             val apiUser = if (cookie.length >= 40) SessionVault.validateCookie(cookie) else null
             val resolvedUser = apiUser?.takeIf { it.isNotEmpty() }
@@ -330,7 +323,6 @@ object Rejoiner {
             }
         }
 
-        // 2. Disk has no active session — check SessionVault backup before concluding Logged Out / Empty
         val (res, restoredUser) = SessionVault.tryRestore(ctx, pkg)
         return when (res) {
             SessionVault.RestoreResult.RESTORED -> {
@@ -459,7 +451,7 @@ object Rejoiner {
         slot.reportedOnline = false
         PilotCore.log("[REJOINER] $user kicked ($code): $msg")
 
-        if (!isBotActive()) return
+        if (!isBotActive() || !running.get()) return
 
         when {
             code == "273" || msg.contains("same account", true) -> {
@@ -507,7 +499,12 @@ object Rejoiner {
         return s
     }
 
+    /** Starts Auto-Rejoiner (requires Discord Bot service to be running first). */
     fun start(ctx: Context) {
+        if (!PilotCore.isRunning) {
+            PilotCore.log("[REJOINER] Blocked — start Discord Bot first")
+            return
+        }
         val cfg = loadConfig(ctx)
         if (!cfg.enabled) {
             PilotCore.log("[REJOINER] Disabled in CONFIG")
@@ -596,7 +593,6 @@ object Rejoiner {
                 continue
             }
 
-            // Re-verify LOGGED_OUT / EMPTY slots periodically so valid sessions never stay stuck
             if (slot.username.isBlank() || slot.status == "EMPTY" || slot.status == "LOGGED_OUT" || slot.status == "REVOKED") {
                 if (tickCount % 6 == 0 && hasLoggedInAccount(ctx, slot.pkg)) {
                     PilotCore.log("[REJOINER] Detected active session for ${slot.username} (${slot.pkg.removePrefix("com.roblox.")}) -> launching")
@@ -623,7 +619,6 @@ object Rejoiner {
 
             if (sinceLaunch < 15_000L) continue
 
-            // 1. Rejoin if the Linux process closed/crashed
             if (!hasProcess) {
                 slot.status = "OFFLINE"
                 slot.gameState = "Closed"
@@ -635,7 +630,6 @@ object Rejoiner {
 
             if (now < slot.teleportGraceUntilMs) continue
 
-            // 2. Fresh Delta /ping -> confirmed online with live FPS & Ping
             val hasFreshPing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < (cfg.pingTimeoutSec * 1000L)
             if (hasFreshPing) {
                 if (!slot.reportedOnline) {
@@ -645,7 +639,6 @@ object Rejoiner {
                 continue
             }
 
-            // 3. Passive Presence API telemetry every 20s
             if ((now - slot.lastPresenceCheckMs) > 20_000L) {
                 slot.lastPresenceCheckMs = now
                 val presence = checkRobloxPresence(slot)

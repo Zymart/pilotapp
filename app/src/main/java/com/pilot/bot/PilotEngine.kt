@@ -300,20 +300,15 @@ object PilotCore {
     fun getSlotHistoryUser(c: Context, pkg: String): String =
         histPrefs(c).getString(pkg, "").orEmpty()
 
-    fun readDiskUsername(pkg: String): String {
-        val line = SuShell.exec(
-            "grep -rnEI 'UserName|Username' '/data/data/$pkg/files/appData/LocalStorage/appStorage.json' '/data/data/$pkg/shared_prefs/' 2>/dev/null | head -n 1"
-        )
-        val rx = Regex("""(?:UserName|Username)["'>:\s]+([a-zA-Z0-9_]{3,20})""")
-        return rx.find(line)?.groupValues?.get(1).orEmpty()
-    }
+    fun readDiskUsername(pkg: String): String =
+        Rejoiner.readDiskAccount(pkg).first
 
     fun setShouldAutoStart(c: Context, shouldStart: Boolean) {
         prefs(c).edit().putBoolean("bot_should_autostart", shouldStart).apply()
     }
 
     fun shouldAutoStart(c: Context): Boolean =
-        prefs(c).getBoolean("bot_should_autostart", false)
+        prefs(c).getBoolean("bot_should_autostart", true)
 
     fun startService(c: Context) {
         val app = c.applicationContext
@@ -642,7 +637,7 @@ object PilotCore {
         return "$letters-$b64"
     }
 
-    fun applyCode(c: Context, code: String, startSvc: Boolean = false): Pair<Boolean, Boolean> {
+    fun applyCode(c: Context, code: String, startSvc: Boolean = true): Pair<Boolean, Boolean> {
         val parsed = runCatching {
             val raw = code.trim().substringAfter("-")
             JSONObject(String(Base64.decode(raw, Base64.URL_SAFE)))
@@ -664,7 +659,7 @@ object PilotCore {
             .putString("bot_token", tok)
             .putString("allowed_ids", joinedIds)
             .putLong("user_id", primaryUid)
-            .putBoolean("bot_should_autostart", startSvc)
+            .putBoolean("bot_should_autostart", true)
 
         val ch = parsed.optString("c", "")
         if (ch.isNotEmpty()) edit.putString("ss_channel", ch)
@@ -868,7 +863,6 @@ object PilotCore {
         }
         if (bestOuter != null) return bestOuter
 
-        // Fallback: check ActivityTask bounds in `dumpsys activity activities`
         val actDump = SuShell.exec("dumpsys activity activities 2>/dev/null")
         for (block in actDump.split("Task{")) {
             if (!pkgRx.containsMatchIn(block)) continue
@@ -959,10 +953,6 @@ object PilotCore {
         return if (rawFile.exists() && rawFile.length() > 0L) rawFile else null
     }
 
-    /**
-     * Crops any display screenshot strictly to the single target Roblox clone's window interior
-     * (stripping the freeform title bar, Discord/console background, and neighboring clones).
-     */
     @Synchronized
     fun cropToCloneWindow(c: Context, rawFile: File, pkg: String): File {
         val win = findOuterWindowBounds(pkg) ?: return rawFile
@@ -994,7 +984,6 @@ object PilotCore {
         }.getOrDefault(rawFile)
     }
 
-    /** Brings the single target Roblox clone to the front and captures ONLY that 1 clone window. */
     @Synchronized
     fun captureFullTabScreen(c: Context, pkg: String): File? {
         Rejoiner.hold3dRenderForScreenshot(6000L)
@@ -1018,68 +1007,18 @@ object PilotCore {
     }
 
     fun scanRbx(c: Context): List<AccInfo> {
-        val script = """
-            for d in /data/data/com.roblox.clien*; do
-              [ -d "${'$'}d" ] || continue
-              p=${'$'}{d##*/}
-              line=${'$'}(grep -rnEI 'UserName|Username' "${'$'}d/files/appData/LocalStorage/appStorage.json" "${'$'}d/shared_prefs/" 2>/dev/null | head -n 1)
-              echo "PKG:${'$'}p|${'$'}line"
-            done
-        """.trimIndent()
-
-        val out = SuShell.exec(script)
-        val hp = histPrefs(c)
-        val edit = hp.edit()
-        var changed = false
-        val rx = Regex("""(?:UserName|Username)["'>:\s]+([a-zA-Z0-9_]{3,20})""")
+        val clones = Rejoiner.discoverClones()
         val res = mutableListOf<AccInfo>()
-
-        for (row in out.lines()) {
-            if (!row.startsWith("PKG:")) continue
-            val payload = row.removePrefix("PKG:")
-            val pkg = payload.substringBefore("|").trim()
-            val rawLine = payload.substringAfter("|", "")
-            if (pkg.isEmpty()) continue
-
-            val slot = Rejoiner.slots.getOrPut(pkg) { CloneSlot(pkg) }
-            val m = rx.find(rawLine)
-            val diskUser = m?.groupValues?.get(1).orEmpty()
-            val slotUser = slot.username.takeIf { it.isNotBlank() && it != "Empty" }.orEmpty()
-            val histUser = hp.getString(pkg, null).orEmpty()
-            val hasCookie = SessionVault.extractCookie(pkg).length >= 40
-
-            val resolvedUser = diskUser.ifEmpty { slotUser }.ifEmpty { histUser }
-
-            if (diskUser.isNotEmpty() || (slotUser.isNotEmpty() && (hasCookie || slot.status == "ACTIVE"))) {
-                val activeName = diskUser.ifEmpty { slotUser }
-                if (hp.getString(pkg, null) != activeName) {
-                    edit.putString(pkg, activeName)
-                    changed = true
-                }
-                res.add(AccInfo(pkg, activeName, "ACTIVE"))
-                slot.apply {
-                    if (username != activeName) username = activeName
-                    if (!paused && status != "ACTIVE" && status != "NO_DELTA_KEY" && status != "COOLDOWN") {
-                        status = "ACTIVE"
-                    }
-                }
-            } else if (resolvedUser.isNotEmpty()) {
-                res.add(AccInfo(pkg, resolvedUser, "LOGGED OUT"))
-                slot.apply {
-                    username = resolvedUser
-                    if (status != "REVOKED") status = "LOGGED_OUT"
-                    if (gameState == "Idle") gameState = "Logged Out"
-                }
+        for (slot in clones) {
+            val isLoggedIn = Rejoiner.hasLoggedInAccount(c, slot.pkg)
+            if (isLoggedIn && slot.username.isNotBlank()) {
+                res.add(AccInfo(slot.pkg, slot.username, "ACTIVE"))
+            } else if (slot.username.isNotBlank()) {
+                res.add(AccInfo(slot.pkg, slot.username, "LOGGED OUT"))
             } else {
-                res.add(AccInfo(pkg, "Empty", "EMPTY"))
-                slot.apply {
-                    username = ""
-                    status = "EMPTY"
-                    gameState = "Empty"
-                }
+                res.add(AccInfo(slot.pkg, "Empty", "EMPTY"))
             }
         }
-        if (changed) edit.apply()
         val sorted = res.sortedBy { it.pkg }
         cachedScan = sorted
         return sorted
@@ -1531,7 +1470,6 @@ class DiscordBot(private val ctx: Context) {
         val query = rawQuery.trim()
         val q = query.lowercase()
 
-        // Match against both scanned disk accounts AND live Rejoiner slots
         val candidateMap = LinkedHashMap<String, Pair<Int, AccInfo>>()
         list.forEachIndexed { i, a ->
             if (a.user != "Empty" && a.user.isNotBlank()) {
@@ -1556,7 +1494,6 @@ class DiscordBot(private val ctx: Context) {
 
         if (matches.isEmpty()) {
             if (triggerMsgId.isNotEmpty()) {
-                // Wait so whichever phone owns the account posts first, then only 1 phone posts Account Not Found
                 runCatching { Thread.sleep(2600L) }
                 if (!hasBotRepliedAfter(ch, triggerMsgId)) {
                     postSingleCoordinatorEmbed(
@@ -1588,7 +1525,6 @@ class DiscordBot(private val ctx: Context) {
                     }
                 }
             }
-            // Always capture & crop strictly to this 1 Roblox clone window
             if (img == null) {
                 img = PilotCore.captureFullTabScreen(ctx, acc.pkg)
             }
@@ -1914,7 +1850,7 @@ class DiscordBot(private val ctx: Context) {
                             val (ok, _) = KeyAutomator.updateNousigiKeyEverywhere(ctx, incomingKey)
                             if (ok) {
                                 reactCheckmark(ch, msgId)
-                                if (Rejoiner.loadConfig(ctx).enabled && Rejoiner.isBotActive()) {
+                                if (Rejoiner.loadConfig(ctx).enabled && Rejoiner.isRunning()) {
                                     Rejoiner.killAllAndStaggeredRejoin(ctx, "Nousigi key synced from Host")
                                 }
                             }
@@ -1980,7 +1916,7 @@ class DiscordBot(private val ctx: Context) {
                     return@execute
                 }
                 KeyAutomator.updateNousigiKeyEverywhere(ctx, entries[0].key)
-                if (Rejoiner.loadConfig(ctx).enabled && Rejoiner.isBotActive()) {
+                if (Rejoiner.loadConfig(ctx).enabled && Rejoiner.isRunning()) {
                     Rejoiner.killAllAndStaggeredRejoin(ctx, "Host Key 1/5 applied")
                 }
 
@@ -3023,7 +2959,7 @@ class DiscordBot(private val ctx: Context) {
                 "✅ Full Pilot Sync Code Generated",
                 "• **Allowed IDs (${idList.size}):** `${idList.joinToString(", ")}`\n" +
                 "• **Includes:** Bot Identity + Rejoiner Settings + Delta Key Config\n\n" +
-                "**Paste into Pilot → APPLY CODE (then tap RUN BOT):**\n```\n$syncCode\n```",
+                "**Paste into Pilot → APPLY CODE (auto-connects Discord bot):**\n```\n$syncCode\n```",
                 COLOR_GREEN
             )
 
@@ -3768,10 +3704,11 @@ class PilotService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pilot::Lock").apply { acquire() }
 
         bot = DiscordBot(this).apply { start() }
+        // Only start Auto-Rejoiner on service boot if it was already enabled before the restart
         if (Rejoiner.loadConfig(this).enabled) {
             Rejoiner.start(this)
         } else {
-            PilotCore.log("[CORE] Bot online — Auto-Rejoiner is OFF (tap RUN AUTO-REJOINER to start)")
+            PilotCore.log("[CORE] Discord bot connected — Auto-Rejoiner is OFF")
         }
 
         var last: List<AccInfo>? = null
@@ -3872,9 +3809,20 @@ class PilotService : Service() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        PilotCore.tryAutoSeedFromDisk(context)
-        if (PilotCore.getToken(context).isNotEmpty() && PilotCore.shouldAutoStart(context)) {
-            PilotCore.startService(context)
+        val action = intent.action ?: return
+        val bootActions = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            "android.intent.action.QUICKBOOT_POWERON",
+            "com.htc.intent.action.QUICKBOOT_POWERON"
+        )
+        if (action !in bootActions) return
+
+        val appCtx = context.applicationContext
+        PilotCore.tryAutoSeedFromDisk(appCtx)
+        if (PilotCore.getToken(appCtx).isNotEmpty() && PilotCore.shouldAutoStart(appCtx)) {
+            PilotCore.startService(appCtx)
         }
     }
 }
