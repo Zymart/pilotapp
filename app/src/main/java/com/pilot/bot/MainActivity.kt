@@ -12,6 +12,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -22,7 +23,9 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.*
+import java.io.File
 
 /** Custom Tactical Arc Telemetry Gauge (RAM % + Active Slots) */
 class TelemetryArcView(context: Context) : View(context) {
@@ -92,6 +95,7 @@ class TelemetryArcView(context: Context) : View(context) {
 class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var currentTab = 0 // 0 = FLEET, 1 = CONFIG, 2 = CONSOLE
+    private var pausedAtMs = 0L
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var normalHudContainer: LinearLayout
@@ -145,18 +149,26 @@ class MainActivity : Activity() {
 
     private var lastNormalLogText = ""
     private var lastBlackLogText = ""
+    private var lastBlackCardsSig = ""
+    private var lastNormalMatrixSig = ""
+    private var cachedRjEnabled = false
 
     private val refreshTick = object : Runnable {
         override fun run() {
             syncPowerButton()
             refreshTelemetry()
-            uiHandler.postDelayed(this, 1000L)
+            uiHandler.postDelayed(this, 1200L)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        runCatching { window.decorView.setLayerType(View.LAYER_TYPE_SOFTWARE, null) }
+
         PilotCore.tryAutoSeedFromDisk(this)
+        cachedRjEnabled = Rejoiner.loadConfig(this).enabled
         buildHud()
         loadFieldsFromPrefs()
 
@@ -166,14 +178,41 @@ class MainActivity : Activity() {
         uiHandler.post(refreshTick)
     }
 
-    override fun onResume() {
-        super.onResume()
-        KeyAutomator.setAppForeground(true)
-        refreshHostPoolSummary()
+    override fun onRestart() {
+        super.onRestart()
+        val awayMs = if (pausedAtMs > 0L) (System.currentTimeMillis() - pausedAtMs) else 0L
+        if (awayMs > 10_000L) {
+            resetRenderCaches()
+            buildHud()
+            loadFieldsFromPrefs()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        resetRenderCaches()
+        if (::rootLayout.isInitialized) {
+            rootLayout.invalidate()
+            rootLayout.requestLayout()
+        }
         syncPowerButton()
     }
 
+    override fun onResume() {
+        super.onResume()
+        pausedAtMs = 0L
+        KeyAutomator.setAppForeground(true)
+        cachedRjEnabled = Rejoiner.loadConfig(this).enabled
+        refreshHostPoolSummary()
+        syncPowerButton()
+        if (::rootLayout.isInitialized) {
+            rootLayout.invalidate()
+        }
+    }
+
     override fun onPause() {
+        pausedAtMs = System.currentTimeMillis()
         KeyAutomator.setAppForeground(false)
         super.onPause()
     }
@@ -181,8 +220,7 @@ class MainActivity : Activity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         saveFieldsSilent()
-        lastNormalLogText = ""
-        lastBlackLogText = ""
+        resetRenderCaches()
         buildHud()
         loadFieldsFromPrefs()
     }
@@ -190,6 +228,33 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         uiHandler.removeCallbacks(refreshTick)
         super.onDestroy()
+    }
+
+    private fun resetRenderCaches() {
+        lastNormalLogText = ""
+        lastBlackLogText = ""
+        lastBlackCardsSig = ""
+        lastNormalMatrixSig = ""
+    }
+
+    private fun readRamPercentFast(): Float {
+        return runCatching {
+            var memTotal = 0L
+            var memAvail = 0L
+            File("/proc/meminfo").useLines { lines ->
+                for (line in lines) {
+                    if (line.startsWith("MemTotal:")) {
+                        memTotal = line.replace(Regex("[^0-9]"), "").toLongOrNull() ?: 0L
+                    } else if (line.startsWith("MemAvailable:")) {
+                        memAvail = line.replace(Regex("[^0-9]"), "").toLongOrNull() ?: 0L
+                    }
+                    if (memTotal > 0L && memAvail > 0L) break
+                }
+            }
+            if (memTotal > 0L) {
+                (((memTotal - memAvail).coerceAtLeast(0L)) * 100f / memTotal.toFloat())
+            } else 0f
+        }.getOrDefault(0f)
     }
 
     private fun buildHud() {
@@ -285,7 +350,6 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
-        // Top Stop Button pinned at the very top so it is always visible and tappable
         stopAutoRejoinBigBtn = Button(this).apply {
             text = "■  STOP AUTO-REJOINER (STOP ALL)"
             textSize = 12.5f
@@ -297,7 +361,8 @@ class MainActivity : Activity() {
             }
             setOnClickListener {
                 Rejoiner.stop()
-                autoRejoinSwitch.isChecked = false
+                cachedRjEnabled = false
+                if (::autoRejoinSwitch.isInitialized) autoRejoinSwitch.isChecked = false
                 syncPowerButton()
                 toast("Stopping Auto-Rejoiner & closing all Roblox clones...")
                 Thread {
@@ -458,6 +523,7 @@ class MainActivity : Activity() {
                 val curCfg = Rejoiner.loadConfig(this@MainActivity)
                 if (Rejoiner.isRunning() || curCfg.enabled) {
                     Rejoiner.stop()
+                    cachedRjEnabled = false
                     autoRejoinSwitch.isChecked = false
                     syncPowerButton()
                     toast("Auto-Rejoiner stopped")
@@ -467,6 +533,7 @@ class MainActivity : Activity() {
                     }.start()
                 } else {
                     saveFieldsSilent()
+                    cachedRjEnabled = true
                     Rejoiner.saveConfig(this@MainActivity, Rejoiner.loadConfig(this@MainActivity).copy(enabled = true))
                     autoRejoinSwitch.isChecked = true
                     if (!PilotCore.isRunning) {
@@ -795,7 +862,7 @@ class MainActivity : Activity() {
         }
 
         val rjRunning = Rejoiner.isRunning()
-        val rjArmed = rjRunning || Rejoiner.loadConfig(this).enabled
+        val rjArmed = rjRunning || cachedRjEnabled
         if (rjRunning) {
             rejoinPowerBtn.text = "■ STOP REJOINER"
             rejoinPowerBtn.background = cardBg("#B45309", "#FBBF24")
@@ -808,13 +875,17 @@ class MainActivity : Activity() {
         }
 
         if (rjRunning) {
-            rootLayout.setBackgroundColor(Color.BLACK)
-            normalHudContainer.visibility = View.GONE
-            blackConsoleContainer.visibility = View.VISIBLE
+            if (blackConsoleContainer.visibility != View.VISIBLE) {
+                rootLayout.setBackgroundColor(Color.BLACK)
+                normalHudContainer.visibility = View.GONE
+                blackConsoleContainer.visibility = View.VISIBLE
+            }
         } else {
-            rootLayout.setBackgroundColor(Color.parseColor("#060B14"))
-            blackConsoleContainer.visibility = View.GONE
-            normalHudContainer.visibility = View.VISIBLE
+            if (normalHudContainer.visibility != View.VISIBLE) {
+                rootLayout.setBackgroundColor(Color.parseColor("#060B14"))
+                blackConsoleContainer.visibility = View.GONE
+                normalHudContainer.visibility = View.VISIBLE
+            }
         }
     }
 
@@ -842,14 +913,8 @@ class MainActivity : Activity() {
         val slots = Rejoiner.slots.values.sortedBy { it.pkg }
         val activeCount = slots.count { it.status == "ACTIVE" }
 
-        val memParts = SuShell.exec("free -m | awk '/Mem:/ {print \$2\" \"\$3}'").trim().split(Regex("\\s+"))
-        var ramPctVal = 0f
-        if (memParts.size >= 2) {
-            val tot = memParts[0].toFloatOrNull() ?: 1f
-            val used = memParts[1].toFloatOrNull() ?: 0f
-            ramPctVal = if (tot > 0f) (used * 100f / tot) else 0f
-            arcGauge.ramPct = ramPctVal
-        }
+        val ramPctVal = readRamPercentFast()
+        arcGauge.ramPct = ramPctVal
         arcGauge.activeSlots = activeCount
         arcGauge.totalSlots = slots.size.coerceAtLeast(1)
         arcGauge.invalidate()
@@ -873,151 +938,166 @@ class MainActivity : Activity() {
                 blackLogScrollView.post { blackLogScrollView.fullScroll(View.FOCUS_DOWN) }
             }
 
-            blackCardsContainer.removeAllViews()
             val displaySlots = slots.filter { it.username.isNotBlank() || it.status != "EMPTY" }.ifEmpty { slots }
-            if (displaySlots.isEmpty()) {
-                blackCardsContainer.addView(TextView(this).apply {
-                    text = "No Roblox clone accounts detected."
-                    textSize = 11f
-                    setTypeface(Typeface.MONOSPACE)
-                    setTextColor(Color.parseColor("#64748B"))
-                    setPadding(dp(4), dp(8), dp(4), dp(8))
-                })
-            } else {
-                for (s in displaySlots) {
-                    val isLoggedOut = s.status == "LOGGED_OUT" || s.status == "REVOKED"
-                    val isEmpty = s.status == "EMPTY" && s.username.isBlank()
-                    val isOnline = !isLoggedOut && !isEmpty &&
-                        (s.reportedOnline || (s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L))
-
-                    val borderHex = when {
-                        isLoggedOut -> "#EF4444"
-                        isEmpty -> "#475569"
-                        s.paused || s.status == "COOLDOWN" -> "#F59E0B"
-                        isOnline -> "#22C55E"
-                        s.status == "OFFLINE" -> "#EF4444"
-                        else -> "#38BDF8"
-                    }
-                    val statusBadge = when {
-                        isLoggedOut -> "🔴 Logged Out"
-                        isEmpty -> "⚪ Empty"
-                        s.paused -> "⏸️ PAUSED"
-                        s.status == "COOLDOWN" -> "🛡️ 268 COOLDOWN"
-                        isOnline -> "🟢 ONLINE • ${s.gameState}"
-                        s.status == "OFFLINE" -> "🔴 REJOINING • ${s.gameState}"
-                        else -> "🔵 ${s.gameState.uppercase()}"
-                    }
-
-                    val card = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        background = cardBg("#060A12", borderHex)
-                        setPadding(dp(11), dp(8), dp(11), dp(8))
-                        layoutParams = LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                        ).apply { bottomMargin = dp(6) }
-                    }
-
-                    val uName = s.username.ifBlank { "(Empty Slot)" }
-                    val slotTag = s.pkg.removePrefix("com.roblox.")
-                    val pingAgoStr = when {
-                        isLoggedOut || isEmpty -> "—"
-                        s.lastPingMs > 0L -> "${(now - s.lastPingMs) / 1000L}s ago"
-                        else -> "Waiting..."
-                    }
-                    val placeStr = if (isLoggedOut || isEmpty) "—" else s.placeId.ifBlank { "Auto" }
-                    val ramStr = if (s.memMb > 0) "${s.memMb} MB" else "—"
-
-                    card.addView(TextView(this).apply {
-                        text = "User        : $uName  [$slotTag]"
-                        textSize = 11.5f
-                        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                        setTextColor(Color.parseColor("#F8FAFC"))
-                    })
-                    card.addView(TextView(this).apply {
-                        text = "Status      : $statusBadge"
+            val newCardsSig = displaySlots.joinToString("|") { s ->
+                val pingBucket = if (s.lastPingMs > 0L) ((now - s.lastPingMs) / 3000L).toString() else "w"
+                "${s.pkg}:${s.username}:${s.status}:${s.gameState}:${s.fps}:${s.pingMs}:${s.memMb}:${s.placeId}:${s.reportedOnline}:$pingBucket"
+            }
+            if (newCardsSig != lastBlackCardsSig) {
+                lastBlackCardsSig = newCardsSig
+                blackCardsContainer.removeAllViews()
+                if (displaySlots.isEmpty()) {
+                    blackCardsContainer.addView(TextView(this).apply {
+                        text = "No Roblox clone accounts detected."
                         textSize = 11f
-                        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                        setTextColor(Color.parseColor(borderHex))
-                    })
-                    card.addView(TextView(this).apply {
-                        text = "FPS         : ${s.fps} FPS   •   Ping : ${s.pingMs} ms"
-                        textSize = 10.5f
                         setTypeface(Typeface.MONOSPACE)
-                        setTextColor(Color.parseColor("#38BDF8"))
+                        setTextColor(Color.parseColor("#64748B"))
+                        setPadding(dp(4), dp(8), dp(4), dp(8))
                     })
-                    card.addView(TextView(this).apply {
-                        text = "Latest Ping : $pingAgoStr   •   Place : $placeStr   •   RAM : $ramStr"
-                        textSize = 10f
-                        setTypeface(Typeface.MONOSPACE)
-                        setTextColor(Color.parseColor("#94A3B8"))
-                    })
+                } else {
+                    for (s in displaySlots) {
+                        val isLoggedOut = s.status == "LOGGED_OUT" || s.status == "REVOKED"
+                        val isEmpty = s.status == "EMPTY" && s.username.isBlank()
+                        val isOnline = !isLoggedOut && !isEmpty &&
+                            (s.reportedOnline || (s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L))
 
-                    blackCardsContainer.addView(card)
+                        val borderHex = when {
+                            isLoggedOut -> "#EF4444"
+                            isEmpty -> "#475569"
+                            s.paused || s.status == "COOLDOWN" -> "#F59E0B"
+                            isOnline -> "#22C55E"
+                            s.status == "OFFLINE" -> "#EF4444"
+                            else -> "#38BDF8"
+                        }
+                        val statusBadge = when {
+                            isLoggedOut -> "🔴 Logged Out"
+                            isEmpty -> "⚪ Empty"
+                            s.paused -> "⏸️ PAUSED"
+                            s.status == "COOLDOWN" -> "🛡️ 268 COOLDOWN"
+                            isOnline -> "🟢 ONLINE • ${s.gameState}"
+                            s.status == "OFFLINE" -> "🔴 REJOINING • ${s.gameState}"
+                            else -> "🔵 ${s.gameState.uppercase()}"
+                        }
+
+                        val card = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            background = cardBg("#060A12", borderHex)
+                            setPadding(dp(11), dp(8), dp(11), dp(8))
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(6) }
+                        }
+
+                        val uName = s.username.ifBlank { "(Empty Slot)" }
+                        val slotTag = s.pkg.removePrefix("com.roblox.")
+                        val pingAgoStr = when {
+                            isLoggedOut || isEmpty -> "—"
+                            s.lastPingMs > 0L -> "${(now - s.lastPingMs) / 1000L}s ago"
+                            else -> "Waiting..."
+                        }
+                        val placeStr = if (isLoggedOut || isEmpty) "—" else s.placeId.ifBlank { "Auto" }
+                        val ramStr = if (s.memMb > 0) "${s.memMb} MB" else "—"
+
+                        card.addView(TextView(this).apply {
+                            text = "User        : $uName  [$slotTag]"
+                            textSize = 11.5f
+                            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                            setTextColor(Color.parseColor("#F8FAFC"))
+                        })
+                        card.addView(TextView(this).apply {
+                            text = "Status      : $statusBadge"
+                            textSize = 11f
+                            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                            setTextColor(Color.parseColor(borderHex))
+                        })
+                        card.addView(TextView(this).apply {
+                            text = "FPS         : ${s.fps} FPS   •   Ping : ${s.pingMs} ms"
+                            textSize = 10.5f
+                            setTypeface(Typeface.MONOSPACE)
+                            setTextColor(Color.parseColor("#38BDF8"))
+                        })
+                        card.addView(TextView(this).apply {
+                            text = "Latest Ping : $pingAgoStr   •   Place : $placeStr   •   RAM : $ramStr"
+                            textSize = 10f
+                            setTypeface(Typeface.MONOSPACE)
+                            setTextColor(Color.parseColor("#94A3B8"))
+                        })
+
+                        blackCardsContainer.addView(card)
+                    }
                 }
             }
             return
         }
 
         // Standard Fleet Tab Slot Matrix
-        slotMatrixContainer.removeAllViews()
-        if (slots.isEmpty()) {
-            slotMatrixContainer.addView(TextView(this).apply {
-                text = "No com.roblox.clien* clones detected."
-                textSize = 11f
-                setTextColor(Color.parseColor("#64748B"))
-            })
-        } else {
-            for (s in slots) {
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = cardBg("#0B1220", "#1E293B")
-                    setPadding(dp(10), dp(7), dp(10), dp(7))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = dp(6) }
+        val newMatrixSig = slots.joinToString("|") { s ->
+            val pingBucket = if (s.lastPingMs > 0L) ((now - s.lastPingMs) / 3000L).toString() else "n"
+            "${s.pkg}:${s.username}:${s.status}:${s.gameState}:${s.fps}:${s.pingMs}:${s.memMb}:$pingBucket"
+        }
+        if (newMatrixSig != lastNormalMatrixSig) {
+            lastNormalMatrixSig = newMatrixSig
+            slotMatrixContainer.removeAllViews()
+            if (slots.isEmpty()) {
+                slotMatrixContainer.addView(TextView(this).apply {
+                    text = "No com.roblox.clien* clones detected."
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#64748B"))
+                })
+            } else {
+                for (s in slots) {
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = cardBg("#0B1220", "#1E293B")
+                        setPadding(dp(10), dp(7), dp(10), dp(7))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(6) }
+                    }
+                    val dotColor = when (s.status) {
+                        "ACTIVE" -> "#22C55E"
+                        "PAUSED", "COOLDOWN", "NO_DELTA_KEY" -> "#F59E0B"
+                        "LOGGED_OUT", "REVOKED", "OFFLINE" -> "#EF4444"
+                        else -> "#475569"
+                    }
+                    val dot = TextView(this).apply {
+                        text = "● "
+                        textSize = 13f
+                        setTextColor(Color.parseColor(dotColor))
+                    }
+                    val infoCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val nameTv = TextView(this).apply {
+                        val u = s.username.ifBlank { "(Empty Slot)" }
+                        text = "$u  [${s.pkg.removePrefix("com.roblox.")}]"
+                        textSize = 11.5f
+                        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#F1F5F9"))
+                    }
+                    val subTv = TextView(this).apply {
+                        val pingAgo = if (s.lastPingMs > 0) "${(now - s.lastPingMs) / 1000}s ago" else "no ping"
+                        val stateLabel = if (s.status == "LOGGED_OUT" || s.status == "REVOKED") "Logged Out" else "${s.status} • ${s.gameState}"
+                        text = "$stateLabel • ${s.fps} FPS • ${s.pingMs}ms • ${s.memMb}MB ($pingAgo)"
+                        textSize = 10f
+                        setTypeface(Typeface.MONOSPACE)
+                        setTextColor(Color.parseColor("#94A3B8"))
+                    }
+                    infoCol.addView(nameTv)
+                    infoCol.addView(subTv)
+                    card.addView(dot)
+                    card.addView(infoCol)
+                    slotMatrixContainer.addView(card)
                 }
-                val dotColor = when (s.status) {
-                    "ACTIVE" -> "#22C55E"
-                    "PAUSED", "COOLDOWN", "NO_DELTA_KEY" -> "#F59E0B"
-                    "LOGGED_OUT", "REVOKED", "OFFLINE" -> "#EF4444"
-                    else -> "#475569"
-                }
-                val dot = TextView(this).apply {
-                    text = "● "
-                    textSize = 13f
-                    setTextColor(Color.parseColor(dotColor))
-                }
-                val infoCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                val nameTv = TextView(this).apply {
-                    val u = s.username.ifBlank { "(Empty Slot)" }
-                    text = "$u  [${s.pkg.removePrefix("com.roblox.")}]"
-                    textSize = 11.5f
-                    setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#F1F5F9"))
-                }
-                val subTv = TextView(this).apply {
-                    val pingAgo = if (s.lastPingMs > 0) "${(now - s.lastPingMs) / 1000}s ago" else "no ping"
-                    val stateLabel = if (s.status == "LOGGED_OUT" || s.status == "REVOKED") "Logged Out" else "${s.status} • ${s.gameState}"
-                    text = "$stateLabel • ${s.fps} FPS • ${s.pingMs}ms • ${s.memMb}MB ($pingAgo)"
-                    textSize = 10f
-                    setTypeface(Typeface.MONOSPACE)
-                    setTextColor(Color.parseColor("#94A3B8"))
-                }
-                infoCol.addView(nameTv)
-                infoCol.addView(subTv)
-                card.addView(dot)
-                card.addView(infoCol)
-                slotMatrixContainer.addView(card)
             }
         }
     }
 
     private fun loadFieldsFromPrefs() {
         val cfg = Rejoiner.loadConfig(this)
+        cachedRjEnabled = cfg.enabled
         tokenInput.setText(PilotCore.getToken(this))
         allowedIdsInput.setText(PilotCore.getAllowedIdsRaw(this))
         cloudInput.setText(PilotCore.getCloud(this))
@@ -1050,6 +1130,8 @@ class MainActivity : Activity() {
         val ids = allowedIdsInput.text.toString().trim()
         val upd = updateUrlInput.text.toString().trim()
         val wantAutoBot = autoStartBotSwitch.isChecked
+        val wantRj = autoRejoinSwitch.isChecked
+        cachedRjEnabled = wantRj
 
         PilotCore.setShouldAutoStart(this, wantAutoBot)
         PilotCore.setKeyHostFlag(this, keyHostSwitch.isChecked)
@@ -1061,7 +1143,7 @@ class MainActivity : Activity() {
         Rejoiner.saveConfig(
             this,
             prev.copy(
-                enabled = autoRejoinSwitch.isChecked,
+                enabled = wantRj,
                 autoStartOnBoot = wantAutoBot,
                 targetPlaceId = placeIdInput.text.toString().trim(),
                 privateServerLinks = vipInput.text.toString().trim(),

@@ -203,7 +203,6 @@ object Rejoiner {
         return count
     }
 
-    /** If UGPhone bounced to the Home launcher, return cleanly to Pilot's console instead of sitting on Home. */
     private fun returnToConsoleIfOnHome(ctx: Context) {
         val focus = SuShell.exec(
             "dumpsys window displays 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 3; " +
@@ -243,7 +242,7 @@ object Rejoiner {
         if (slot.userId <= 0L) slot.userId = resolveUserId(slot.username)
         if (slot.userId <= 0L) return -1
 
-        val cookie = SessionVault.extractCookie(slot.pkg)
+        val cookie = extractCookieWithWalFallback(slot.pkg)
         return runCatching {
             val payload = JSONObject()
                 .put("userIds", JSONArray().put(slot.userId))
@@ -267,70 +266,98 @@ object Rejoiner {
         }.getOrDefault(-1)
     }
 
+    /** Extracts .ROBLOSECURITY from SQLite Cookies AND its Cookies-wal journal so unflushed logins are never missed. */
+    fun extractCookieWithWalFallback(pkg: String): String {
+        val primary = SessionVault.extractCookie(pkg)
+        if (primary.length >= 40) return primary
+        val raw = SuShell.exec(
+            "grep -aoE '_\\|WARNING:-DO-NOT-SHARE-THIS--[A-Za-z0-9_.-]{40,}' " +
+            "'/data/data/$pkg/app_webview/Default/Cookies' '/data/data/$pkg/app_webview/Default/Cookies-wal' 2>/dev/null | tail -n 1"
+        ).trim()
+        return if (raw.length >= 40) raw else ""
+    }
+
+    /** Reads both UserName and positive UserId from Roblox's appStorage.json / shared_prefs (Roblox writes UserId=-1 on logout). */
+    fun readDiskAccount(pkg: String): Pair<String, Long> {
+        val raw = SuShell.exec(
+            "cat '/data/data/$pkg/files/appData/LocalStorage/appStorage.json' 2>/dev/null; " +
+            "grep -rnEI 'UserName|Username|UserId' '/data/data/$pkg/shared_prefs/' 2>/dev/null | head -n 5"
+        )
+        val userRx = Regex("""(?:UserName|Username)["'>:\s]+([a-zA-Z0-9_]{3,20})""")
+        val idRx = Regex("""(?:UserId|userId)["'>:\s]+(-?\d+)""")
+        val user = userRx.find(raw)?.groupValues?.get(1).orEmpty()
+        val uid = idRx.find(raw)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        return user to uid
+    }
+
     fun forceRescanSlot(ctx: Context, pkg: String): CloneSlot {
         val slot = slots.getOrPut(pkg) { CloneSlot(pkg) }
-        val cookie = SessionVault.extractCookie(pkg)
-        val validUser = if (cookie.length >= 40) SessionVault.validateCookie(cookie) else null
-        if (!validUser.isNullOrEmpty()) {
-            slot.username = validUser
-            if (!slot.paused) slot.status = "ACTIVE"
-            ctx.applicationContext.getSharedPreferences("pilot_hist", Context.MODE_PRIVATE)
-                .edit().putString(pkg, validUser).apply()
-            SessionVault.snapshot(ctx, pkg, validUser)
-        } else {
-            val histUser = PilotCore.getSlotHistoryUser(ctx, pkg).ifEmpty { PilotCore.readDiskUsername(pkg) }
-            if (histUser.isNotEmpty()) {
-                slot.username = histUser
-                if (slot.status != "REVOKED") slot.status = "LOGGED_OUT"
-                slot.gameState = "Logged Out"
-            } else {
-                slot.username = ""
-                slot.status = "EMPTY"
-                slot.gameState = "Empty"
-            }
-        }
+        slot.status = "EMPTY"
+        hasLoggedInAccount(ctx, pkg)
         return slot
     }
 
     /**
-     * Strictly verifies that the clone has a LIVE, VALID logged-in Roblox session before opening.
-     * Prevents launching Logged-Out clones that still have stale cookies/usernames on disk.
+     * Checks disk session (Cookies + Cookies-wal + appStorage.json UserName/UserId) first so
+     * rate-limited or offline API checks never falsely mark an active account as Logged Out.
      */
     fun hasLoggedInAccount(ctx: Context, pkg: String): Boolean {
         val slot = slots.getOrPut(pkg) { CloneSlot(pkg) }
-        if (slot.status == "REVOKED") return false
+        val hp = ctx.applicationContext.getSharedPreferences("pilot_hist", Context.MODE_PRIVATE)
 
-        val cookie = SessionVault.extractCookie(pkg)
-        val diskUser = PilotCore.readDiskUsername(pkg)
+        val cookie = extractCookieWithWalFallback(pkg)
+        val (diskUser, diskUid) = readDiskAccount(pkg)
+        val histUser = hp.getString(pkg, "").orEmpty()
 
-        if (cookie.length >= 40 && diskUser.isNotEmpty()) {
-            val verifiedUser = SessionVault.validateCookie(cookie)
-            if (!verifiedUser.isNullOrEmpty()) {
-                if (slot.username != verifiedUser) slot.username = verifiedUser
-                if (!slot.paused && (slot.status == "EMPTY" || slot.status == "LOGGED_OUT")) {
-                    slot.status = "ACTIVE"
+        // 1. Active session on disk: either a .ROBLOSECURITY cookie exists OR appStorage.json has UserName + positive UserId
+        if (cookie.length >= 40 || (diskUser.isNotEmpty() && diskUid > 0L)) {
+            val apiUser = if (cookie.length >= 40) SessionVault.validateCookie(cookie) else null
+            val resolvedUser = apiUser?.takeIf { it.isNotEmpty() }
+                ?: diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
+
+            if (resolvedUser.isNotEmpty()) {
+                slot.username = resolvedUser
+                if (diskUid > 0L) slot.userId = diskUid
+                if (!slot.paused) slot.status = "ACTIVE"
+                if (slot.gameState == "Logged Out" || slot.gameState == "Empty") {
+                    slot.gameState = "Ready"
                 }
+                if (hp.getString(pkg, null) != resolvedUser) {
+                    hp.edit().putString(pkg, resolvedUser).apply()
+                }
+                SessionVault.snapshot(ctx, pkg, resolvedUser)
                 return true
             }
         }
 
-        // Try restoring a valid backup from SessionVault
+        // 2. Disk has no active session — check SessionVault backup before concluding Logged Out / Empty
         val (res, restoredUser) = SessionVault.tryRestore(ctx, pkg)
         return when (res) {
             SessionVault.RestoreResult.RESTORED -> {
                 slot.username = restoredUser
-                slot.status = "ACTIVE"
+                if (!slot.paused) slot.status = "ACTIVE"
+                if (slot.gameState == "Logged Out" || slot.gameState == "Empty") {
+                    slot.gameState = "Ready"
+                }
                 true
             }
             SessionVault.RestoreResult.REVOKED -> {
-                slot.status = "REVOKED"
-                slot.gameState = "Logged Out"
+                val knownUser = histUser.ifEmpty { diskUser }.ifEmpty { slot.username }
+                if (knownUser.isNotEmpty()) {
+                    slot.username = knownUser
+                    slot.status = "LOGGED_OUT"
+                    slot.gameState = "Logged Out"
+                } else {
+                    slot.username = ""
+                    slot.status = "EMPTY"
+                    slot.gameState = "Empty"
+                }
                 false
             }
             SessionVault.RestoreResult.NO_BACKUP -> {
-                val histUser = PilotCore.getSlotHistoryUser(ctx, pkg).ifEmpty { diskUser }
-                if (histUser.isNotEmpty()) {
-                    slot.username = histUser
+                val knownUser = histUser.ifEmpty { diskUser }.ifEmpty { slot.username }
+                if (knownUser.isNotEmpty()) {
+                    slot.username = knownUser
                     slot.status = "LOGGED_OUT"
                     slot.gameState = "Logged Out"
                 } else {
@@ -499,9 +526,10 @@ object Rejoiner {
             PilotCore.log("[REJOINER] Started — verifying sessions & launching logged-in clones")
             runCatching { killAllAndStaggeredRejoin(ctx, reason = "Auto-Rejoiner started") }
 
+            var tickCount = 0
             while (running.get() && isBotActive(gen)) {
                 if (!sleepWhileActive(3_500L, gen)) break
-                runCatching { tickWatchdog(ctx, gen) }
+                runCatching { tickWatchdog(ctx, gen, tickCount++) }
             }
             PilotCore.log("[REJOINER] Stopped")
         }.apply { isDaemon = true; start() }
@@ -525,7 +553,7 @@ object Rejoiner {
         PilotCore.log("[REJOINER] Hard-stopped")
     }
 
-    private fun tickWatchdog(ctx: Context, gen: Long) {
+    private fun tickWatchdog(ctx: Context, gen: Long, tickCount: Int) {
         if (!isBotActive(gen) || KeyAutomator.isRunning()) return
 
         val cfg = loadConfig(ctx)
@@ -533,7 +561,6 @@ object Rejoiner {
         val list = discoverClones()
         val now = System.currentTimeMillis()
 
-        // Read exact untruncated package names & VmRSS memory directly from /proc/[0-9]*/cmdline
         val procDump = SuShell.exec(
             "echo '===PROC==='; for f in /proc/[0-9]*/cmdline; do " +
             "pkg=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
@@ -568,11 +595,17 @@ object Rejoiner {
                 slot.status = "COOLDOWN"
                 continue
             }
-            // Never launch or monitor Empty / Logged Out / Revoked slots
+
+            // Re-verify LOGGED_OUT / EMPTY slots periodically so valid sessions never stay stuck
             if (slot.username.isBlank() || slot.status == "EMPTY" || slot.status == "LOGGED_OUT" || slot.status == "REVOKED") {
-                slot.memMb = 0
-                slot.fps = 0
-                slot.pingMs = 0
+                if (tickCount % 6 == 0 && hasLoggedInAccount(ctx, slot.pkg)) {
+                    PilotCore.log("[REJOINER] Detected active session for ${slot.username} (${slot.pkg.removePrefix("com.roblox.")}) -> launching")
+                    queueStaggeredLaunch(ctx, slot, "Session detected", gen)
+                } else {
+                    slot.memMb = 0
+                    slot.fps = 0
+                    slot.pingMs = 0
+                }
                 continue
             }
 
@@ -590,7 +623,7 @@ object Rejoiner {
 
             if (sinceLaunch < 15_000L) continue
 
-            // 1. Only rejoin if the Linux process actually closed/crashed (NEVER kill a running clone just because UGPhone iconified it!)
+            // 1. Rejoin if the Linux process closed/crashed
             if (!hasProcess) {
                 slot.status = "OFFLINE"
                 slot.gameState = "Closed"
@@ -612,7 +645,7 @@ object Rejoiner {
                 continue
             }
 
-            // 3. Passive Presence API telemetry every 20s (populates Place ID & In-Game status without killing running clones)
+            // 3. Passive Presence API telemetry every 20s
             if ((now - slot.lastPresenceCheckMs) > 20_000L) {
                 slot.lastPresenceCheckMs = now
                 val presence = checkRobloxPresence(slot)
@@ -647,7 +680,7 @@ object Rejoiner {
                 if (forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return@execute
                 if (running.get() && expectedGen != sessionGeneration.get()) return@execute
                 if (slot.paused || !hasLoggedInAccount(ctx, slot.pkg)) {
-                    PilotCore.log("[REJOINER] Skipped ${slot.username.ifBlank { slot.pkg }} (Logged Out / Empty)")
+                    PilotCore.log("[REJOINER] Skipped ${slot.username.ifBlank { slot.pkg }} (${slot.gameState})")
                     return@execute
                 }
 
@@ -659,7 +692,6 @@ object Rejoiner {
                     if (!sleepWhileLaunchActive(300L, expectedLaunchGen)) return@execute
                 }
 
-                // Launch cleanly in Roblox's native window without forcing freeform mode 5 (prevents UGPhone icon collapse)
                 val deepLink = buildLaunchUri(cfg, slot)
                 if (deepLink.isNotBlank()) {
                     SuShell.exec("am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1")
@@ -693,7 +725,6 @@ object Rejoiner {
         val killedCount = killAllRobloxInstances()
         PilotCore.scanRbx(ctx)
 
-        // Strictly filter to verified logged-in accounts ONLY — never open Logged Out or Empty slots
         val allClones = discoverClones()
         val eligible = mutableListOf<CloneSlot>()
         for (s in allClones) {
@@ -728,7 +759,6 @@ object Rejoiner {
             queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = true)
         }
 
-        // After launching clones, if UGPhone resisted and dropped to Home launcher, return back to the Pilot console
         launchExec.execute {
             if (!forceStopped.get() && launchGeneration.get() == lGen) {
                 if (sleepWhileLaunchActive(1500L, lGen)) {
