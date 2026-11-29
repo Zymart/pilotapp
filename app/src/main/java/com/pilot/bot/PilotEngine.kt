@@ -699,6 +699,20 @@ object PilotCore {
         return true to started
     }
 
+    /** Automatically enables system-wide AdGuard DNS ad blocking (blocks popup overlays & redirects without breaking key portals). */
+    @Synchronized
+    fun enableSystemAdBlocker() {
+        val curDns = SuShell.exec("settings get global private_dns_specifier 2>/dev/null").trim()
+        val curMode = SuShell.exec("settings get global private_dns_mode 2>/dev/null").trim()
+        if (curMode != "hostname" || curDns != "dns.adguard-dns.com") {
+            SuShell.exec(
+                "settings put global private_dns_mode hostname >/dev/null 2>&1; " +
+                "settings put global private_dns_specifier dns.adguard-dns.com >/dev/null 2>&1"
+            )
+            log("[ADBLOCK] Enabled system AdGuard DNS (dns.adguard-dns.com)")
+        }
+    }
+
     @Synchronized
     fun autoGrantRootAndPerms(c: Context): Boolean {
         val idOut = SuShell.exec("id")
@@ -717,8 +731,9 @@ object PilotCore {
             pm grant $pkg android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1
         """.trimIndent()
         SuShell.exec(cmds)
+        enableSystemAdBlocker()
         installAutoExec(c)
-        log("[ROOT] Auto-granted root, overlay, battery whitelist & autoexec")
+        log("[ROOT] Auto-granted root, overlay, battery whitelist, ad blocker & autoexec")
         return true
     }
 
@@ -1219,8 +1234,18 @@ class DiscordBot(private val ctx: Context) {
     @Volatile private var alive = true
     @Volatile private var activeChannelId: String = ""
 
+    // First-Connected Handler Election + Automatic Failover
+    private val connectedAtMs = System.currentTimeMillis()
+    private val myHandlerId: String by lazy { "$connectedAtMs:${PilotCore.getCloud(ctx)}" }
+    private val activePeerHandlers = ConcurrentHashMap<String, Long>() // handlerId -> lastSeenMs
+    @Volatile private var isMainHandler = false
+    private var handlerBeatTask: ScheduledFuture<*>? = null
+
     fun start() {
         activeChannelId = PilotCore.getSsChannel(ctx)
+        activePeerHandlers[myHandlerId] = System.currentTimeMillis()
+        recomputeMainHandler()
+
         PilotCore.onAlert = { title, body ->
             val targetCh = activeChannelId.ifEmpty { PilotCore.getSsChannel(ctx) }
             if (targetCh.isNotEmpty()) {
@@ -1247,13 +1272,54 @@ class DiscordBot(private val ctx: Context) {
                 }
             }
         }
+
+        handlerBeatTask = exec.scheduleAtFixedRate({
+            runCatching {
+                val now = System.currentTimeMillis()
+                activePeerHandlers[myHandlerId] = now
+                activePeerHandlers.entries.removeIf { (now - it.value) > 22_000L }
+                recomputeMainHandler()
+
+                val ch = activeChannelId.ifEmpty { PilotCore.getSsChannel(ctx) }
+                if (ch.isNotEmpty() && botId.isNotEmpty()) {
+                    val sentRaw = apiPost(
+                        "https://discord.com/api/v10/channels/$ch/messages",
+                        JSONObject().put("content", "PILOT_HANDLER_BEAT::$myHandlerId")
+                    )
+                    val sentId = runCatching { JSONObject(sentRaw).getString("id") }.getOrDefault("")
+                    if (sentId.isNotEmpty()) {
+                        Thread.sleep(600L)
+                        apiDelete("https://discord.com/api/v10/channels/$ch/messages/$sentId")
+                    }
+                }
+            }
+        }, 2, 10, TimeUnit.SECONDS)
+
         connect()
+    }
+
+    @Synchronized
+    private fun recomputeMainHandler() {
+        val now = System.currentTimeMillis()
+        activePeerHandlers[myHandlerId] = now
+        val livePeers = activePeerHandlers.filterValues { (now - it) <= 22_000L }.keys
+        val leader = livePeers.minWithOrNull(compareBy<String>(
+            { it.substringBefore(':').toLongOrNull() ?: Long.MAX_VALUE },
+            { it }
+        )) ?: myHandlerId
+
+        val wasMain = isMainHandler
+        isMainHandler = (leader == myHandlerId)
+        if (isMainHandler && !wasMain) {
+            PilotCore.log("[HANDLER] ${PilotCore.getCloud(ctx)} elected as MAIN Discord Handler")
+        }
     }
 
     fun stop() {
         alive = false
         PilotCore.onAlert = null
         PilotCore.onTriggerHostDistribute = null
+        handlerBeatTask?.cancel(true)
         hbTask?.cancel(true)
         ws?.close(1000, "Stopped")
         exec.shutdownNow()
@@ -1368,31 +1434,36 @@ class DiscordBot(private val ctx: Context) {
         val myCloud = PilotCore.getCloud(ctx)
         val titlePrefix = "🔄 Pilot OTA Update"
 
-        val initialJitter = (abs(myCloud.hashCode()) % 18) * 95L
-        if (initialJitter > 0) runCatching { Thread.sleep(initialJitter) }
+        if (!isMainHandler) {
+            runCatching { Thread.sleep(1100L) }
+        }
 
         var canonical = findCanonicalEmbedMessage(ch, anchorMsgId, titlePrefix)
-        if (canonical == null) {
+        if (canonical == null && isMainHandler) {
             val postedRaw = sendEmbed(
                 ch,
                 "$titlePrefix — 1 Cloud Updating...",
                 "• **$myCloud:** ⏳ Downloading & installing...",
                 COLOR_BLUE
             )
-            val postedId = runCatching { JSONObject(postedRaw).getString("id") }.getOrDefault("")
-            runCatching { Thread.sleep(380L) }
-            val check = findCanonicalEmbedMessage(ch, anchorMsgId, titlePrefix)
-            if (check != null && postedId.isNotEmpty() && check.optString("id") != postedId) {
-                apiDelete("https://discord.com/api/v10/channels/$ch/messages/$postedId")
-                canonical = check
-            } else if (postedId.isNotEmpty()) {
+            canonical = runCatching { JSONObject(postedRaw) }.getOrNull()
+        } else if (canonical == null) {
+            runCatching { Thread.sleep(1200L) }
+            canonical = findCanonicalEmbedMessage(ch, anchorMsgId, titlePrefix)
+            if (canonical == null) {
+                val postedRaw = sendEmbed(
+                    ch,
+                    "$titlePrefix — 1 Cloud Updating...",
+                    "• **$myCloud:** ⏳ Downloading & installing...",
+                    COLOR_BLUE
+                )
                 canonical = runCatching { JSONObject(postedRaw) }.getOrNull()
             }
         }
 
         val targetMsgId = canonical?.optString("id").orEmpty()
-        if (targetMsgId.isNotEmpty()) {
-            val stagger = ((abs(myCloud.hashCode()) % 28) * 180L) + 250L
+        if (targetMsgId.isNotEmpty() && !isMainHandler) {
+            val stagger = ((abs(myCloud.hashCode()) % 24) * 180L) + 350L
             runCatching { Thread.sleep(stagger) }
             patchSharedUpdateLine(ch, targetMsgId, myCloud, "⏳ Downloading & installing...")
         }
@@ -1493,14 +1564,14 @@ class DiscordBot(private val ctx: Context) {
         }
 
         if (matches.isEmpty()) {
-            if (triggerMsgId.isNotEmpty()) {
-                runCatching { Thread.sleep(2600L) }
+            if (triggerMsgId.isNotEmpty() && isMainHandler) {
+                runCatching { Thread.sleep(2400L) }
                 if (!hasBotRepliedAfter(ch, triggerMsgId)) {
-                    postSingleCoordinatorEmbed(
-                        ch, triggerMsgId,
+                    sendEmbed(
+                        ch,
                         "⚠️ Account Not Found",
                         "No matching account found for `$query` on any online cloud phone.",
-                        COLOR_AMBER, null
+                        COLOR_AMBER
                     )
                 }
             }
@@ -1782,6 +1853,8 @@ class DiscordBot(private val ctx: Context) {
                     val userObj = d.getJSONObject("user")
                     botId = userObj.optString("id", "")
                     val u = userObj.getString("username")
+                    activePeerHandlers[myHandlerId] = System.currentTimeMillis()
+                    recomputeMainHandler()
                     PilotCore.log("[ONLINE] $u | ${PilotCore.getCloud(ctx)} (${PilotCore.APP_VERSION})")
                 } else if (type == "MESSAGE_CREATE") onMessageCreate(d)
                 else if (type == "INTERACTION_CREATE") interactionExec.execute { onInteraction(d) }
@@ -1799,6 +1872,15 @@ class DiscordBot(private val ctx: Context) {
         val cl = PilotCore.getCloud(ctx)
 
         if (authorId == botId) {
+            if (content.startsWith("PILOT_HANDLER_BEAT::")) {
+                val peerId = content.removePrefix("PILOT_HANDLER_BEAT::").trim()
+                if (peerId.isNotEmpty()) {
+                    activePeerHandlers[peerId] = System.currentTimeMillis()
+                    recomputeMainHandler()
+                }
+                return
+            }
+
             val atts = d.optJSONArray("attachments")
             if (atts != null && atts.length() > 0) {
                 val fname = atts.getJSONObject(0).optString("filename")
@@ -1875,7 +1957,9 @@ class DiscordBot(private val ctx: Context) {
         val arg = parts.getOrNull(1)?.trim() ?: ""
 
         when (cmd) {
-            "!help", "!commands" -> ioExec.execute { sendHelp(ch, msgId) }
+            "!help", "!commands" -> ioExec.execute {
+                if (isMainHandler) sendHelp(ch, msgId)
+            }
             "!version", "!ver" -> ioExec.execute {
                 collectAndPostSharedCloudMenu(ch, msgId, "scan_device", "📱 Online Pilot Fleet (${PilotCore.APP_VERSION})")
             }
@@ -1885,7 +1969,9 @@ class DiscordBot(private val ctx: Context) {
                 val slots = Rejoiner.discoverClones()
                 val active = slots.count { it.status == "ACTIVE" }
                 val cpuEntry = specs.entries.firstOrNull { it.key.startsWith("CPU") }
+                val roleTag = if (isMainHandler) "👑 Main Handler" else "📱 Worker Node"
                 val fields = listOf(
+                    Triple("Role", roleTag, true),
                     Triple("Slots", "**$active / ${slots.size}** ACTIVE", true),
                     Triple("RAM", specs["RAM"] ?: "N/A", true),
                     Triple(cpuEntry?.key ?: "CPU", cpuEntry?.value ?: "N/A", true),
@@ -1896,7 +1982,9 @@ class DiscordBot(private val ctx: Context) {
             "!addkeys" -> ioExec.execute {
                 val tokens = arg.split(Regex("\\s+")).filter { it.isNotBlank() }
                 if (tokens.isEmpty()) {
-                    postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Keys", "Usage: `!addkeys [host_cloud] <key1> <key2> <key3> <key4> <key5>`", COLOR_AMBER, null)
+                    if (isMainHandler) {
+                        sendEmbed(ch, "⚠️ Missing Keys", "Usage: `!addkeys [host_cloud] <key1> <key2> <key3> <key4> <key5>`", COLOR_AMBER)
+                    }
                     return@execute
                 }
                 val firstIsCloud = tokens.size >= 2 && tokens[0].length < 20 && !tokens[0].contains("_")
@@ -1904,11 +1992,7 @@ class DiscordBot(private val ctx: Context) {
                 val keyList = if (firstIsCloud) tokens.drop(1) else tokens
 
                 if (targetHost.isNotEmpty() && !PilotCore.matchesCloudTarget(ctx, targetHost)) return@execute
-                if (targetHost.isEmpty()) {
-                    val jitter = (abs(cl.hashCode()) % 12) * 100L
-                    if (jitter > 0) Thread.sleep(jitter)
-                    if (hasBotRepliedAfter(ch, msgId)) return@execute
-                }
+                if (targetHost.isEmpty() && !isMainHandler) return@execute
 
                 val entries = PilotCore.setKeyHostPool(ctx, cl, keyList)
                 if (entries.isEmpty()) {
@@ -1973,26 +2057,28 @@ class DiscordBot(private val ctx: Context) {
                     if (match != null) {
                         val (embed, rows) = buildNousigiEditorPayload(cl, match.user)
                         sendEmbed(ch, embed.getString("title"), embed.getString("description"), COLOR_PURPLE, extractFields(embed), rows)
-                    } else {
-                        runCatching { Thread.sleep(2600L) }
+                    } else if (isMainHandler) {
+                        runCatching { Thread.sleep(2400L) }
                         if (!hasBotRepliedAfter(ch, msgId)) {
-                            postSingleCoordinatorEmbed(ch, msgId, "⚠️ Account Not Found", "No account matching `$arg` found on any online UGPhone.", COLOR_AMBER, null)
+                            sendEmbed(ch, "⚠️ Account Not Found", "No account matching `$arg` found on any online UGPhone.", COLOR_AMBER)
                         }
                     }
                 }
             }
             "!createconfig", "!newconfig" -> ioExec.execute {
+                if (!isMainHandler) return@execute
                 val btn = JSONObject()
                     .put("type", 2)
                     .put("style", 1)
                     .put("label", "⚙️ Open Config Builder")
                     .put("custom_id", "pilot_cfg_btn:open:$cl")
                 val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(btn)))
-                val title = "🛠️ Pilot Sync Config Builder"
-                postSingleCoordinatorEmbed(
-                    ch, msgId, title,
+                sendEmbed(
+                    ch,
+                    "🛠️ Pilot Sync Config Builder",
                     "Click the button below to enter your **Bot Token** (include one `@` inside to bypass Discord's scanner) and **Allowed User/Role ID(s)** (comma-separated).",
-                    COLOR_BLUE, row
+                    COLOR_BLUE,
+                    components = row
                 )
             }
             "!login" -> ioExec.execute {
@@ -2007,8 +2093,8 @@ class DiscordBot(private val ctx: Context) {
             }
             "!rejoin" -> {
                 if (arg.isEmpty()) {
-                    ioExec.execute {
-                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Username", "Usage: `!rejoin <username>`", COLOR_AMBER, null)
+                    if (isMainHandler) {
+                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Username", "Usage: `!rejoin <username>`", COLOR_AMBER) }
                     }
                 } else {
                     ioExec.execute {
@@ -2022,10 +2108,10 @@ class DiscordBot(private val ctx: Context) {
                             sendEmbed(ch, "🔁 Force-Rejoining Account", "Restarting **${match.user}** (`${match.pkg}`) on **$cl**...", COLOR_BLUE)
                             val slot = Rejoiner.slots.getOrPut(match.pkg) { CloneSlot(match.pkg, username = match.user, status = "ACTIVE") }
                             Rejoiner.queueStaggeredLaunch(ctx, slot, "Manual !rejoin")
-                        } else {
-                            runCatching { Thread.sleep(2600L) }
+                        } else if (isMainHandler) {
+                            runCatching { Thread.sleep(2400L) }
                             if (!hasBotRepliedAfter(ch, msgId)) {
-                                postSingleCoordinatorEmbed(ch, msgId, "⚠️ Active Account Not Found", "No logged-in account found for `$arg` on any online cloud phone.", COLOR_AMBER, null)
+                                sendEmbed(ch, "⚠️ Active Account Not Found", "No logged-in account found for `$arg` on any online cloud phone.", COLOR_AMBER)
                             }
                         }
                     }
@@ -2051,20 +2137,21 @@ class DiscordBot(private val ctx: Context) {
                 val url = tokens.firstOrNull { it.startsWith("http", true) }.orEmpty()
                 val targetCloud = tokens.firstOrNull { !it.startsWith("http", true) }.orEmpty()
                 if (url.isEmpty()) {
-                    ioExec.execute {
-                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing URL", "Usage: `!getkey [cloud] <platorelay_url>`", COLOR_AMBER, null)
+                    if (isMainHandler) {
+                        ioExec.execute { sendEmbed(ch, "⚠️ Missing URL", "Usage: `!getkey [cloud] <platorelay_url>`", COLOR_AMBER) }
                     }
                     return
                 }
                 if (targetCloud.isNotEmpty() && !PilotCore.matchesCloudTarget(ctx, targetCloud)) return
+                if (targetCloud.isEmpty() && !isMainHandler) return
                 ioExec.execute {
                     if (targetCloud.isEmpty()) {
-                        val won = postSingleCoordinatorEmbed(
-                            ch, msgId, "🔑 Chrome Key Helper Started",
+                        sendEmbed(
+                            ch,
+                            "🔑 Chrome Key Helper Started",
                             "Started Delta key helper on **$cl** (0s ad-bait -> 6s PlatoRelay + LootLabs task solver)...",
-                            COLOR_PURPLE, null
+                            COLOR_PURPLE
                         )
-                        if (!won) return@execute
                     }
                     KeyAutomator.startDeltaRenewal(ctx, explicitUrl = url)
                 }
@@ -2072,8 +2159,8 @@ class DiscordBot(private val ctx: Context) {
             "!setkey" -> {
                 val tokens = arg.split(Regex("\\s+")).filter { it.isNotEmpty() }
                 if (tokens.isEmpty()) {
-                    ioExec.execute {
-                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Key", "Usage: `!setkey [cloud] <nousigi_or_delta_key>`", COLOR_AMBER, null)
+                    if (isMainHandler) {
+                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Key", "Usage: `!setkey [cloud] <nousigi_or_delta_key>`", COLOR_AMBER) }
                     }
                     return
                 }
@@ -2206,8 +2293,8 @@ class DiscordBot(private val ctx: Context) {
             }
             "!rename" -> {
                 if (arg.isEmpty()) {
-                    ioExec.execute {
-                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Name", "Usage: `!rename <New Cloud Name>`", COLOR_AMBER, null)
+                    if (isMainHandler) {
+                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Name", "Usage: `!rename <New Cloud Name>`", COLOR_AMBER) }
                     }
                 } else {
                     ioExec.execute {
@@ -2224,11 +2311,11 @@ class DiscordBot(private val ctx: Context) {
             "!sschannel" -> {
                 PilotCore.saveSsChannel(ctx, ch)
                 ioExec.execute {
-                    val won = postSingleCoordinatorEmbed(
-                        ch, msgId, "✅ Alert & Screenshot Channel Set",
-                        "All online UGPhones synced to `<#$ch>`.", COLOR_GREEN, null
-                    )
-                    if (!won) PilotCore.log("[SYNC] Screenshot channel synced to $ch")
+                    if (isMainHandler) {
+                        sendEmbed(ch, "✅ Alert & Screenshot Channel Set", "All online UGPhones synced to `<#$ch>`.", COLOR_GREEN)
+                    } else {
+                        PilotCore.log("[SYNC] Screenshot channel synced to $ch")
+                    }
                 }
             }
             "!ss" -> ioExec.execute {
@@ -2242,8 +2329,8 @@ class DiscordBot(private val ctx: Context) {
             }
             "!checkstatus" -> {
                 if (arg.isEmpty()) {
-                    ioExec.execute {
-                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Username", "Usage: `!checkstatus <username>`", COLOR_AMBER, null)
+                    if (isMainHandler) {
+                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Username", "Usage: `!checkstatus <username>`", COLOR_AMBER) }
                     }
                 } else {
                     ioExec.execute { sendAccountShot(ch, msgId, arg) }
@@ -2251,8 +2338,8 @@ class DiscordBot(private val ctx: Context) {
             }
             "!search" -> {
                 if (arg.isEmpty()) {
-                    ioExec.execute {
-                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Username", "Usage: `!search <username>`", COLOR_AMBER, null)
+                    if (isMainHandler) {
+                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Username", "Usage: `!search <username>`", COLOR_AMBER) }
                     }
                     return
                 }
@@ -2266,34 +2353,35 @@ class DiscordBot(private val ctx: Context) {
                     }
                     if (hits.isNotEmpty()) {
                         sendEmbed(ch, "🔍 Match Found on $cl", hits.joinToString("\n"), COLOR_GREEN)
-                    } else {
-                        runCatching { Thread.sleep(2600L) }
+                    } else if (isMainHandler) {
+                        runCatching { Thread.sleep(2400L) }
                         if (!hasBotRepliedAfter(ch, msgId)) {
-                            postSingleCoordinatorEmbed(ch, msgId, "⚠️ Account Not Found", "No matching account found for `$arg` on any online cloud phone.", COLOR_AMBER, null)
+                            sendEmbed(ch, "⚠️ Account Not Found", "No matching account found for `$arg` on any online cloud phone.", COLOR_AMBER)
                         }
                     }
                 }
             }
             "!config" -> {
+                if (!isMainHandler) return
                 ioExec.execute {
                     val code = PilotCore.makeCode(ctx, autoRoot = true)
-                    val title = "📋 Full Pilot Sync Code"
-                    val won = postSingleCoordinatorEmbed(
-                        ch, msgId, title,
+                    sendEmbed(
+                        ch,
+                        "📋 Full Pilot Sync Code",
                         "Includes **Bot Identity + Rejoiner + Key Settings**:\n```\n$code\n```",
-                        COLOR_BLUE, null
+                        COLOR_BLUE
                     )
-                    if (won) {
-                        val dmRes = apiPost("https://discord.com/api/v10/users/@me/channels", JSONObject().put("recipient_id", authorId))
-                        val dmCh = runCatching { JSONObject(dmRes).getString("id") }.getOrDefault("")
-                        if (dmCh.isNotEmpty()) {
-                            sendEmbed(dmCh, "📋 Your Full Pilot Sync Code", "`$code`\n```\n$code\n```", COLOR_BLUE)
-                        }
+                    val dmRes = apiPost("https://discord.com/api/v10/users/@me/channels", JSONObject().put("recipient_id", authorId))
+                    val dmCh = runCatching { JSONObject(dmRes).getString("id") }.getOrDefault("")
+                    if (dmCh.isNotEmpty()) {
+                        sendEmbed(dmCh, "📋 Your Full Pilot Sync Code", "`$code`\n```\n$code\n```", COLOR_BLUE)
                     }
                 }
             }
             else -> ioExec.execute {
-                postSingleCoordinatorEmbed(ch, msgId, "⚠️ Unknown Command", "Type `!help` to view all available commands.", COLOR_AMBER, null)
+                if (isMainHandler) {
+                    sendEmbed(ch, "⚠️ Unknown Command", "Type `!help` to view all available commands.", COLOR_AMBER)
+                }
             }
         }
     }
@@ -2381,23 +2469,10 @@ class DiscordBot(private val ctx: Context) {
         color: Int,
         components: JSONArray?
     ): Boolean {
-        val myCloud = PilotCore.getCloud(ctx)
-        val jitterMs = (abs(myCloud.hashCode()) % 14) * 100L
-        if (jitterMs > 0) runCatching { Thread.sleep(jitterMs) }
-
+        if (!isMainHandler) return false
         if (findCanonicalEmbedMessage(ch, anchorMsgId, title) != null) return false
-
         val postedRaw = sendEmbed(ch, title, description, color, emptyList(), components)
-        val postedId = runCatching { JSONObject(postedRaw).getString("id") }.getOrDefault("")
-        if (postedId.isEmpty()) return false
-
-        runCatching { Thread.sleep(450) }
-        val canonical = findCanonicalEmbedMessage(ch, anchorMsgId, title)
-        if (canonical != null && canonical.optString("id") != postedId) {
-            apiDelete("https://discord.com/api/v10/channels/$ch/messages/$postedId")
-            return false
-        }
-        return true
+        return runCatching { JSONObject(postedRaw).getString("id") }.getOrDefault("").isNotEmpty()
     }
 
     private fun naturalCompare(a: String, b: String): Int {
@@ -2422,11 +2497,10 @@ class DiscordBot(private val ctx: Context) {
     ) {
         val myCloud = PilotCore.getCloud(ctx)
         val myVer = PilotCore.APP_VERSION
-        val initialJitter = (abs(myCloud.hashCode()) % 18) * 95L
-        if (initialJitter > 0) runCatching { Thread.sleep(initialJitter) }
+        val roleLabel = if (isMainHandler) "Main Handler" else "Online"
 
         var existing = findCanonicalEmbedMessage(ch, anchorMsgId, title)
-        if (existing == null) {
+        if (existing == null && isMainHandler) {
             val opts = JSONArray()
             if (includeAllOption) {
                 opts.put(
@@ -2440,7 +2514,7 @@ class DiscordBot(private val ctx: Context) {
                 JSONObject()
                     .put("label", "📱 $myCloud".take(100))
                     .put("value", myCloud.take(100))
-                    .put("description", "$myVer • Tap to select".take(100))
+                    .put("description", "$myVer ($roleLabel) • Tap to select".take(100))
             )
             val menu = JSONObject()
                 .put("type", 3)
@@ -2448,20 +2522,41 @@ class DiscordBot(private val ctx: Context) {
                 .put("placeholder", "Select Cloud Phone...")
                 .put("options", opts)
             val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-            val postedRaw = sendEmbed(ch, title, "Choose a UGPhone from the dropdown below (or pass cloud name directly):", COLOR_BLUE, emptyList(), row)
-            val postedId = runCatching { JSONObject(postedRaw).getString("id") }.getOrDefault("")
+            sendEmbed(ch, title, "Choose a UGPhone from the dropdown below (or pass cloud name directly):", COLOR_BLUE, emptyList(), row)
+            return
+        }
 
-            runCatching { Thread.sleep(380) }
-            val canonical = findCanonicalEmbedMessage(ch, anchorMsgId, title)
-            if (canonical != null && postedId.isNotEmpty() && canonical.optString("id") != postedId) {
-                apiDelete("https://discord.com/api/v10/channels/$ch/messages/$postedId")
-                existing = canonical
-            } else {
+        if (existing == null) {
+            runCatching { Thread.sleep(1100L) }
+            existing = findCanonicalEmbedMessage(ch, anchorMsgId, title)
+            if (existing == null) {
+                val opts = JSONArray()
+                if (includeAllOption) {
+                    opts.put(
+                        JSONObject()
+                            .put("label", "🌐 ALL ONLINE CLOUDS")
+                            .put("value", "ALL")
+                            .put("description", "Apply across every online UGPhone")
+                    )
+                }
+                opts.put(
+                    JSONObject()
+                        .put("label", "📱 $myCloud".take(100))
+                        .put("value", myCloud.take(100))
+                        .put("description", "$myVer ($roleLabel) • Tap to select".take(100))
+                )
+                val menu = JSONObject()
+                    .put("type", 3)
+                    .put("custom_id", "pilot_cloud:$mode:row0")
+                    .put("placeholder", "Select Cloud Phone...")
+                    .put("options", opts)
+                val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
+                sendEmbed(ch, title, "Choose a UGPhone from the dropdown below (or pass cloud name directly):", COLOR_BLUE, emptyList(), row)
                 return
             }
         }
 
-        val staggerMs = ((abs(myCloud.hashCode()) % 32) * 200L) + 320L
+        val staggerMs = ((abs(myCloud.hashCode()) % 28) * 200L) + 350L
         runCatching { Thread.sleep(staggerMs) }
 
         val targetId = existing.optString("id")
@@ -2491,7 +2586,7 @@ class DiscordBot(private val ctx: Context) {
         seenClouds[myCloud] = JSONObject()
             .put("label", "📱 $myCloud".take(100))
             .put("value", myCloud.take(100))
-            .put("description", "$myVer • Tap to select".take(100))
+            .put("description", "$myVer ($roleLabel) • Tap to select".take(100))
 
         val sortedOpts = mutableListOf<JSONObject>()
         if (hasAllOpt) {
@@ -2551,7 +2646,9 @@ class DiscordBot(private val ctx: Context) {
         return runCatching {
             val arr = JSONArray(afterRaw)
             (0 until arr.length()).any { i ->
-                arr.getJSONObject(i).optJSONObject("author")?.optString("id") == botId
+                val m = arr.getJSONObject(i)
+                m.optJSONObject("author")?.optString("id") == botId &&
+                    !m.optString("content").startsWith("PILOT_HANDLER_BEAT::")
             }
         }.getOrDefault(false)
     }
@@ -2609,8 +2706,7 @@ class DiscordBot(private val ctx: Context) {
     }
 
     private fun sendHelp(ch: String, triggerMsgId: String) {
-        val delayMs = (abs(PilotCore.getCloud(ctx).hashCode()) % 14) * 110L
-        if (delayMs > 0) runCatching { Thread.sleep(delayMs) }
+        if (!isMainHandler) return
         if (hasBotRepliedAfter(ch, triggerMsgId)) return
 
         val fields = listOf(
@@ -2641,7 +2737,7 @@ class DiscordBot(private val ctx: Context) {
         sendEmbed(
             ch,
             "📖 Pilot Fleet Commands (${PilotCore.APP_VERSION})",
-            "All multi-phone menus, device dashboards, and alerts run cleanly in embeds:",
+            "Main Handler: **${PilotCore.getCloud(ctx)}** (auto-failover enabled):",
             COLOR_BLUE,
             fields
         )
@@ -2906,7 +3002,7 @@ class DiscordBot(private val ctx: Context) {
                 }
                 Rejoiner.saveConfig(ctx, updated)
                 if (!Rejoiner.isRunning() && PilotCore.isRunning) Rejoiner.start(ctx)
-                if (targetCloud != "ALL" || targetCloud.equals(myCloud, true)) {
+                if (targetCloud != "ALL" || isMainHandler) {
                     replyEmbed(
                         id, token, 4,
                         "✅ Rejoiner Target Updated ($targetCloud)",
@@ -3273,11 +3369,7 @@ class DiscordBot(private val ctx: Context) {
             }
 
             if (mode == "ar") {
-                if (isAll) {
-                    val jitter = (abs(myCloud.hashCode()) % 12) * 100L
-                    runCatching { Thread.sleep(jitter) }
-                    if (hasBotRepliedAfter(ch, msgId)) return
-                }
+                if (isAll && !isMainHandler) return
                 sendRejoinerPanelReply(id, token, if (isAll) "ALL" else myCloud)
                 return
             }
@@ -3473,7 +3565,7 @@ class DiscordBot(private val ctx: Context) {
                 "RUN_DELTA" -> KeyAutomator.startDeltaRenewal(ctx)
                 "REJOIN_ALL" -> ioExec.execute { Rejoiner.killAllAndStaggeredRejoin(ctx, "Discord panel") }
                 "ON_LINK" -> {
-                    if (!isAllTarget || myCloud.equals(PilotCore.getCloud(ctx), true)) {
+                    if (!isAllTarget || isMainHandler) {
                         val fTarget = JSONObject()
                             .put("type", 4).put("custom_id", "target")
                             .put("label", "Place ID or Private Server URL")
@@ -3494,12 +3586,14 @@ class DiscordBot(private val ctx: Context) {
                     if (!Rejoiner.isRunning() && PilotCore.isRunning) Rejoiner.start(ctx)
                 }
             }
-            replyEmbed(
-                id, token, 7,
-                "✅ Rejoiner Setting Updated",
-                if (!isAllTarget) "Applied **$sel** on **$myCloud**." else "Applied **$sel** across **ALL ONLINE CLOUDS**.",
-                COLOR_GREEN, components = JSONArray()
-            )
+            if (!isAllTarget || isMainHandler) {
+                replyEmbed(
+                    id, token, 7,
+                    "✅ Rejoiner Setting Updated",
+                    if (!isAllTarget) "Applied **$sel** on **$myCloud**." else "Applied **$sel** across **ALL ONLINE CLOUDS**.",
+                    COLOR_GREEN, components = JSONArray()
+                )
+            }
         } else if (kind == "pilot_cs2") {
             val srcPkg = sel.substringBefore("|")
             val srcUser = sel.substringAfter("|", "")
@@ -3685,6 +3779,7 @@ class PilotService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        PilotCore.enableSystemAdBlocker()
         PilotCore.tryAutoSeedFromDisk(this)
         PilotCore.startRootGuardian(this)
 
@@ -3704,7 +3799,6 @@ class PilotService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pilot::Lock").apply { acquire() }
 
         bot = DiscordBot(this).apply { start() }
-        // Only start Auto-Rejoiner on service boot if it was already enabled before the restart
         if (Rejoiner.loadConfig(this).enabled) {
             Rejoiner.start(this)
         } else {
@@ -3820,6 +3914,7 @@ class BootReceiver : BroadcastReceiver() {
         if (action !in bootActions) return
 
         val appCtx = context.applicationContext
+        PilotCore.enableSystemAdBlocker()
         PilotCore.tryAutoSeedFromDisk(appCtx)
         if (PilotCore.getToken(appCtx).isNotEmpty() && PilotCore.shouldAutoStart(appCtx)) {
             PilotCore.startService(appCtx)
