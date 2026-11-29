@@ -2,6 +2,8 @@ package com.pilot.bot
 
 import android.app.*
 import android.content.*
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.os.*
 import android.provider.Settings
@@ -826,6 +828,7 @@ object PilotCore {
     fun findOuterWindowBounds(pkg: String): Rect? {
         val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
         val bracketRx = Regex("""\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
+        val rectRx = Regex("""mBounds=Rect\((\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\)""")
         var bestOuter: Rect? = null
         var bestArea = 0
 
@@ -863,11 +866,29 @@ object PilotCore {
                 }
             }
         }
+        if (bestOuter != null) return bestOuter
+
+        // Fallback: check ActivityTask bounds in `dumpsys activity activities`
+        val actDump = SuShell.exec("dumpsys activity activities 2>/dev/null")
+        for (block in actDump.split("Task{")) {
+            if (!pkgRx.containsMatchIn(block)) continue
+            val rm = rectRx.find(block) ?: continue
+            val l = rm.groupValues[1].toIntOrNull() ?: 0
+            val t = rm.groupValues[2].toIntOrNull() ?: 0
+            val r = rm.groupValues[3].toIntOrNull() ?: 0
+            val b = rm.groupValues[4].toIntOrNull() ?: 0
+            val w = r - l
+            val h = b - t
+            if (w >= 140 && h >= 140 && (w * h) > bestArea) {
+                bestArea = w * h
+                bestOuter = Rect(l, t, r, b)
+            }
+        }
         return bestOuter
     }
 
     private fun findTitleBarMaximizeButton(win: Rect, fullW: Int, fullH: Int): Pair<Int, Int> {
-        SuShell.exec("uiautomator dump --compressed /sdcard/pilot_ui.xml >/dev/null 2>&1")
+        SuShell.exec("timeout 3 uiautomator dump --compressed /sdcard/pilot_ui.xml >/dev/null 2>&1")
         val xml = SuShell.exec("cat /sdcard/pilot_ui.xml 2>/dev/null")
         val rx = Regex("""<node[^>]*?(?:resource-id|content-desc)="([^"]*)"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*?>""")
         for (m in rx.findAll(xml)) {
@@ -938,14 +959,53 @@ object PilotCore {
         return if (rawFile.exists() && rawFile.length() > 0L) rawFile else null
     }
 
+    /**
+     * Crops any display screenshot strictly to the single target Roblox clone's window interior
+     * (stripping the freeform title bar, Discord/console background, and neighboring clones).
+     */
+    @Synchronized
+    fun cropToCloneWindow(c: Context, rawFile: File, pkg: String): File {
+        val win = findOuterWindowBounds(pkg) ?: return rawFile
+        return runCatching {
+            val bmp = BitmapFactory.decodeFile(rawFile.absolutePath) ?: return rawFile
+            val titleBarH = if (win.top > 0) 36 else 0
+            val cLeft = win.left.coerceIn(0, bmp.width - 1)
+            val cTop = (win.top + titleBarH).coerceIn(0, bmp.height - 1)
+            val cRight = win.right.coerceIn(cLeft + 1, bmp.width)
+            val cBottom = win.bottom.coerceIn(cTop + 1, bmp.height)
+            val cw = cRight - cLeft
+            val ch = cBottom - cTop
+
+            if (cw < 120 || ch < 120 || (cw >= bmp.width - 10 && ch >= bmp.height - 10)) {
+                bmp.recycle()
+                return rawFile
+            }
+
+            val cropped = Bitmap.createBitmap(bmp, cLeft, cTop, cw, ch)
+            bmp.recycle()
+
+            val outFile = File(c.cacheDir, "clone_${System.nanoTime()}.png")
+            FileOutputStream(outFile).use { fos ->
+                cropped.compress(Bitmap.CompressFormat.PNG, 95, fos)
+            }
+            cropped.recycle()
+            rawFile.delete()
+            outFile
+        }.getOrDefault(rawFile)
+    }
+
+    /** Brings the single target Roblox clone to the front and captures ONLY that 1 clone window. */
     @Synchronized
     fun captureFullTabScreen(c: Context, pkg: String): File? {
-        val snap = expandRobloxFullTab(pkg)
+        Rejoiner.hold3dRenderForScreenshot(6000L)
+        SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+        runCatching { Thread.sleep(550L) }
+
         val rawPath = File(c.cacheDir, "fulltab_${System.nanoTime()}.png").absolutePath
         SuShell.exec("screencap -p '$rawPath' && chmod 666 '$rawPath'")
-        restoreRobloxWindow(pkg, snap)
         val rawFile = File(rawPath)
-        return if (rawFile.exists() && rawFile.length() > 0L) rawFile else null
+        if (!rawFile.exists() || rawFile.length() == 0L) return null
+        return cropToCloneWindow(c, rawFile, pkg)
     }
 
     fun findRecentNativeRobloxCapture(): File? {
@@ -981,31 +1041,41 @@ object PilotCore {
             val rawLine = payload.substringAfter("|", "")
             if (pkg.isEmpty()) continue
 
+            val slot = Rejoiner.slots.getOrPut(pkg) { CloneSlot(pkg) }
             val m = rx.find(rawLine)
-            if (m != null) {
-                val u = m.groupValues[1]
-                if (hp.getString(pkg, null) != u) { edit.putString(pkg, u); changed = true }
-                res.add(AccInfo(pkg, u, "ACTIVE"))
-                Rejoiner.slots.getOrPut(pkg) { CloneSlot(pkg) }.apply {
-                    if (username != u) username = u
+            val diskUser = m?.groupValues?.get(1).orEmpty()
+            val slotUser = slot.username.takeIf { it.isNotBlank() && it != "Empty" }.orEmpty()
+            val histUser = hp.getString(pkg, null).orEmpty()
+            val hasCookie = SessionVault.extractCookie(pkg).length >= 40
+
+            val resolvedUser = diskUser.ifEmpty { slotUser }.ifEmpty { histUser }
+
+            if (diskUser.isNotEmpty() || (slotUser.isNotEmpty() && (hasCookie || slot.status == "ACTIVE"))) {
+                val activeName = diskUser.ifEmpty { slotUser }
+                if (hp.getString(pkg, null) != activeName) {
+                    edit.putString(pkg, activeName)
+                    changed = true
+                }
+                res.add(AccInfo(pkg, activeName, "ACTIVE"))
+                slot.apply {
+                    if (username != activeName) username = activeName
                     if (!paused && status != "ACTIVE" && status != "NO_DELTA_KEY" && status != "COOLDOWN") {
                         status = "ACTIVE"
                     }
                 }
+            } else if (resolvedUser.isNotEmpty()) {
+                res.add(AccInfo(pkg, resolvedUser, "LOGGED OUT"))
+                slot.apply {
+                    username = resolvedUser
+                    if (status != "REVOKED") status = "LOGGED_OUT"
+                    if (gameState == "Idle") gameState = "Logged Out"
+                }
             } else {
-                val old = hp.getString(pkg, null)
-                if (!old.isNullOrEmpty()) {
-                    res.add(AccInfo(pkg, old, "LOGGED OUT"))
-                    Rejoiner.slots.getOrPut(pkg) { CloneSlot(pkg) }.apply {
-                        username = old
-                        if (status != "REVOKED") status = "LOGGED_OUT"
-                    }
-                } else {
-                    res.add(AccInfo(pkg, "Empty", "EMPTY"))
-                    Rejoiner.slots.getOrPut(pkg) { CloneSlot(pkg) }.apply {
-                        username = ""
-                        status = "EMPTY"
-                    }
+                res.add(AccInfo(pkg, "Empty", "EMPTY"))
+                slot.apply {
+                    username = ""
+                    status = "EMPTY"
+                    gameState = "Empty"
                 }
             }
         }
@@ -1024,9 +1094,9 @@ object PilotCore {
                 NousigiConfigManager.deleteAllUserJsonFiles(oldUser, pkg)
             }
             histPrefs(c).edit().remove(pkg).apply()
-            Rejoiner.slots[pkg]?.apply { username = ""; status = "EMPTY"; placeId = "" }
+            Rejoiner.slots[pkg]?.apply { username = ""; status = "EMPTY"; placeId = ""; gameState = "Empty" }
         } else {
-            Rejoiner.slots[pkg]?.status = "LOGGED_OUT"
+            Rejoiner.slots[pkg]?.apply { status = "LOGGED_OUT"; gameState = "Logged Out" }
         }
         scanRbx(c)
         return revoked
@@ -1355,11 +1425,6 @@ class DiscordBot(private val ctx: Context) {
         }
     }
 
-    /**
-     * Consolidated single-embed OTA updater:
-     * All online UGPhones join ONE shared embed ("🔄 Pilot OTA Update — X Cloud(s)"),
-     * then each phone edits its own line inside that single embed when done.
-     */
     private fun runCoordinatedOtaUpdate(ch: String, anchorMsgId: String) {
         val myCloud = PilotCore.getCloud(ctx)
         val titlePrefix = "🔄 Pilot OTA Update"
@@ -1466,20 +1531,40 @@ class DiscordBot(private val ctx: Context) {
         val query = rawQuery.trim()
         val q = query.lowercase()
 
-        var matches = list.mapIndexedNotNull { i, a ->
-            if (a.user != "Empty" && a.user.lowercase().contains(q)) i to a else null
+        // Match against both scanned disk accounts AND live Rejoiner slots
+        val candidateMap = LinkedHashMap<String, Pair<Int, AccInfo>>()
+        list.forEachIndexed { i, a ->
+            if (a.user != "Empty" && a.user.isNotBlank()) {
+                candidateMap[a.pkg] = i to a
+            }
+        }
+        Rejoiner.slots.values.sortedBy { it.pkg }.forEachIndexed { idx, s ->
+            if (s.username.isNotBlank() && s.username != "Empty" && !candidateMap.containsKey(s.pkg)) {
+                val st = if (s.status == "LOGGED_OUT" || s.status == "REVOKED") "LOGGED OUT" else "ACTIVE"
+                candidateMap[s.pkg] = idx to AccInfo(s.pkg, s.username, st)
+            }
+        }
+
+        val allCandidates = candidateMap.values.toList()
+        var matches = allCandidates.filter { (_, a) -> a.user.equals(q, ignoreCase = true) }
+        if (matches.isEmpty()) {
+            matches = allCandidates.filter { (_, a) -> a.user.lowercase().contains(q) }
         }
         if (matches.isEmpty()) {
-            matches = list.mapIndexedNotNull { i, a ->
-                if (a.user != "Empty" && PilotCore.similarity(q, a.user.lowercase()) >= 0.45) i to a else null
-            }
+            matches = allCandidates.filter { (_, a) -> PilotCore.similarity(q, a.user.lowercase()) >= 0.45 }
         }
 
         if (matches.isEmpty()) {
             if (triggerMsgId.isNotEmpty()) {
-                runCatching { Thread.sleep(2200L + (abs(cl.hashCode()) % 12) * 100L) }
+                // Wait so whichever phone owns the account posts first, then only 1 phone posts Account Not Found
+                runCatching { Thread.sleep(2600L) }
                 if (!hasBotRepliedAfter(ch, triggerMsgId)) {
-                    sendEmbed(ch, "⚠️ Account Not Found", "No matching account found for `$query` on any online cloud phone.", COLOR_AMBER)
+                    postSingleCoordinatorEmbed(
+                        ch, triggerMsgId,
+                        "⚠️ Account Not Found",
+                        "No matching account found for `$query` on any online cloud phone.",
+                        COLOR_AMBER, null
+                    )
                 }
             }
             return
@@ -1493,16 +1578,17 @@ class DiscordBot(private val ctx: Context) {
             var img: File? = null
             if (isInGame) {
                 Rejoiner.requestLuaNativeCapture(acc.user)
-                val deadline = System.currentTimeMillis() + 5500L
+                val deadline = System.currentTimeMillis() + 4500L
                 while (System.currentTimeMillis() < deadline) {
-                    Thread.sleep(500L)
+                    Thread.sleep(450L)
                     val nativeShot = PilotCore.findRecentNativeRobloxCapture()
                     if (nativeShot != null) {
-                        img = nativeShot
+                        img = PilotCore.cropToCloneWindow(ctx, nativeShot, acc.pkg)
                         break
                     }
                 }
             }
+            // Always capture & crop strictly to this 1 Roblox clone window
             if (img == null) {
                 img = PilotCore.captureFullTabScreen(ctx, acc.pkg)
             }
@@ -1510,7 +1596,7 @@ class DiscordBot(private val ctx: Context) {
             val placeStr = slot?.placeId?.ifBlank { "Auto" } ?: "N/A"
             val jobStr = slot?.jobId?.take(12)?.ifBlank { "—" } ?: "—"
             val stateStr = slot?.gameState ?: acc.status
-            val fpsStr = if (slot != null && slot.lastPingMs > 0L) "${slot.fps} FPS" else "—"
+            val fpsStr = if (slot != null && slot.fps > 0) "${slot.fps} FPS" else "—"
             val pingStr = if (slot != null && slot.pingMs > 0) "${slot.pingMs} ms" else "—"
             val memStr = if (slot != null && slot.memMb > 0) "${slot.memMb} MB" else "—"
             val agoStr = if (slot != null && slot.lastPingMs > 0L) "${(now - slot.lastPingMs) / 1000L}s ago" else "No ping"
@@ -1559,7 +1645,8 @@ class DiscordBot(private val ctx: Context) {
         }.firstOrNull() ?: return
 
         val (idx, acc) = match
-        val img = PilotCore.findRecentNativeRobloxCapture() ?: PilotCore.captureFullScreen(ctx)
+        val rawImg = PilotCore.findRecentNativeRobloxCapture() ?: PilotCore.captureFullScreen(ctx)
+        val img = if (rawImg != null) PilotCore.cropToCloneWindow(ctx, rawImg, acc.pkg) else null
         val desc = PilotCore.fmtLine(idx, acc)
         if (img != null) {
             sendImageEmbed(ch, "📸 $cl — Lua Snapshot (${acc.user})", desc, COLOR_PURPLE, img)
@@ -1873,9 +1960,7 @@ class DiscordBot(private val ctx: Context) {
             "!addkeys" -> ioExec.execute {
                 val tokens = arg.split(Regex("\\s+")).filter { it.isNotBlank() }
                 if (tokens.isEmpty()) {
-                    if (!hasBotRepliedAfter(ch, msgId)) {
-                        sendEmbed(ch, "⚠️ Missing Keys", "Usage: `!addkeys [host_cloud] <key1> <key2> <key3> <key4> <key5>`", COLOR_AMBER)
-                    }
+                    postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Keys", "Usage: `!addkeys [host_cloud] <key1> <key2> <key3> <key4> <key5>`", COLOR_AMBER, null)
                     return@execute
                 }
                 val firstIsCloud = tokens.size >= 2 && tokens[0].length < 20 && !tokens[0].contains("_")
@@ -1953,9 +2038,9 @@ class DiscordBot(private val ctx: Context) {
                         val (embed, rows) = buildNousigiEditorPayload(cl, match.user)
                         sendEmbed(ch, embed.getString("title"), embed.getString("description"), COLOR_PURPLE, extractFields(embed), rows)
                     } else {
-                        runCatching { Thread.sleep(2200L + (abs(cl.hashCode()) % 12) * 100L) }
+                        runCatching { Thread.sleep(2600L) }
                         if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Account Not Found", "No account matching `$arg` found on any online UGPhone.", COLOR_AMBER)
+                            postSingleCoordinatorEmbed(ch, msgId, "⚠️ Account Not Found", "No account matching `$arg` found on any online UGPhone.", COLOR_AMBER, null)
                         }
                     }
                 }
@@ -1987,9 +2072,7 @@ class DiscordBot(private val ctx: Context) {
             "!rejoin" -> {
                 if (arg.isEmpty()) {
                     ioExec.execute {
-                        if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Missing Username", "Usage: `!rejoin <username>`", COLOR_AMBER)
-                        }
+                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Username", "Usage: `!rejoin <username>`", COLOR_AMBER, null)
                     }
                 } else {
                     ioExec.execute {
@@ -2004,9 +2087,9 @@ class DiscordBot(private val ctx: Context) {
                             val slot = Rejoiner.slots.getOrPut(match.pkg) { CloneSlot(match.pkg, username = match.user, status = "ACTIVE") }
                             Rejoiner.queueStaggeredLaunch(ctx, slot, "Manual !rejoin")
                         } else {
-                            runCatching { Thread.sleep(2200L + (abs(cl.hashCode()) % 12) * 100L) }
+                            runCatching { Thread.sleep(2600L) }
                             if (!hasBotRepliedAfter(ch, msgId)) {
-                                sendEmbed(ch, "⚠️ Active Account Not Found", "No logged-in account found for `$arg` on any online cloud phone.", COLOR_AMBER)
+                                postSingleCoordinatorEmbed(ch, msgId, "⚠️ Active Account Not Found", "No logged-in account found for `$arg` on any online cloud phone.", COLOR_AMBER, null)
                             }
                         }
                     }
@@ -2033,9 +2116,7 @@ class DiscordBot(private val ctx: Context) {
                 val targetCloud = tokens.firstOrNull { !it.startsWith("http", true) }.orEmpty()
                 if (url.isEmpty()) {
                     ioExec.execute {
-                        if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Missing URL", "Usage: `!getkey [cloud] <platorelay_url>`", COLOR_AMBER)
-                        }
+                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing URL", "Usage: `!getkey [cloud] <platorelay_url>`", COLOR_AMBER, null)
                     }
                     return
                 }
@@ -2056,9 +2137,7 @@ class DiscordBot(private val ctx: Context) {
                 val tokens = arg.split(Regex("\\s+")).filter { it.isNotEmpty() }
                 if (tokens.isEmpty()) {
                     ioExec.execute {
-                        if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Missing Key", "Usage: `!setkey [cloud] <nousigi_or_delta_key>`", COLOR_AMBER)
-                        }
+                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Key", "Usage: `!setkey [cloud] <nousigi_or_delta_key>`", COLOR_AMBER, null)
                     }
                     return
                 }
@@ -2192,9 +2271,7 @@ class DiscordBot(private val ctx: Context) {
             "!rename" -> {
                 if (arg.isEmpty()) {
                     ioExec.execute {
-                        if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Missing Name", "Usage: `!rename <New Cloud Name>`", COLOR_AMBER)
-                        }
+                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Name", "Usage: `!rename <New Cloud Name>`", COLOR_AMBER, null)
                     }
                 } else {
                     ioExec.execute {
@@ -2230,9 +2307,7 @@ class DiscordBot(private val ctx: Context) {
             "!checkstatus" -> {
                 if (arg.isEmpty()) {
                     ioExec.execute {
-                        if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Missing Username", "Usage: `!checkstatus <username>`", COLOR_AMBER)
-                        }
+                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Username", "Usage: `!checkstatus <username>`", COLOR_AMBER, null)
                     }
                 } else {
                     ioExec.execute { sendAccountShot(ch, msgId, arg) }
@@ -2241,14 +2316,12 @@ class DiscordBot(private val ctx: Context) {
             "!search" -> {
                 if (arg.isEmpty()) {
                     ioExec.execute {
-                        if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Missing Username", "Usage: `!search <username>`", COLOR_AMBER)
-                        }
+                        postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Username", "Usage: `!search <username>`", COLOR_AMBER, null)
                     }
                     return
                 }
                 ioExec.execute {
-                    val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
+                    val list = PilotCore.scanRbx(ctx)
                     val q = arg.lowercase()
                     val hits = list.mapIndexedNotNull { i, a ->
                         if (a.user != "Empty" && (a.user.lowercase().contains(q) || PilotCore.similarity(q, a.user.lowercase()) >= 0.45)) {
@@ -2258,9 +2331,9 @@ class DiscordBot(private val ctx: Context) {
                     if (hits.isNotEmpty()) {
                         sendEmbed(ch, "🔍 Match Found on $cl", hits.joinToString("\n"), COLOR_GREEN)
                     } else {
-                        runCatching { Thread.sleep(2200L + (abs(cl.hashCode()) % 12) * 100L) }
+                        runCatching { Thread.sleep(2600L) }
                         if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Account Not Found", "No matching account found for `$arg` on any online cloud phone.", COLOR_AMBER)
+                            postSingleCoordinatorEmbed(ch, msgId, "⚠️ Account Not Found", "No matching account found for `$arg` on any online cloud phone.", COLOR_AMBER, null)
                         }
                     }
                 }
@@ -2284,11 +2357,7 @@ class DiscordBot(private val ctx: Context) {
                 }
             }
             else -> ioExec.execute {
-                val delayMs = (abs(cl.hashCode()) % 12) * 110L
-                if (delayMs > 0) runCatching { Thread.sleep(delayMs) }
-                if (!hasBotRepliedAfter(ch, msgId)) {
-                    sendEmbed(ch, "⚠️ Unknown Command", "Type `!help` to view all available commands.", COLOR_AMBER)
-                }
+                postSingleCoordinatorEmbed(ch, msgId, "⚠️ Unknown Command", "Type `!help` to view all available commands.", COLOR_AMBER, null)
             }
         }
     }
@@ -2994,7 +3063,7 @@ class DiscordBot(private val ctx: Context) {
                     apiPatchNoAuth("https://discord.com/api/v10/webhooks/$appId/$token/messages/@original", body)
                 }
                 "refresh" -> {
-                    replyEmbed(id, token, 4, "📸 Refreshing Status ($myCloud)", "Capturing fresh render for **$targetRef**...", COLOR_BLUE)
+                    replyEmbed(id, token, 4, "📸 Refreshing Status ($myCloud)", "Capturing cropped render for **$targetRef**...", COLOR_BLUE)
                     ioExec.execute { if (ch.isNotEmpty()) sendAccountShot(ch, "", targetRef) }
                 }
                 "togglepause" -> {

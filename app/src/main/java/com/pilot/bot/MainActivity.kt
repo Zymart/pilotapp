@@ -98,6 +98,7 @@ class MainActivity : Activity() {
     private lateinit var blackConsoleContainer: LinearLayout
     private lateinit var blackHeaderStatsTv: TextView
     private lateinit var blackCardsContainer: LinearLayout
+    private lateinit var blackLogScrollView: ScrollView
     private lateinit var blackEventLogTv: TextView
     private lateinit var stopAutoRejoinBigBtn: Button
 
@@ -142,11 +143,14 @@ class MainActivity : Activity() {
     private lateinit var deltaSwitch: Switch
     private lateinit var deltaUrlInput: EditText
 
+    private var lastNormalLogText = ""
+    private var lastBlackLogText = ""
+
     private val refreshTick = object : Runnable {
         override fun run() {
             syncPowerButton()
             refreshTelemetry()
-            uiHandler.postDelayed(this, 1200L)
+            uiHandler.postDelayed(this, 1000L)
         }
     }
 
@@ -177,6 +181,8 @@ class MainActivity : Activity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         saveFieldsSilent()
+        lastNormalLogText = ""
+        lastBlackLogText = ""
         buildHud()
         loadFieldsFromPrefs()
     }
@@ -271,7 +277,6 @@ class MainActivity : Activity() {
         syncPowerButton()
     }
 
-    /** Pitch-black full-screen tactical console displayed while Auto-Rejoiner is active (with clones docked on top). */
     private fun buildBlackRejoinerConsoleView(): LinearLayout {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -280,7 +285,6 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
-        // Minimal black status bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -325,48 +329,44 @@ class MainActivity : Activity() {
         topBar.addView(dockTopBtn)
         wrap.addView(topBar)
 
-        // Scrollable Console Area (Account Cards + Live Console Feed)
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        val cardsScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.15f)
         }
-        val scrollInner = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
         blackCardsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        scrollInner.addView(blackCardsContainer)
+        cardsScroll.addView(blackCardsContainer)
+        wrap.addView(cardsScroll)
 
         val logShell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#04070D", "#1E293B")
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 topMargin = dp(4)
-                bottomMargin = dp(6)
+                bottomMargin = dp(4)
             }
         }
         logShell.addView(TextView(this).apply {
-            text = "CONSOLE // LIVE STREAM"
+            text = "CONSOLE // AUTO-SCROLL LIVE STREAM"
             textSize = 10f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
             setPadding(0, 0, 0, dp(4))
         })
+        blackLogScrollView = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
         blackEventLogTv = TextView(this).apply {
             textSize = 10.5f
             setTypeface(Typeface.MONOSPACE)
             setTextColor(Color.parseColor("#A7F3D0"))
             text = "Initializing console..."
         }
-        logShell.addView(blackEventLogTv)
-        scrollInner.addView(logShell)
+        blackLogScrollView.addView(blackEventLogTv)
+        logShell.addView(blackLogScrollView)
+        wrap.addView(logShell)
 
-        scroll.addView(scrollInner)
-        wrap.addView(scroll)
-
-        // Fixed Bottom Stop Button Below the Console (Stops Rejoiner + All Clones)
         stopAutoRejoinBigBtn = Button(this).apply {
             text = "■  STOP AUTO-REJOINER (STOP ALL)"
             textSize = 12.5f
@@ -374,7 +374,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             background = cardBg("#991B1B", "#EF4444")
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply {
-                topMargin = dp(6)
+                topMargin = dp(4)
             }
             setOnClickListener {
                 val curCfg = Rejoiner.loadConfig(this@MainActivity)
@@ -404,6 +404,10 @@ class MainActivity : Activity() {
         styleTab(tabFleetBtn, idx == 0)
         styleTab(tabConfigBtn, idx == 1)
         styleTab(tabConsoleBtn, idx == 2)
+
+        if (idx == 2) {
+            consolePane.post { consolePane.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     private fun buildFleetTab(): LinearLayout {
@@ -798,7 +802,6 @@ class MainActivity : Activity() {
             rejoinPowerBtn.background = cardBg("#1D4ED8", "#60A5FA")
         }
 
-        // Toggle Pitch-Black Rejoiner Console Mode vs Standard HUD
         if (rjRunning) {
             rootLayout.setBackgroundColor(Color.BLACK)
             normalHudContainer.visibility = View.GONE
@@ -846,13 +849,24 @@ class MainActivity : Activity() {
         arcGauge.totalSlots = slots.size.coerceAtLeast(1)
         arcGauge.invalidate()
 
-        val logDump = PilotCore.getLogs().takeLast(30).joinToString("\n").ifBlank { "Waiting for events..." }
-        telemetryText.text = logDump
+        val logDump = PilotCore.getLogs().takeLast(80).joinToString("\n").ifBlank { "Waiting for events..." }
+        if (logDump != lastNormalLogText) {
+            lastNormalLogText = logDump
+            telemetryText.text = logDump
+            if (currentTab == 2) {
+                consolePane.post { consolePane.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
 
         // Update Pitch-Black Rejoiner Console UI when active
         if (Rejoiner.isRunning()) {
             blackHeaderStatsTv.text = "$activeCount/${slots.size} ONLINE • RAM ${ramPctVal.toInt()}%"
-            blackEventLogTv.text = PilotCore.getLogs().takeLast(14).joinToString("\n").ifBlank { "Starting clones..." }
+            val blackStream = PilotCore.getLogs().takeLast(80).joinToString("\n").ifBlank { "Starting clones..." }
+            if (blackStream != lastBlackLogText) {
+                lastBlackLogText = blackStream
+                blackEventLogTv.text = blackStream
+                blackLogScrollView.post { blackLogScrollView.fullScroll(View.FOCUS_DOWN) }
+            }
 
             blackCardsContainer.removeAllViews()
             val displaySlots = slots.filter { it.username.isNotBlank() || it.status != "EMPTY" }.ifEmpty { slots }
@@ -866,14 +880,22 @@ class MainActivity : Activity() {
                 })
             } else {
                 for (s in displaySlots) {
-                    val isOnline = s.reportedOnline || (s.lastPingMs > 0L && (now - s.lastPingMs) < 40_000L)
+                    val isLoggedOut = s.status == "LOGGED_OUT" || s.status == "REVOKED"
+                    val isEmpty = s.status == "EMPTY" && s.username.isBlank()
+                    val isOnline = !isLoggedOut && !isEmpty &&
+                        (s.reportedOnline || (s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L))
+
                     val borderHex = when {
+                        isLoggedOut -> "#EF4444"
+                        isEmpty -> "#475569"
                         s.paused || s.status == "COOLDOWN" -> "#F59E0B"
                         isOnline -> "#22C55E"
                         s.status == "OFFLINE" -> "#EF4444"
                         else -> "#38BDF8"
                     }
                     val statusBadge = when {
+                        isLoggedOut -> "🔴 Logged Out"
+                        isEmpty -> "⚪ Empty"
                         s.paused -> "⏸️ PAUSED"
                         s.status == "COOLDOWN" -> "🛡️ 268 COOLDOWN"
                         isOnline -> "🟢 ONLINE • ${s.gameState}"
@@ -892,8 +914,12 @@ class MainActivity : Activity() {
 
                     val uName = s.username.ifBlank { "(Empty Slot)" }
                     val slotTag = s.pkg.removePrefix("com.roblox.")
-                    val pingAgoStr = if (s.lastPingMs > 0L) "${(now - s.lastPingMs) / 1000L}s ago" else "Waiting..."
-                    val placeStr = s.placeId.ifBlank { "Auto" }
+                    val pingAgoStr = when {
+                        isLoggedOut || isEmpty -> "—"
+                        s.lastPingMs > 0L -> "${(now - s.lastPingMs) / 1000L}s ago"
+                        else -> "Waiting..."
+                    }
+                    val placeStr = if (isLoggedOut || isEmpty) "—" else s.placeId.ifBlank { "Auto" }
                     val ramStr = if (s.memMb > 0) "${s.memMb} MB" else "—"
 
                     card.addView(TextView(this).apply {
@@ -970,7 +996,8 @@ class MainActivity : Activity() {
                 }
                 val subTv = TextView(this).apply {
                     val pingAgo = if (s.lastPingMs > 0) "${(now - s.lastPingMs) / 1000}s ago" else "no ping"
-                    text = "${s.status} • ${s.gameState} • ${s.fps} FPS • ${s.pingMs}ms ($pingAgo)"
+                    val stateLabel = if (s.status == "LOGGED_OUT" || s.status == "REVOKED") "Logged Out" else "${s.status} • ${s.gameState}"
+                    text = "$stateLabel • ${s.fps} FPS • ${s.pingMs}ms • ${s.memMb}MB ($pingAgo)"
                     textSize = 10f
                     setTypeface(Typeface.MONOSPACE)
                     setTextColor(Color.parseColor("#94A3B8"))
