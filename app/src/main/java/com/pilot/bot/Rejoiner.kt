@@ -362,11 +362,19 @@ object Rejoiner {
         }
     }
 
+    /**
+     * Always prefers the 2nd Roblox instance (sorted by package name) for Delta Key Baseplate testing
+     * and 'Receive Key' tapping, falling back to the 1st only if fewer than 2 logged-in clones exist.
+     */
     fun pickBestTestClone(ctx: Context): CloneSlot? {
         PilotCore.scanRbx(ctx)
-        val all = discoverClones()
+        val all = discoverClones().sortedBy { it.pkg }
+        val secondSlot = all.getOrNull(1)
+        if (secondSlot != null && !secondSlot.paused && hasLoggedInAccount(ctx, secondSlot.pkg)) {
+            return secondSlot
+        }
         val eligible = all.filter { !it.paused && hasLoggedInAccount(ctx, it.pkg) }
-        return eligible.firstOrNull { it.status == "ACTIVE" } ?: eligible.firstOrNull()
+        return eligible.getOrNull(1) ?: eligible.firstOrNull()
     }
 
     fun launchSingleCloneToPlace(ctx: Context, pkg: String, placeId: String): Boolean {
