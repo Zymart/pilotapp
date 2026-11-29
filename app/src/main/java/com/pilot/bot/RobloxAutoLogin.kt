@@ -60,7 +60,7 @@ object RobloxAutoLogin {
             SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
             Thread.sleep(3200L)
 
-            var box = snapCloneWindow(pkg)
+            var box: Rect = snapCloneWindow(pkg)
             var credentialsEntered = false
             var captchaNotified = false
             var backupEntered = false
@@ -85,7 +85,7 @@ object RobloxAutoLogin {
 
                 // Keep clone focused & snapped to known box
                 SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-                box = snapCloneWindow(pkg) ?: box
+                box = snapCloneWindow(pkg)
 
                 val xml = dumpUiXmlFast()
                 val lowXml = xml.lowercase()
@@ -121,7 +121,6 @@ object RobloxAutoLogin {
                         PilotCore.log("[LOGIN] Tapping '${switchBtn.label}' on account switcher...")
                         SuShell.exec("input tap ${switchBtn.cx} ${switchBtn.cy}")
                     } else {
-                        // Fallback tap on bottom action button of "All accounts" screen
                         val contentTop = box.top + 38
                         val contentH = (box.bottom - contentTop).coerceAtLeast(200)
                         val tx = (box.left + box.right) / 2
@@ -222,7 +221,6 @@ object RobloxAutoLogin {
                         continue
                     } else {
                         fieldMisses += 1
-                        // After 2 XML attempts, use calibrated coordinates on Roblox's login form inside the snapped window
                         if (fieldMisses >= 2) {
                             val userY = contentTop + (contentH * 0.34f).toInt()
                             val passY = contentTop + (contentH * 0.45f).toInt()
@@ -249,7 +247,7 @@ object RobloxAutoLogin {
         }
     }
 
-    private fun snapCloneWindow(pkg: String): Rect? {
+    private fun snapCloneWindow(pkg: String): Rect {
         val (rawW, rawH) = PilotCore.getDisplaySize()
         val w = max(rawW, rawH)
         val h = min(rawW, rawH)
@@ -274,11 +272,9 @@ object RobloxAutoLogin {
     private fun enterTextAt(ctx: Context, x: Int, y: Int, value: String) {
         SuShell.exec("input tap $x $y")
         Thread.sleep(300L)
-        // Select-all + Delete to clear any pre-filled text
         SuShell.exec("input keyevent --ctrl 29 && input keyevent 67")
         Thread.sleep(200L)
 
-        // Use clipboard paste (Ctrl+V) for passwords/special chars so shell escaping never mangles symbols
         val isSimpleAscii = value.all { it.isLetterOrDigit() || it == '_' || it == '.' }
         if (isSimpleAscii) {
             SuShell.exec("input text '$value'")
