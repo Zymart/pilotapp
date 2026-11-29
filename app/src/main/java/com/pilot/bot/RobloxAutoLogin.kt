@@ -14,9 +14,10 @@ import kotlin.math.min
 data class LoginResult(val success: Boolean, val message: String)
 
 /**
- * Automated Roblox Clone Login (Handles "All accounts" switcher -> "Log into another account",
- * Landing "Log In", Username/Password entry with XML + fixed-box coordinate fallback,
- * Arkose CAPTCHA alert, and 2FA Backup Code).
+ * Fullscreen-Maximized Roblox Clone Auto-Login:
+ * 1) Maximizes the clone window to full display (0, 0, fullW, fullH) so buttons & fields are large and centered.
+ * 2) Handles "All accounts | Manage" switcher -> "Log into another account", Landing "Log In",
+ *    XML EditTexts + Tab-assisted fullscreen coordinates, Arkose CAPTCHA alert, and 2FA Backup Code.
  */
 object RobloxAutoLogin {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -54,13 +55,13 @@ object RobloxAutoLogin {
                 return LoginResult(false, "Username or password cannot be empty.")
             }
 
-            PilotCore.log("[LOGIN] Starting login for $cleanUser on $pkg...")
+            PilotCore.log("[LOGIN] Starting fullscreen login for $cleanUser on $pkg...")
             SuShell.exec("am force-stop $pkg")
             Thread.sleep(600L)
             SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
             Thread.sleep(3200L)
 
-            var box: Rect = snapCloneWindow(pkg)
+            var box: Rect = maximizeCloneFullscreen(pkg)
             var credentialsEntered = false
             var captchaNotified = false
             var backupEntered = false
@@ -68,11 +69,10 @@ object RobloxAutoLogin {
 
             val deadline = System.currentTimeMillis() + 95_000L
             while (System.currentTimeMillis() < deadline) {
-                // 1. Check if .ROBLOSECURITY cookie + username are now saved on disk
+                // 1. Check if a VALID .ROBLOSECURITY cookie is now saved on disk
                 val cookie = SessionVault.extractCookie(pkg)
                 if (cookie.length >= 40) {
                     val validatedUser = SessionVault.validateCookie(cookie)
-                        ?: PilotCore.readDiskUsername(pkg).takeIf { it.isNotEmpty() }
                     if (!validatedUser.isNullOrEmpty()) {
                         ctx.applicationContext.getSharedPreferences("pilot_hist", Context.MODE_PRIVATE)
                             .edit().putString(pkg, validatedUser).apply()
@@ -83,9 +83,9 @@ object RobloxAutoLogin {
                     }
                 }
 
-                // Keep clone focused & snapped to known box
+                // Keep clone focused & maximized to full display
                 SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-                box = snapCloneWindow(pkg)
+                box = maximizeCloneFullscreen(pkg)
 
                 val xml = dumpUiXmlFast()
                 val lowXml = xml.lowercase()
@@ -110,7 +110,7 @@ object RobloxAutoLogin {
                 if (onAccountSwitcher && !credentialsEntered) {
                     val switchBtn = nodes.firstOrNull { n ->
                         val l = n.label.lowercase()
-                        n.enabled && n.cy > box.top + 35 &&
+                        n.enabled && n.cy > 60 &&
                             (l.contains("log into another account") ||
                                 l.contains("add account") ||
                                 l.contains("use another account") ||
@@ -121,11 +121,9 @@ object RobloxAutoLogin {
                         PilotCore.log("[LOGIN] Tapping '${switchBtn.label}' on account switcher...")
                         SuShell.exec("input tap ${switchBtn.cx} ${switchBtn.cy}")
                     } else {
-                        val contentTop = box.top + 38
-                        val contentH = (box.bottom - contentTop).coerceAtLeast(200)
                         val tx = (box.left + box.right) / 2
-                        val ty = contentTop + (contentH * 0.86f).toInt()
-                        PilotCore.log("[LOGIN] Tapping bottom 'Log into another account' area ($tx, $ty)...")
+                        val ty = box.top + ((box.bottom - box.top) * 0.88f).toInt()
+                        PilotCore.log("[LOGIN] Tapping fullscreen bottom 'Log into another account' ($tx, $ty)...")
                         SuShell.exec("input tap $tx $ty")
                     }
                     Thread.sleep(2200L)
@@ -133,11 +131,11 @@ object RobloxAutoLogin {
                 }
 
                 // 4. Handle initial Roblox landing screen ("Sign Up" / "Log In" buttons)
-                val editBoxes = nodes.filter { it.cls.contains("EditText", ignoreCase = true) && it.cy > box.top + 35 }
+                val editBoxes = nodes.filter { it.cls.contains("EditText", ignoreCase = true) && it.cy > 60 }
                 if (editBoxes.isEmpty() && !credentialsEntered) {
                     val landingLogin = nodes.firstOrNull { n ->
                         val l = n.label.lowercase()
-                        n.enabled && n.cy > box.top + 35 && (l == "log in" || l == "login")
+                        n.enabled && n.cy > 60 && (l == "log in" || l == "login")
                     }
                     if (landingLogin != null) {
                         PilotCore.log("[LOGIN] Tapping landing 'Log In' button at (${landingLogin.cx}, ${landingLogin.cy})...")
@@ -172,7 +170,7 @@ object RobloxAutoLogin {
                     if (cleanBackup.isNotEmpty() && !backupEntered) {
                         val codeBox = editBoxes.firstOrNull()
                         val cx = codeBox?.cx ?: ((box.left + box.right) / 2)
-                        val cy = codeBox?.cy ?: (box.top + 38 + ((box.bottom - box.top - 38) * 0.45f).toInt())
+                        val cy = codeBox?.cy ?: (box.top + ((box.bottom - box.top) * 0.45f).toInt())
                         enterTextAt(ctx, cx, cy, cleanBackup)
                         Thread.sleep(600L)
                         val verifyBtn = nodes.firstOrNull { n ->
@@ -190,12 +188,10 @@ object RobloxAutoLogin {
                     }
                 }
 
-                // 7. Enter Username & Password (via XML EditText nodes OR fixed-box coordinate fallback)
+                // 7. Enter Username & Password (XML EditTexts OR Fullscreen Tab-Assisted Coordinates)
                 if (!credentialsEntered) {
-                    val contentTop = box.top + 38
-                    val contentW = (box.right - box.left).coerceAtLeast(300)
-                    val contentH = (box.bottom - contentTop).coerceAtLeast(220)
-                    val centerX = box.left + (contentW / 2)
+                    val centerX = (box.left + box.right) / 2
+                    val fullH = (box.bottom - box.top).coerceAtLeast(300)
 
                     if (editBoxes.size >= 2) {
                         val sorted = editBoxes.sortedBy { it.cy }
@@ -214,7 +210,9 @@ object RobloxAutoLogin {
                         if (submitBtn != null) {
                             SuShell.exec("input tap ${submitBtn.cx} ${submitBtn.cy}")
                         } else {
-                            SuShell.exec("input tap $centerX ${(passField.bottom + 48).coerceAtMost(box.bottom - 20)}")
+                            SuShell.exec("input keyevent 66")
+                            Thread.sleep(300L)
+                            SuShell.exec("input tap $centerX ${(passField.bottom + 55).coerceAtMost(box.bottom - 20)}")
                         }
                         credentialsEntered = true
                         Thread.sleep(3500L)
@@ -222,14 +220,21 @@ object RobloxAutoLogin {
                     } else {
                         fieldMisses += 1
                         if (fieldMisses >= 2) {
-                            val userY = contentTop + (contentH * 0.34f).toInt()
-                            val passY = contentTop + (contentH * 0.45f).toInt()
-                            val btnY = contentTop + (contentH * 0.56f).toInt()
-                            PilotCore.log("[LOGIN] Using calibrated form coordinates on $pkg for $cleanUser...")
+                            // Fullscreen Roblox Login Form: Username (~34% H), Password (~44% H), Log In (~55% H)
+                            val userY = box.top + (fullH * 0.34f).toInt()
+                            val passY = box.top + (fullH * 0.44f).toInt()
+                            val btnY = box.top + (fullH * 0.55f).toInt()
+                            PilotCore.log("[LOGIN] Entering credentials on fullscreen form ($pkg)...")
+
                             enterTextAt(ctx, centerX, userY, cleanUser)
-                            Thread.sleep(500L)
+                            Thread.sleep(450L)
+                            // Send Tab (61) AND tap Password box so focus is guaranteed even in WebView
+                            SuShell.exec("input keyevent 61")
+                            Thread.sleep(250L)
                             enterTextAt(ctx, centerX, passY, cleanPass)
-                            Thread.sleep(600L)
+                            Thread.sleep(550L)
+                            SuShell.exec("input keyevent 66") // Enter
+                            Thread.sleep(350L)
                             SuShell.exec("input tap $centerX $btnY")
                             credentialsEntered = true
                             Thread.sleep(3500L)
@@ -247,26 +252,25 @@ object RobloxAutoLogin {
         }
     }
 
-    private fun snapCloneWindow(pkg: String): Rect {
+    /**
+     * Maximizes the target Roblox clone to full screen (windowing-mode 1, 0..fullW x 0..fullH)
+     * so Roblox renders at full size without freeform clipping or icon collapse.
+     */
+    private fun maximizeCloneFullscreen(pkg: String): Rect {
         val (rawW, rawH) = PilotCore.getDisplaySize()
         val w = max(rawW, rawH)
         val h = min(rawW, rawH)
-        val left = (w * 0.14f).toInt()
-        val top = (h * 0.06f).toInt()
-        val right = (w * 0.86f).toInt()
-        val bottom = (h * 0.94f).toInt()
 
         val taskId = PilotCore.findTaskId(pkg)
         if (taskId != null) {
             SuShell.exec(
-                "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
-                "am task resize $taskId $left $top $right $bottom >/dev/null 2>&1"
+                "am task set-windowing-mode $taskId 1 >/dev/null 2>&1; " +
+                "am task resize $taskId 0 0 $w $h >/dev/null 2>&1"
             )
-            runCatching { Thread.sleep(450L) }
-            val actual = PilotCore.findOuterWindowBounds(pkg)
-            if (actual != null && actual.width() > 260) return actual
+            runCatching { Thread.sleep(400L) }
         }
-        return PilotCore.findOuterWindowBounds(pkg) ?: Rect(left, top, right, bottom)
+        val actual = PilotCore.findOuterWindowBounds(pkg)
+        return if (actual != null && actual.width() > 300) actual else Rect(0, 0, w, h)
     }
 
     private fun enterTextAt(ctx: Context, x: Int, y: Int, value: String) {
