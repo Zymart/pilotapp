@@ -1,17 +1,31 @@
 package com.pilot.bot
 
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import org.json.JSONArray
+import android.provider.Settings
+import android.view.Gravity
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,34 +40,35 @@ data class KeyInspectReport(
 )
 
 /**
- * In-Browser DOM Key Automator:
- * - Targets Classic Baseplate (Place ID 1818) on the 2nd Roblox clone (Rejoiner.pickBestTestClone)
- *   to tap Delta's 'Receive Key' button.
- * - Detects expired/invalid auth.platorelay.com links automatically, clears the stale URL,
- *   and re-fetches a fresh link from the 2nd Roblox clone.
- * - Operates INSIDE Chrome's page DOM via CDP Runtime.evaluate (127.0.0.1:9222) with zero ad-baiting.
+ * In-App Embedded WebView Console Key Automator:
+ * - Runs a real Chromium WebView inside Pilot's own overlay window (never opens external Chrome).
+ * - Full authority over network requests (shouldInterceptRequest blocks ad/tracker URLs before loading),
+ *   popups (onCreateWindow blocked), cookies (CookieManager), and DOM execution (evaluateJavascript).
+ * - Targets Classic Baseplate (1818) on the 2nd Roblox clone for Delta 'Receive Key', and auto-recovers
+ *   if an auth.platorelay.com link is expired.
  */
 object KeyAutomator {
-    const val BASEPLATE_PLACE_ID = "1818" // Official Roblox Classic Baseplate
-    private const val CDP_BASE = "http://127.0.0.1:9222"
+    const val BASEPLATE_PLACE_ID = "1818"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
     private val cancelFlag = AtomicBoolean(false)
     private val runGeneration = AtomicLong(0L)
 
-    private val cdpHttp = OkHttpClient.Builder()
-        .connectTimeout(2, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .build()
-
     @Volatile private var liveStatus = "IDLE"
     @Volatile private var appInForeground = false
 
-    private val AD_REDIRECT_KEYWORDS = listOf(
-        "doubleclick", "googlesyndication", "popads", "popcash", "propellerads",
-        "adsterra", "exoclick", "clickadu", "hilltopads", "monetag", "trafficjunky",
-        "admaven", "juicyads", "richpush", "onclickalgo", "acscdn", "bet365", "1xbet"
+    @Volatile private var activeWindowManager: WindowManager? = null
+    @Volatile private var activeOverlayRoot: LinearLayout? = null
+    @Volatile private var activeWebView: WebView? = null
+    @Volatile private var activeTitleTv: TextView? = null
+
+    private val AD_BLOCK_KEYWORDS = listOf(
+        "doubleclick", "googlesyndication", "googleadservices", "adservice.google",
+        "popads", "popcash", "propellerads", "adsterra", "exoclick", "clickadu",
+        "hilltopads", "monetag", "trafficjunky", "admaven", "juicyads", "richpush",
+        "onclickalgo", "acscdn", "bet365", "1xbet", "taboola", "outbrain", "mgid",
+        "adnxs", "rubiconproject", "pubmatic", "criteo", "zedo", "revcontent"
     )
 
     private val EXPIRED_LINK_KEYWORDS = listOf(
@@ -90,6 +105,7 @@ object KeyAutomator {
         runGeneration.incrementAndGet()
         running.set(false)
         liveStatus = "IDLE"
+        destroyWebViewConsole()
     }
 
     private fun sleepSafe(ms: Long, gen: Long): Boolean {
@@ -106,72 +122,264 @@ object KeyAutomator {
         return !cancelFlag.get() && runGeneration.get() == gen
     }
 
-    private fun ensureChromeWithCdp(url: String) {
-        PilotCore.enableSystemAdBlocker()
-        val clean = url.trim()
-        val cdpAlive = runCatching {
-            cdpHttp.newCall(Request.Builder().url("$CDP_BASE/json/version").build()).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
-
-        if (!cdpAlive) {
-            SuShell.exec(
-                "am force-stop com.android.chrome; " +
-                "echo 'chrome --remote-debugging-port=9222 --disable-popup-blocking' > /data/local/tmp/chrome-command-line; " +
-                "chmod 644 /data/local/tmp/chrome-command-line"
-            )
-            runCatching { Thread.sleep(350L) }
-        }
-
-        if (clean.isNotEmpty()) {
-            SuShell.exec("am start -p com.android.chrome -a android.intent.action.VIEW -d '$clean' >/dev/null 2>&1")
-        } else {
-            SuShell.exec("monkey -p com.android.chrome -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-        }
-    }
-
+    /**
+     * Opens a URL inside Pilot's own embedded WebView console overlay so login cookies
+     * (Discord / Linkvertise) are shared directly with the automated key solver.
+     */
     fun openChromeUrl(url: String) {
-        ensureChromeWithCdp(url)
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        val appCtx = resolveAppContext()
+        if (appCtx != null && Settings.canDrawOverlays(appCtx)) {
+            openInAppWebConsole(appCtx, clean, interactiveLogin = true)
+        } else {
+            SuShell.exec("am start -p com.android.chrome -a android.intent.action.VIEW -d '$clean' >/dev/null 2>&1")
+        }
     }
 
-    private fun evalJsInTab(wsUrl: String, jsCode: String): String {
-        if (wsUrl.isBlank()) return ""
-        var resultStr = ""
-        val latch = CountDownLatch(1)
-        val req = Request.Builder().url(wsUrl).build()
-        val socket = cdpHttp.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                val cmd = JSONObject()
-                    .put("id", 1)
-                    .put("method", "Runtime.evaluate")
-                    .put(
-                        "params",
-                        JSONObject()
-                            .put("expression", jsCode)
-                            .put("returnByValue", true)
-                            .put("awaitPromise", true)
-                    )
-                webSocket.send(cmd.toString())
-            }
+    private fun resolveAppContext(): Context? {
+        return runCatching {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val app = atClass.getMethod("currentApplication").invoke(null) as? Context
+            app?.applicationContext
+        }.getOrNull()
+    }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                runCatching {
-                    val root = JSONObject(text)
-                    if (root.optInt("id") == 1) {
-                        val resObj = root.optJSONObject("result")?.optJSONObject("result")
-                        resultStr = resObj?.optString("value").orEmpty()
-                        webSocket.close(1000, "done")
-                        latch.countDown()
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun openInAppWebConsole(ctx: Context, initialUrl: String, interactiveLogin: Boolean = false) {
+        val appCtx = ctx.applicationContext
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                destroyWebViewConsoleInternal()
+
+                if (!Settings.canDrawOverlays(appCtx)) {
+                    SuShell.exec("cmd appops set ${appCtx.packageName} SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1")
+                }
+
+                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                val dm = appCtx.resources.displayMetrics
+                val winW = (dm.widthPixels * if (interactiveLogin) 0.86f else 0.62f).toInt().coerceAtLeast(360)
+                val winH = (dm.heightPixels * if (interactiveLogin) 0.84f else 0.68f).toInt().coerceAtLeast(340)
+
+                val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WindowManager.LayoutParams.TYPE_PHONE
+                }
+
+                val flags = if (interactiveLogin) {
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                } else {
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                }
+
+                val params = WindowManager.LayoutParams(
+                    winW,
+                    winH,
+                    layoutType,
+                    flags,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = if (interactiveLogin) Gravity.CENTER else (Gravity.TOP or Gravity.END)
+                    x = if (interactiveLogin) 0 else 12
+                    y = if (interactiveLogin) 0 else 44
+                }
+
+                val root = LinearLayout(appCtx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(Color.parseColor("#060B14"))
+                    setPadding(4, 4, 4, 4)
+                }
+
+                val topBar = LinearLayout(appCtx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(Color.parseColor("#0F172A"))
+                    setPadding(14, 6, 10, 6)
+                }
+
+                val titleTv = TextView(appCtx).apply {
+                    text = if (interactiveLogin) "PILOT WEB LOGIN" else "PILOT KEY CONSOLE"
+                    textSize = 11f
+                    setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#38BDF8"))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+
+                val closeBtn = Button(appCtx).apply {
+                    text = "✕"
+                    textSize = 11f
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(Color.parseColor("#991B1B"))
+                    setPadding(16, 2, 16, 2)
+                    minHeight = 0
+                    minWidth = 0
+                    setOnClickListener {
+                        if (interactiveLogin) {
+                            destroyWebViewConsole()
+                        } else {
+                            cancel()
+                        }
                     }
                 }
-            }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                topBar.addView(titleTv)
+                topBar.addView(closeBtn)
+                root.addView(topBar)
+
+                val wv = WebView(appCtx).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f
+                    )
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        loadWithOverviewMode = true
+                        useWideViewPort = true
+                        builtInZoomControls = false
+                        displayZoomControls = false
+                        mediaPlaybackRequiresUserGesture = true
+                        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        // Strip '; wv' so Cloudflare Turnstile / Linkvertise / LootLabs treat this as standard Chrome
+                        userAgentString = userAgentString
+                            .replace("; wv", "")
+                            .replace(Regex("""Version/\d+\.\d+\s*"""), "")
+                    }
+
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: android.os.Message?
+                        ): Boolean {
+                            // Block all popup / new-tab ad windows natively
+                            return false
+                        }
+                    }
+
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val reqUrl = request?.url?.toString()?.lowercase().orEmpty()
+                            if (reqUrl.isNotEmpty() && AD_BLOCK_KEYWORDS.any { reqUrl.contains(it) }) {
+                                return WebResourceResponse(
+                                    "text/plain",
+                                    "utf-8",
+                                    ByteArrayInputStream(ByteArray(0))
+                                )
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val nextUrl = request?.url?.toString().orEmpty()
+                            val low = nextUrl.lowercase()
+                            if (!low.startsWith("http://") && !low.startsWith("https://")) {
+                                return true // Block external intent:// or market:// redirects
+                            }
+                            if (AD_BLOCK_KEYWORDS.any { low.contains(it) }) {
+                                PilotCore.log("[ADBLOCK] Blocked redirect -> ${nextUrl.take(60)}")
+                                return true
+                            }
+                            return false
+                        }
+
+                        override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                            super.onPageFinished(view, loadedUrl)
+                            runCatching { CookieManager.getInstance().flush() }
+                            val host = runCatching { android.net.Uri.parse(loadedUrl).host.orEmpty() }.getOrDefault("")
+                            if (host.isNotEmpty()) {
+                                titleTv.text = "CONSOLE: $host"
+                            }
+                        }
+                    }
+                }
+
+                root.addView(wv)
+                wm.addView(root, params)
+
+                activeWindowManager = wm
+                activeOverlayRoot = root
+                activeWebView = wv
+                activeTitleTv = titleTv
+
+                if (initialUrl.isNotBlank()) {
+                    wv.loadUrl(initialUrl)
+                }
+            } catch (t: Throwable) {
+                PilotCore.log("[WEBVIEW-ERR] ${t.message ?: "overlay failed"}")
+            } finally {
                 latch.countDown()
             }
-        })
+        }
         latch.await(3, TimeUnit.SECONDS)
-        runCatching { socket.cancel() }
+    }
+
+    private fun destroyWebViewConsole() {
+        mainHandler.post { destroyWebViewConsoleInternal() }
+    }
+
+    private fun destroyWebViewConsoleInternal() {
+        runCatching {
+            activeWebView?.stopLoading()
+            activeWebView?.loadUrl("about:blank")
+            activeWebView?.destroy()
+        }
+        activeWebView = null
+        runCatching {
+            val root = activeOverlayRoot
+            if (root != null) {
+                activeWindowManager?.removeViewImmediate(root)
+            }
+        }
+        activeOverlayRoot = null
+        activeWindowManager = null
+        activeTitleTv = null
+    }
+
+    private fun evalJsInWebView(jsCode: String): String {
+        val wv = activeWebView ?: return ""
+        var resultStr = ""
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            runCatching {
+                wv.evaluateJavascript(jsCode) { raw ->
+                    resultStr = decodeJsEvalResult(raw)
+                    latch.countDown()
+                }
+            }.onFailure {
+                latch.countDown()
+            }
+        }
+        latch.await(3, TimeUnit.SECONDS)
         return resultStr
+    }
+
+    private fun decodeJsEvalResult(raw: String?): String {
+        if (raw.isNullOrBlank() || raw == "null") return ""
+        return runCatching {
+            JSONObject("{\"v\":$raw}").optString("v", "")
+        }.getOrElse {
+            raw.trim().removeSurrounding("\"")
+        }
     }
 
     fun readClipboard(ctx: Context): String {
@@ -309,7 +517,7 @@ object KeyAutomator {
             KeyInspectReport(
                 title = "⚠️ Delta Key Not Cached",
                 summary = "No cached Delta key file found on disk (Delta verifies key in-memory on game launch).",
-                details = "Use **⏳ DELTA KEY** in the app (targets **2nd Roblox instance** on Classic Baseplate `1818`) to renew automatically.",
+                details = "Use **⏳ DELTA KEY** in the app (targets **2nd Roblox instance** on Classic Baseplate `1818`) to renew inside Pilot's WebView console.",
                 keyFound = "None",
                 isHealthy = false
             )
@@ -355,12 +563,8 @@ object KeyAutomator {
         return updateNousigiKeyEverywhere(ctx, clean)
     }
 
-    // --- Delta Key Renewal (2nd Roblox Instance -> Classic Baseplate 1818 -> Receive Key -> In-Browser DOM Solver) ---
+    // --- Delta Key Renewal (2nd Roblox Instance -> Classic Baseplate 1818 -> Receive Key -> In-App WebView Console) ---
 
-    /**
-     * Launches the 2nd Roblox clone directly into Classic Baseplate (Place ID 1818)
-     * and taps Delta's 'Receive Key' button to copy a fresh PlatoRelay URL.
-     */
     private fun fetchFreshDeltaUrlFromSecondClone(ctx: Context, gen: Long): String {
         val clone = Rejoiner.pickBestTestClone(ctx)
         if (clone == null) {
@@ -377,7 +581,6 @@ object KeyAutomator {
         SuShell.exec("am force-stop ${clone.pkg}")
         if (!sleepSafe(400L, gen)) return ""
 
-        // Use direct roblox://placeId=1818 URI so cloned APKs join Classic Baseplate (1818) directly
         SuShell.exec("am start -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1")
         clone.lastLaunchMs = System.currentTimeMillis()
         clone.lastPingMs = 0L
@@ -426,11 +629,16 @@ object KeyAutomator {
                     if (cancelFlag.get() || runGeneration.get() != gen) return@Thread
                 }
 
-                ensureChromeWithCdp(targetUrl)
-                val outcome = solvePortalInsideBrowser(ctx, gen, isNousigiPool = false)
+                if (targetUrl.isEmpty()) {
+                    PilotCore.log("[DELTA-KEY] Could not obtain PlatoRelay URL from 2nd clone")
+                    return@Thread
+                }
 
-                // If the PlatoRelay link was expired/invalid, clear it and automatically get a fresh link from the 2nd Roblox clone
+                openInAppWebConsole(ctx, targetUrl, interactiveLogin = false)
+                val outcome = solvePortalInsideWebView(ctx, gen, isNousigiPool = false)
+
                 if (outcome == PortalOutcome.EXPIRED_LINK && !cancelFlag.get() && runGeneration.get() == gen) {
+                    destroyWebViewConsole()
                     PilotCore.log("[DELTA-KEY] PlatoRelay link is EXPIRED/INVALID — clearing saved URL & fetching fresh link from 2nd clone...")
                     liveStatus = "EXPIRED LINK -> RE-FETCHING FROM 2ND CLONE"
                     val cfg = Rejoiner.loadConfig(ctx)
@@ -438,13 +646,14 @@ object KeyAutomator {
 
                     val freshUrl = fetchFreshDeltaUrlFromSecondClone(ctx, gen)
                     if (freshUrl.isNotEmpty() && !cancelFlag.get() && runGeneration.get() == gen) {
-                        ensureChromeWithCdp(freshUrl)
-                        solvePortalInsideBrowser(ctx, gen, isNousigiPool = false)
+                        openInAppWebConsole(ctx, freshUrl, interactiveLogin = false)
+                        solvePortalInsideWebView(ctx, gen, isNousigiPool = false)
                     } else if (!cancelFlag.get()) {
                         PilotCore.onAlert?.invoke("⚠️ Delta Link Expired", "Your PlatoRelay link expired. Open the 2nd Roblox clone on Baseplate (`1818`) and tap **Receive Key**.")
                     }
                 }
             } finally {
+                destroyWebViewConsole()
                 if (runGeneration.get() == gen) {
                     running.set(false)
                     liveStatus = "IDLE"
@@ -458,13 +667,14 @@ object KeyAutomator {
         cancelFlag.set(false)
         val gen = runGeneration.incrementAndGet()
         running.set(true)
-        liveStatus = "NOUSIGI 5-KEY: OPENING PORTAL"
+        liveStatus = "NOUSIGI 5-KEY: IN-APP CONSOLE"
 
         Thread {
             try {
-                ensureChromeWithCdp(portalUrl)
-                solvePortalInsideBrowser(ctx, gen, isNousigiPool = true)
+                openInAppWebConsole(ctx, portalUrl, interactiveLogin = false)
+                solvePortalInsideWebView(ctx, gen, isNousigiPool = true)
             } finally {
+                destroyWebViewConsole()
                 if (runGeneration.get() == gen) {
                     running.set(false)
                     liveStatus = "IDLE"
@@ -479,7 +689,13 @@ object KeyAutomator {
         CANCELLED_OR_TIMEOUT
     }
 
-    private fun solvePortalInsideBrowser(ctx: Context, gen: Long, isNousigiPool: Boolean): PortalOutcome {
+    /**
+     * Evaluates JavaScript directly inside Pilot's embedded WebView console:
+     * - Full DOM authority without external Chrome or coordinate tapping.
+     * - Removes inline ad overlays, detects expired links, triggers real React/DOM click events
+     *   on progression buttons, and reads issued keys straight from the page or clipboard.
+     */
+    private fun solvePortalInsideWebView(ctx: Context, gen: Long, isNousigiPool: Boolean): PortalOutcome {
         val collectedKeys = LinkedHashSet<String>()
         val targetCount = if (isNousigiPool) 5 else 1
         val deadline = System.currentTimeMillis() + (if (isNousigiPool) 240_000L else 120_000L)
@@ -496,18 +712,18 @@ object KeyAutomator {
                     return 'EXPIRED';
                 }
 
-                // Remove overlay ad iframes/modals inside the page DOM
+                // Strip any inline ad containers/iframes inside the DOM
                 document.querySelectorAll('iframe[src*="ads"], iframe[src*="doubleclick"], div[id*="ad-overlay"], div[class*="popup-ad"]').forEach(el => el.remove());
 
-                // Check if the generated key is already rendered on the page
-                const keyCandidates = Array.from(document.querySelectorAll('input[readonly], code, pre, span, div, p'))
+                // Extract issued key directly from readonly inputs, code tags, or text nodes
+                const keyCandidates = Array.from(document.querySelectorAll('input[readonly], input[type="text"], code, pre, span, div, p'))
                     .map(el => (el.value || el.innerText || '').trim())
                     .filter(t => /^[A-Za-z0-9_-]{16,64}$/.test(t) && !t.startsWith('http'));
                 if (keyCandidates.length > 0) {
                     return 'KEY:' + keyCandidates[0];
                 }
 
-                // Click real DOM progression buttons inside the page
+                // Trigger real DOM + MouseEvent clicks on legitimate progression buttons
                 const targets = [
                     'copy key', 'copy', 'get key', 'receive key', 'create key', 'generate key',
                     'continue', 'next', 'go to destination', 'proceed to target', 'free access', 'authorize', 'allow'
@@ -520,17 +736,18 @@ object KeyAutomator {
                     if (txt.includes('sponsored') || txt.includes('download') || txt.includes('install')) continue;
                     if (targets.some(t => txt === t || txt.startsWith(t))) {
                         el.scrollIntoView({ block: 'center' });
+                        el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                        el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
                         el.click();
                         return 'CLICKED:' + txt;
                     }
                 }
-                return 'WAIT:' + document.title;
+                return 'WAIT:' + (document.title || location.hostname);
             })()
         """.trimIndent()
 
         while (System.currentTimeMillis() < deadline) {
-            if (!sleepSafe(2200L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
-            PilotCore.enableSystemAdBlocker()
+            if (!sleepSafe(1800L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
 
             val clip = readClipboard(ctx)
             if (looksLikeValidKey(clip) && clip !in collectedKeys) {
@@ -539,96 +756,30 @@ object KeyAutomator {
                 }
             }
 
-            // Try in-browser CDP DOM execution first
-            val tabsRaw = runCatching {
-                cdpHttp.newCall(Request.Builder().url("$CDP_BASE/json").build()).execute().use {
-                    if (it.isSuccessful) it.body?.string().orEmpty() else ""
+            val domRes = evalJsInWebView(domAutomationJs)
+            when {
+                domRes == "EXPIRED" -> {
+                    liveStatus = "EXPIRED LINK DETECTED"
+                    return PortalOutcome.EXPIRED_LINK
                 }
-            }.getOrDefault("")
-
-            if (tabsRaw.startsWith("[")) {
-                val tabs = runCatching { JSONArray(tabsRaw) }.getOrNull()
-                if (tabs != null && tabs.length() > 0) {
-                    var activeWs = ""
-                    for (i in 0 until tabs.length()) {
-                        val tab = tabs.getJSONObject(i)
-                        if (tab.optString("type") != "page") continue
-                        val tabId = tab.optString("id")
-                        val tabUrl = tab.optString("url").lowercase()
-
-                        if (AD_REDIRECT_KEYWORDS.any { tabUrl.contains(it) }) {
-                            PilotCore.log("[ADBLOCK] Closed ad tab via CDP ($tabUrl)")
-                            runCatching {
-                                cdpHttp.newCall(Request.Builder().url("$CDP_BASE/json/close/$tabId").build()).execute().close()
-                            }
-                            continue
-                        }
-                        if (activeWs.isEmpty() && tab.has("webSocketDebuggerUrl")) {
-                            activeWs = tab.getString("webSocketDebuggerUrl")
+                domRes.startsWith("KEY:") -> {
+                    val extractedKey = domRes.removePrefix("KEY:").trim()
+                    if (looksLikeValidKey(extractedKey) && extractedKey !in collectedKeys) {
+                        setClipboard(ctx, extractedKey)
+                        if (onCapturedKey(ctx, extractedKey, collectedKeys, targetCount, isNousigiPool)) {
+                            return PortalOutcome.SUCCESS
                         }
                     }
-
-                    if (activeWs.isNotEmpty()) {
-                        val domRes = evalJsInTab(activeWs, domAutomationJs)
-                        when {
-                            domRes == "EXPIRED" -> {
-                                liveStatus = "EXPIRED LINK DETECTED"
-                                return PortalOutcome.EXPIRED_LINK
-                            }
-                            domRes.startsWith("KEY:") -> {
-                                val extractedKey = domRes.removePrefix("KEY:").trim()
-                                if (looksLikeValidKey(extractedKey) && extractedKey !in collectedKeys) {
-                                    setClipboard(ctx, extractedKey)
-                                    if (onCapturedKey(ctx, extractedKey, collectedKeys, targetCount, isNousigiPool)) {
-                                        return PortalOutcome.SUCCESS
-                                    }
-                                }
-                            }
-                            domRes.startsWith("CLICKED:") -> {
-                                val btnLabel = domRes.removePrefix("CLICKED:").uppercase().take(24)
-                                liveStatus = "DOM CLICK: $btnLabel"
-                                PilotCore.log("[DOM] Clicked '$btnLabel' inside page")
-                            }
-                            domRes.startsWith("WAIT:") -> {
-                                liveStatus = if (isNousigiPool) "NOUSIGI POOL: ${collectedKeys.size}/5 KEYS" else "IN-PAGE: SOLVING..."
-                            }
-                        }
-                        continue
-                    }
                 }
-            }
-
-            // Fallback UI XML check if CDP socket isn't exposed on this ROM
-            val nodes = dumpAndParseUi()
-            if (nodes.isEmpty()) continue
-
-            val combinedPageText = nodes.joinToString(" ") { it.label.lowercase() }
-            if (EXPIRED_LINK_KEYWORDS.any { combinedPageText.contains(it) }) {
-                liveStatus = "EXPIRED LINK DETECTED"
-                return PortalOutcome.EXPIRED_LINK
-            }
-
-            val urlNode = nodes.firstOrNull { it.resId.contains("url_bar", ignoreCase = true) }
-            val currentUrl = urlNode?.label?.lowercase().orEmpty()
-            if (currentUrl.isNotEmpty() && AD_REDIRECT_KEYWORDS.any { currentUrl.contains(it) }) {
-                liveStatus = "AD BLOCKED: CLOSING REDIRECT"
-                SuShell.exec("input keyevent --ctrl 51")
-                continue
-            }
-
-            val actionBtn = nodes.firstOrNull { n ->
-                val l = n.label.lowercase().trim()
-                n.enabled && n.cy > 140 && !isAdNode(n) && (
-                    l == "continue" || l == "next" || l == "get key" || l == "receive key" ||
-                    l == "copy" || l == "copy key" || l == "authorize" || l == "allow" ||
-                    l.startsWith("free access") || l.contains("go to destination") ||
-                    l.contains("proceed to target") || l.contains("create key") || l.contains("generate key")
-                )
-            }
-            if (actionBtn != null) {
-                liveStatus = "PORTAL: ${actionBtn.label.uppercase().take(22)}"
-                PilotCore.log("[KEY-AUTO] Tapping '${actionBtn.label}'")
-                SuShell.exec("input tap ${actionBtn.cx} ${actionBtn.cy}")
+                domRes.startsWith("CLICKED:") -> {
+                    val btnLabel = domRes.removePrefix("CLICKED:").uppercase().take(24)
+                    liveStatus = "WEB CONSOLE: $btnLabel"
+                    PilotCore.log("[WEBVIEW] Clicked '$btnLabel' in page DOM")
+                }
+                domRes.startsWith("WAIT:") -> {
+                    val pageTag = domRes.removePrefix("WAIT:").take(20)
+                    liveStatus = if (isNousigiPool) "NOUSIGI POOL: ${collectedKeys.size}/5 ($pageTag)" else "WEB CONSOLE: $pageTag"
+                }
             }
         }
         return PortalOutcome.CANCELLED_OR_TIMEOUT
@@ -645,7 +796,7 @@ object KeyAutomator {
         PilotCore.log("[KEY] Captured key (${collectedKeys.size}/$targetCount)")
         if (!isNousigiPool) {
             liveStatus = "DELTA KEY CAPTURED!"
-            PilotCore.onAlert?.invoke("🔑 Delta Key Ready", "Captured & copied Delta key to clipboard.")
+            PilotCore.onAlert?.invoke("🔑 Delta Key Ready", "Captured & copied Delta key to clipboard via Pilot Web Console.")
             return true
         } else {
             val hostCloud = PilotCore.getCloud(ctx)
@@ -660,15 +811,6 @@ object KeyAutomator {
             }
             return false
         }
-    }
-
-    private fun isAdNode(n: UiNode): Boolean {
-        val combined = "${n.label} ${n.resId}".lowercase()
-        return AD_REDIRECT_KEYWORDS.any { combined.contains(it) } ||
-            combined.contains("advertisement") ||
-            combined.contains("sponsored") ||
-            combined.contains("install app") ||
-            combined.contains("download now")
     }
 
     private fun looksLikeValidKey(s: String): Boolean {
