@@ -185,30 +185,83 @@ object Rejoiner {
         return all.size
     }
 
-    fun arrangeTopClones(ctx: Context): Int {
+    /**
+     * Dynamically organizes logged-in Roblox windows based on active count:
+     * - 1 account  -> Centered large window
+     * - 2 accounts -> Left & Right side-by-side split
+     * - 3 accounts -> Top-Left, Top-Right, and Bottom-Center
+     * - 4 accounts -> Clean 2x2 grid
+     */
+    fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
         val (rawW, rawH) = PilotCore.getDisplaySize()
         val w = max(rawW, rawH)
         val h = min(rawW, rawH)
-        val topOffset = 34
-        val topAreaBottom = (h * 0.56f).toInt().coerceAtLeast(240)
+        val topOffset = 36
 
-        val activeClones = discoverClones().filter { !it.paused && hasLoggedInAccount(ctx, it.pkg) }.take(4)
+        val activeClones = discoverClones()
+            .filter { !it.paused && hasLoggedInAccount(ctx, it.pkg) }
+            .sortedBy { it.pkg }
+            .take(4)
         if (activeClones.isEmpty()) return 0
 
-        val count = activeClones.size
-        val colW = w / count
-        activeClones.forEachIndexed { idx, slot ->
-            val taskId = PilotCore.findTaskId(slot.pkg)
-            if (taskId != null) {
-                val rect = Rect(idx * colW, topOffset, (idx + 1) * colW, topAreaBottom)
-                SuShell.exec(
-                    "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
-                    "am task resize $taskId ${rect.left} ${rect.top} ${rect.right} ${rect.bottom} >/dev/null 2>&1"
+        val rects: List<Rect> = when (activeClones.size) {
+            1 -> {
+                val left = (w * 0.14f).toInt()
+                val right = (w * 0.86f).toInt()
+                val bottom = (h * 0.68f).toInt().coerceAtLeast(280)
+                listOf(Rect(left, topOffset, right, bottom))
+            }
+            2 -> {
+                val halfW = w / 2
+                val bottom = (h * 0.66f).toInt().coerceAtLeast(260)
+                listOf(
+                    Rect(0, topOffset, halfW, bottom),
+                    Rect(halfW, topOffset, w, bottom)
+                )
+            }
+            3 -> {
+                val halfW = w / 2
+                val areaBottom = (h * 0.74f).toInt().coerceAtLeast(320)
+                val midY = topOffset + ((areaBottom - topOffset) / 2)
+                val botLeft = (w * 0.25f).toInt()
+                val botRight = (w * 0.75f).toInt()
+                listOf(
+                    Rect(0, topOffset, halfW, midY),
+                    Rect(halfW, topOffset, w, midY),
+                    Rect(botLeft, midY, botRight, areaBottom)
+                )
+            }
+            else -> {
+                val halfW = w / 2
+                val areaBottom = (h * 0.74f).toInt().coerceAtLeast(320)
+                val midY = topOffset + ((areaBottom - topOffset) / 2)
+                listOf(
+                    Rect(0, topOffset, halfW, midY),
+                    Rect(halfW, topOffset, w, midY),
+                    Rect(0, midY, halfW, areaBottom),
+                    Rect(halfW, midY, w, areaBottom)
                 )
             }
         }
-        return count
+
+        activeClones.forEachIndexed { idx, slot ->
+            if (ensureLaunched) {
+                SuShell.exec("monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+                runCatching { Thread.sleep(450L) }
+            }
+            val taskId = PilotCore.findTaskId(slot.pkg)
+            if (taskId != null) {
+                val r = rects[idx]
+                SuShell.exec(
+                    "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
+                    "am task resize $taskId ${r.left} ${r.top} ${r.right} ${r.bottom} >/dev/null 2>&1"
+                )
+            }
+        }
+        return activeClones.size
     }
+
+    fun arrangeTopClones(ctx: Context): Int = arrangeSmartLayout(ctx, ensureLaunched = false)
 
     private fun returnToConsoleIfOnHome(ctx: Context) {
         val focus = SuShell.exec(
@@ -369,15 +422,12 @@ object Rejoiner {
         }
     }
 
+    /** Picks ANY available logged-in, non-paused Roblox clone (slot 1, 2, 3, or 4). */
     fun pickBestTestClone(ctx: Context): CloneSlot? {
         PilotCore.scanRbx(ctx)
         val all = discoverClones().sortedBy { it.pkg }
-        val secondSlot = all.getOrNull(1)
-        if (secondSlot != null && !secondSlot.paused && hasLoggedInAccount(ctx, secondSlot.pkg)) {
-            return secondSlot
-        }
         val eligible = all.filter { !it.paused && hasLoggedInAccount(ctx, it.pkg) }
-        return eligible.getOrNull(1) ?: eligible.firstOrNull()
+        return eligible.firstOrNull { it.status == "ACTIVE" } ?: eligible.firstOrNull()
     }
 
     fun launchSingleCloneToPlace(ctx: Context, pkg: String, placeId: String): Boolean {
@@ -767,9 +817,11 @@ object Rejoiner {
             queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = true)
         }
 
+        // Organize windows cleanly by active count (1=center, 2=left/right, 3=2+1, 4=2x2) once launched
         launchExec.execute {
             if (!forceStopped.get() && launchGeneration.get() == lGen) {
-                if (sleepWhileLaunchActive(1500L, lGen)) {
+                if (sleepWhileLaunchActive(1600L, lGen)) {
+                    arrangeSmartLayout(ctx, ensureLaunched = false)
                     returnToConsoleIfOnHome(ctx)
                 }
             }

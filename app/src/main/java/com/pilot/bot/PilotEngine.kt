@@ -1189,35 +1189,8 @@ object PilotCore {
     }
 
     fun arrange2x2(c: Context): Int {
-        val (rawW, rawH) = getDisplaySize()
-        val w = max(rawW, rawH)
-        val h = min(rawW, rawH)
-        val topOffset = 42
-        val halfW = w / 2
-        val halfH = (h - topOffset) / 2
-
-        val quadrants = listOf(
-            Rect(0, topOffset, halfW, topOffset + halfH),
-            Rect(halfW, topOffset, w, topOffset + halfH),
-            Rect(0, topOffset + halfH, halfW, h),
-            Rect(halfW, topOffset + halfH, w, h)
-        )
-
         scanRbx(c)
-        val clones = Rejoiner.discoverClones().filter { Rejoiner.hasLoggedInAccount(c, it.pkg) }.take(4)
-        clones.forEachIndexed { idx, slot ->
-            SuShell.exec("monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-            runCatching { Thread.sleep(600) }
-            val taskId = findTaskId(slot.pkg)
-            if (taskId != null) {
-                val q = quadrants[idx]
-                SuShell.exec(
-                    "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
-                    "am task resize $taskId ${q.left} ${q.top} ${q.right} ${q.bottom} >/dev/null 2>&1"
-                )
-            }
-        }
-        return clones.size
+        return Rejoiner.arrangeSmartLayout(c, ensureLaunched = true)
     }
 
     fun fmtLine(idx: Int, a: AccInfo): String {
@@ -2141,8 +2114,8 @@ class DiscordBot(private val ctx: Context) {
                         val won = postSingleCoordinatorEmbed(
                             ch,
                             msgId,
-                            "🔑 Chrome Key Helper Started",
-                            "Started Delta key helper on **$cl** (in-browser DOM solver + automatic expired-link re-fetch)...",
+                            "🔑 WebView Key Console Started",
+                            "Started Delta key helper on **$cl** (in-app WebView DOM solver + fixed-box fallback)...",
                             COLOR_PURPLE,
                             null
                         )
@@ -2239,9 +2212,9 @@ class DiscordBot(private val ctx: Context) {
             "!arrange" -> ioExec.execute {
                 if (arg.isNotEmpty() && PilotCore.matchesCloudTarget(ctx, arg)) {
                     val n = PilotCore.arrange2x2(ctx)
-                    sendEmbed(ch, "🪟 Arranged 2×2 ($cl)", "Snapped **$n** logged-in clones into 2×2 grid.", COLOR_GREEN)
+                    sendEmbed(ch, "🪟 Arranged Windows ($cl)", "Organized **$n** logged-in clone(s) cleanly on screen.", COLOR_GREEN)
                 } else if (arg.isEmpty()) {
-                    collectAndPostSharedCloudMenu(ch, msgId, "arrange", "🪟 Select Cloud to Arrange 2×2 Grid", includeAllOption = true)
+                    collectAndPostSharedCloudMenu(ch, msgId, "arrange", "🪟 Select Cloud to Arrange Windows", includeAllOption = true)
                 }
             }
             "!logs" -> ioExec.execute {
@@ -2441,7 +2414,7 @@ class DiscordBot(private val ctx: Context) {
             "components", JSONArray()
                 .put(btn("📥 Pull Key from Host", "pilot_dev:pull_key:$cloud", 3))
                 .put(btn("🛑 Kill All", "pilot_dev:kill_all:$cloud", 4))
-                .put(btn("🪟 Arrange 2×2", "pilot_dev:arrange:$cloud", 2))
+                .put(btn("🪟 Arrange Windows", "pilot_dev:arrange:$cloud", 2))
                 .put(btn("📸 Screenshot", "pilot_dev:ss:$cloud", 2))
                 .put(btn("🔄 Reboot Device", "pilot_dev:reboot:$cloud", 4))
         )
@@ -2695,7 +2668,7 @@ class DiscordBot(private val ctx: Context) {
             ),
             Triple(
                 "📱 Device Dashboard, Keys & Nousigi UI",
-                "• `!scan [cloud]` — Inspect **device specs + slots** (`Check Nousigi/Delta Key`, `Change Key`, `Nousigi Config`, `Pull Key from Host`, `Rejoin All`, `Kill All`, `Arrange 2×2`, `Screenshot`, `Reboot`)\n" +
+                "• `!scan [cloud]` — Inspect **device specs + slots** (`Check Nousigi/Delta Key`, `Change Key`, `Nousigi Config`, `Pull Key from Host`, `Rejoin All`, `Kill All`, `Arrange Windows`, `Screenshot`, `Reboot`)\n" +
                 "• `!nousigi [username]` — Edit Nousigi Auto Joiners, Webhooks & JSON settings in Discord\n" +
                 "• `!health` / `!getkey [cloud] <url>` / `!setkey [cloud] <key>`",
                 false
@@ -3189,7 +3162,6 @@ class DiscordBot(private val ctx: Context) {
                 return
             }
 
-            // Defer IMMEDIATELY (< 200ms) before running any SuShell commands
             deferInteraction(id, token, ephemeral = (devAction == "ss"))
 
             ioExec.execute {
@@ -3242,7 +3214,7 @@ class DiscordBot(private val ctx: Context) {
                     }
                     "arrange" -> {
                         val n = PilotCore.arrange2x2(ctx)
-                        editDeferredEmbed(appId, token, "🪟 Arranged 2×2 Grid ($myCloud)", "Snapped **$n** logged-in clone(s) into 2×2 freeform windows.", COLOR_GREEN)
+                        editDeferredEmbed(appId, token, "🪟 Arranged Windows ($myCloud)", "Organized **$n** logged-in clone(s) cleanly on screen.", COLOR_GREEN)
                     }
                     "ss" -> {
                         editDeferredEmbed(appId, token, "📸 Capturing Screenshot ($myCloud)", "Uploading full device screen...", COLOR_BLUE)
@@ -3332,7 +3304,6 @@ class DiscordBot(private val ctx: Context) {
             }
 
             if (mode == "scan_device") {
-                // Acknowledge Discord within < 200ms FIRST so it never times out while SuShell collects specs
                 deferInteraction(id, token, ephemeral = false)
                 ioExec.execute {
                     val (embed, buttons) = buildDeviceScanDashboard(myCloud)
@@ -3378,8 +3349,8 @@ class DiscordBot(private val ctx: Context) {
                 if (!isAll) deferInteraction(id, token, ephemeral = true)
                 ioExec.execute {
                     val n = PilotCore.arrange2x2(ctx)
-                    if (!isAll) editDeferredEmbed(appId, token, "🪟 Arranged 2×2 ($myCloud)", "Snapped **$n** logged-in clones into 2×2 grid.", COLOR_GREEN)
-                    else sendEmbed(ch, "🪟 Arranged 2×2 ($myCloud)", "Snapped **$n** logged-in clones into 2×2 grid.", COLOR_GREEN)
+                    if (!isAll) editDeferredEmbed(appId, token, "🪟 Arranged Windows ($myCloud)", "Organized **$n** logged-in clone(s) cleanly on screen.", COLOR_GREEN)
+                    else sendEmbed(ch, "🪟 Arranged Windows ($myCloud)", "Organized **$n** logged-in clone(s) cleanly on screen.", COLOR_GREEN)
                 }
                 return
             }

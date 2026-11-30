@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Handler
@@ -30,6 +31,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+import kotlin.math.min
 
 data class KeyInspectReport(
     val title: String,
@@ -41,11 +44,10 @@ data class KeyInspectReport(
 
 /**
  * In-App Embedded WebView Console Key Automator:
- * - Runs a real Chromium WebView inside Pilot's own overlay window (never opens external Chrome).
- * - Full authority over network requests (shouldInterceptRequest blocks ad/tracker URLs before loading),
- *   popups (onCreateWindow blocked), cookies (CookieManager), and DOM execution (evaluateJavascript).
- * - Targets Classic Baseplate (1818) on the 2nd Roblox clone for Delta 'Receive Key', and auto-recovers
- *   if an auth.platorelay.com link is expired.
+ * - Picks ANY available logged-in Roblox instance and snaps it to a fixed, consistent
+ *   bounding box so Delta's 'Receive Key' button always lands at deterministic coordinates.
+ * - Runs a real Chromium WebView inside Pilot's own overlay console with network-level ad blocking,
+ *   popup blocking, expired PlatoRelay link recovery, and direct DOM evaluation.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
@@ -122,10 +124,6 @@ object KeyAutomator {
         return !cancelFlag.get() && runGeneration.get() == gen
     }
 
-    /**
-     * Opens a URL inside Pilot's own embedded WebView console overlay so login cookies
-     * (Discord / Linkvertise) are shared directly with the automated key solver.
-     */
     fun openChromeUrl(url: String) {
         val clean = url.trim()
         if (clean.isEmpty()) return
@@ -248,7 +246,6 @@ object KeyAutomator {
                         displayZoomControls = false
                         mediaPlaybackRequiresUserGesture = true
                         mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                        // Strip '; wv' so Cloudflare Turnstile / Linkvertise / LootLabs treat this as standard Chrome
                         userAgentString = userAgentString
                             .replace("; wv", "")
                             .replace(Regex("""Version/\d+\.\d+\s*"""), "")
@@ -264,10 +261,7 @@ object KeyAutomator {
                             isDialog: Boolean,
                             isUserGesture: Boolean,
                             resultMsg: android.os.Message?
-                        ): Boolean {
-                            // Block all popup / new-tab ad windows natively
-                            return false
-                        }
+                        ): Boolean = false
                     }
 
                     webViewClient = object : WebViewClient() {
@@ -293,7 +287,7 @@ object KeyAutomator {
                             val nextUrl = request?.url?.toString().orEmpty()
                             val low = nextUrl.lowercase()
                             if (!low.startsWith("http://") && !low.startsWith("https://")) {
-                                return true // Block external intent:// or market:// redirects
+                                return true
                             }
                             if (AD_BLOCK_KEYWORDS.any { low.contains(it) }) {
                                 PilotCore.log("[ADBLOCK] Blocked redirect -> ${nextUrl.take(60)}")
@@ -517,7 +511,7 @@ object KeyAutomator {
             KeyInspectReport(
                 title = "⚠️ Delta Key Not Cached",
                 summary = "No cached Delta key file found on disk (Delta verifies key in-memory on game launch).",
-                details = "Use **⏳ DELTA KEY** in the app (targets **2nd Roblox instance** on Classic Baseplate `1818`) to renew inside Pilot's WebView console.",
+                details = "Use **⏳ DELTA KEY** in the app (opens any available Roblox instance in a fixed centered box) to renew inside Pilot's WebView console.",
                 keyFound = "None",
                 isHealthy = false
             )
@@ -563,9 +557,39 @@ object KeyAutomator {
         return updateNousigiKeyEverywhere(ctx, clean)
     }
 
-    // --- Delta Key Renewal (2nd Roblox Instance -> Classic Baseplate 1818 -> Receive Key -> In-App WebView Console) ---
+    // --- Delta Key Renewal (Any Available Logged-In Clone -> Fixed Window Box -> Receive Key -> WebView Console) ---
 
-    private fun fetchFreshDeltaUrlFromSecondClone(ctx: Context, gen: Long): String {
+    /**
+     * Snaps the target Roblox clone into a fixed, consistent centered window box
+     * so Delta's 'Receive Key' button always appears at deterministic screen coordinates.
+     */
+    private fun snapCloneToFixedKeyBox(pkg: String): Rect {
+        val (rawW, rawH) = PilotCore.getDisplaySize()
+        val w = max(rawW, rawH)
+        val h = min(rawW, rawH)
+        val left = (w * 0.12f).toInt()
+        val top = (h * 0.05f).toInt()
+        val right = (w * 0.88f).toInt()
+        val bottom = (h * 0.92f).toInt()
+
+        val taskId = PilotCore.findTaskId(pkg)
+        if (taskId != null) {
+            SuShell.exec(
+                "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
+                "am task resize $taskId $left $top $right $bottom >/dev/null 2>&1"
+            )
+            runCatching { Thread.sleep(350L) }
+            val actual = PilotCore.findOuterWindowBounds(pkg)
+            if (actual != null && actual.width() > 260) return actual
+        }
+        return PilotCore.findOuterWindowBounds(pkg) ?: Rect(left, top, right, bottom)
+    }
+
+    /**
+     * Launches ANY available logged-in Roblox clone into Classic Baseplate (1818),
+     * locks it into the fixed centered window box, and clicks Delta's 'Receive Key' button.
+     */
+    private fun fetchFreshDeltaUrlFromAvailableClone(ctx: Context, gen: Long): String {
         val clone = Rejoiner.pickBestTestClone(ctx)
         if (clone == null) {
             liveStatus = "IDLE (NO LOGGED-IN CLONE)"
@@ -575,7 +599,7 @@ object KeyAutomator {
 
         val slotLabel = clone.pkg.removePrefix("com.roblox.")
         liveStatus = "DELTA KEY: JOINING BASEPLATE ($slotLabel)"
-        PilotCore.log("[DELTA-KEY] Launching 2nd instance ($slotLabel / ${clone.username}) into Classic Baseplate ($BASEPLATE_PLACE_ID)...")
+        PilotCore.log("[DELTA-KEY] Opening available instance ($slotLabel / ${clone.username}) on Baseplate ($BASEPLATE_PLACE_ID) in fixed window...")
 
         Rejoiner.deployBridgeLua(ctx, Rejoiner.loadConfig(ctx))
         SuShell.exec("am force-stop ${clone.pkg}")
@@ -587,20 +611,52 @@ object KeyAutomator {
         clone.launchPending = false
         clone.reportedOnline = false
 
-        val searchDeadline = System.currentTimeMillis() + 40_000L
+        var scanAttempt = 0
+        val searchDeadline = System.currentTimeMillis() + 42_000L
         while (System.currentTimeMillis() < searchDeadline) {
             if (!sleepSafe(2500L, gen)) return ""
+            scanAttempt += 1
+
+            // Bring clone to front and snap to the exact consistent window box every cycle
             SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+            val box = snapCloneToFixedKeyBox(clone.pkg)
+
+            // 1. Check XML nodes inside the fixed box first
             val nodes = dumpAndParseUi()
             val receiveBtn = nodes.firstOrNull { n ->
                 val l = n.label.lowercase()
-                n.enabled && (l.contains("receive key") || l.contains("get key") || l.contains("copy key link"))
+                n.enabled && n.cx in box.left..box.right && n.cy in box.top..box.bottom &&
+                    (l.contains("receive key") || l.contains("get key") || l.contains("copy key link") || l.contains("copy link"))
             }
             if (receiveBtn != null) {
                 liveStatus = "DELTA KEY: TAPPING RECEIVE KEY"
-                PilotCore.log("[DELTA-KEY] Tapping '${receiveBtn.label}' on $slotLabel...")
+                PilotCore.log("[DELTA-KEY] Tapping '${receiveBtn.label}' on $slotLabel at (${receiveBtn.cx}, ${receiveBtn.cy})...")
                 SuShell.exec("input tap ${receiveBtn.cx} ${receiveBtn.cy}")
                 if (!sleepSafe(1500L, gen)) return ""
+                val clip = readClipboard(ctx)
+                if (clip.startsWith("http", true)) {
+                    val cfg = Rejoiner.loadConfig(ctx)
+                    Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clip))
+                    PilotCore.log("[DELTA-KEY] Caught fresh key URL: $clip")
+                    return clip
+                }
+            }
+
+            // 2. Fallback calibrated relative tap inside the fixed window box for Delta's SurfaceView overlay
+            if (scanAttempt >= 3) {
+                val contentTop = box.top + 36
+                val contentW = (box.right - box.left).coerceAtLeast(300)
+                val contentH = (box.bottom - contentTop).coerceAtLeast(240)
+                val tapPoints = listOf(
+                    (box.left + (contentW * 0.37f).toInt()) to (contentTop + (contentH * 0.67f).toInt()),
+                    (box.left + (contentW * 0.50f).toInt()) to (contentTop + (contentH * 0.67f).toInt()),
+                    (box.left + (contentW * 0.37f).toInt()) to (contentTop + (contentH * 0.73f).toInt())
+                )
+                val (tx, ty) = tapPoints[(scanAttempt - 3) % tapPoints.size]
+                liveStatus = "DELTA KEY: FIXED-BOX TAP ($tx, $ty)"
+                PilotCore.log("[DELTA-KEY] Tapping calibrated Receive Key position ($tx, $ty) inside fixed box...")
+                SuShell.exec("input tap $tx $ty")
+                if (!sleepSafe(1400L, gen)) return ""
                 val clip = readClipboard(ctx)
                 if (clip.startsWith("http", true)) {
                     val cfg = Rejoiner.loadConfig(ctx)
@@ -618,19 +674,19 @@ object KeyAutomator {
         cancelFlag.set(false)
         val gen = runGeneration.incrementAndGet()
         running.set(true)
-        liveStatus = "DELTA KEY: PREPARING 2ND CLONE"
+        liveStatus = "DELTA KEY: PREPARING CLONE"
 
         Thread {
             try {
                 var targetUrl = explicitUrl.trim().ifEmpty { Rejoiner.loadConfig(ctx).deltaPlatoUrl }
 
                 if (targetUrl.isEmpty()) {
-                    targetUrl = fetchFreshDeltaUrlFromSecondClone(ctx, gen)
+                    targetUrl = fetchFreshDeltaUrlFromAvailableClone(ctx, gen)
                     if (cancelFlag.get() || runGeneration.get() != gen) return@Thread
                 }
 
                 if (targetUrl.isEmpty()) {
-                    PilotCore.log("[DELTA-KEY] Could not obtain PlatoRelay URL from 2nd clone")
+                    PilotCore.log("[DELTA-KEY] Could not obtain PlatoRelay URL from clone")
                     return@Thread
                 }
 
@@ -639,17 +695,17 @@ object KeyAutomator {
 
                 if (outcome == PortalOutcome.EXPIRED_LINK && !cancelFlag.get() && runGeneration.get() == gen) {
                     destroyWebViewConsole()
-                    PilotCore.log("[DELTA-KEY] PlatoRelay link is EXPIRED/INVALID — clearing saved URL & fetching fresh link from 2nd clone...")
-                    liveStatus = "EXPIRED LINK -> RE-FETCHING FROM 2ND CLONE"
+                    PilotCore.log("[DELTA-KEY] PlatoRelay link is EXPIRED/INVALID — clearing saved URL & fetching fresh link...")
+                    liveStatus = "EXPIRED LINK -> RE-FETCHING FROM CLONE"
                     val cfg = Rejoiner.loadConfig(ctx)
                     Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = ""))
 
-                    val freshUrl = fetchFreshDeltaUrlFromSecondClone(ctx, gen)
+                    val freshUrl = fetchFreshDeltaUrlFromAvailableClone(ctx, gen)
                     if (freshUrl.isNotEmpty() && !cancelFlag.get() && runGeneration.get() == gen) {
                         openInAppWebConsole(ctx, freshUrl, interactiveLogin = false)
                         solvePortalInsideWebView(ctx, gen, isNousigiPool = false)
                     } else if (!cancelFlag.get()) {
-                        PilotCore.onAlert?.invoke("⚠️ Delta Link Expired", "Your PlatoRelay link expired. Open the 2nd Roblox clone on Baseplate (`1818`) and tap **Receive Key**.")
+                        PilotCore.onAlert?.invoke("⚠️ Delta Link Expired", "Your PlatoRelay link expired. Open any logged-in Roblox clone on Baseplate (`1818`) and tap **Receive Key**.")
                     }
                 }
             } finally {
@@ -689,12 +745,6 @@ object KeyAutomator {
         CANCELLED_OR_TIMEOUT
     }
 
-    /**
-     * Evaluates JavaScript directly inside Pilot's embedded WebView console:
-     * - Full DOM authority without external Chrome or coordinate tapping.
-     * - Removes inline ad overlays, detects expired links, triggers real React/DOM click events
-     *   on progression buttons, and reads issued keys straight from the page or clipboard.
-     */
     private fun solvePortalInsideWebView(ctx: Context, gen: Long, isNousigiPool: Boolean): PortalOutcome {
         val collectedKeys = LinkedHashSet<String>()
         val targetCount = if (isNousigiPool) 5 else 1
@@ -712,10 +762,8 @@ object KeyAutomator {
                     return 'EXPIRED';
                 }
 
-                // Strip any inline ad containers/iframes inside the DOM
                 document.querySelectorAll('iframe[src*="ads"], iframe[src*="doubleclick"], div[id*="ad-overlay"], div[class*="popup-ad"]').forEach(el => el.remove());
 
-                // Extract issued key directly from readonly inputs, code tags, or text nodes
                 const keyCandidates = Array.from(document.querySelectorAll('input[readonly], input[type="text"], code, pre, span, div, p'))
                     .map(el => (el.value || el.innerText || '').trim())
                     .filter(t => /^[A-Za-z0-9_-]{16,64}$/.test(t) && !t.startsWith('http'));
@@ -723,7 +771,6 @@ object KeyAutomator {
                     return 'KEY:' + keyCandidates[0];
                 }
 
-                // Trigger real DOM + MouseEvent clicks on legitimate progression buttons
                 const targets = [
                     'copy key', 'copy', 'get key', 'receive key', 'create key', 'generate key',
                     'continue', 'next', 'go to destination', 'proceed to target', 'free access', 'authorize', 'allow'
