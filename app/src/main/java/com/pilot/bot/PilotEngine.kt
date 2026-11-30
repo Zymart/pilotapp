@@ -171,7 +171,6 @@ object AppUpdater {
                 return "Root stage failed: $copyRes"
             }
 
-            // Persist whether Auto-Rejoiner was active before update so it resumes automatically right after install
             val wasRejoinActive = Rejoiner.isRunning() || Rejoiner.loadConfig(c).enabled || PilotCore.isRejoinArmedOnDisk()
             PilotCore.setRejoinArmedOnDisk(wasRejoinActive)
             prefs.edit().putString("last_upd_tag", newTag).commit()
@@ -406,8 +405,6 @@ object PilotCore {
     fun stopRootGuardian() {
         SuShell.exec("touch '$GUARDIAN_STOP_FLAG' && pkill -f pilot_guardian.sh 2>/dev/null")
     }
-
-    // --- 5-Key Host Pool Storage (1 Host UGPhone + up to 4 Worker UGPhones) ---
 
     fun isKeyHost(c: Context): Boolean {
         if (prefs(c).getBoolean("is_key_host", false)) return true
@@ -647,7 +644,7 @@ object PilotCore {
             if (f.exists()) f.readText().trim() else SuShell.exec("cat $SHARED_SYNC_PATH 2>/dev/null").trim()
         }.getOrDefault("")
         if (diskCode.contains("-")) {
-            val (ok, _) = applyCode(c, diskCode, startSvc = false)
+            val (ok, _) = applyCode(c, diskCode, startSvc = false, forceStartRejoiner = false)
             if (ok) {
                 log("[SYNC] Auto-loaded full config from $SHARED_SYNC_PATH")
                 return true
@@ -1252,7 +1249,6 @@ class DiscordBot(private val ctx: Context) {
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
-    // Dedicated isolated heartbeat thread so heavy SuShell work in Rejoiner NEVER starves Discord heartbeats
     private val hbExec = Executors.newSingleThreadScheduledExecutor()
     private val pktExec = Executors.newCachedThreadPool()
     private val interactionExec = Executors.newCachedThreadPool()
@@ -1993,7 +1989,7 @@ class DiscordBot(private val ctx: Context) {
                         sendEmbed(
                             ch,
                             "📡 Distributing Pool Keys from $cl...",
-                            "Assigning remaining keys (`1 key = 1 UGPhone`) to online worker phones (unused keys stay saved in pool)...",
+                            "Assigning remaining keys (`1 key = 1 UGPhone`) to online worker phones, cleaning `.bak` files & rejoining active clones...",
                             COLOR_BLUE
                         )
                     }
@@ -2115,7 +2111,7 @@ class DiscordBot(private val ctx: Context) {
                             ch,
                             msgId,
                             "🔑 WebView Key Console Started",
-                            "Started Delta key helper on **$cl** (in-app WebView DOM solver + fixed-box fallback)...",
+                            "Started Delta key helper on **$cl** (in-app WebView DOM solver + 720p landscape tap)...",
                             COLOR_PURPLE,
                             null
                         )
@@ -3786,7 +3782,6 @@ class PilotService : Service() {
 
         bot = DiscordBot(this).apply { start() }
 
-        // Resume Auto-Rejoiner automatically if it was active before restart/update
         val cfg = Rejoiner.loadConfig(this)
         val shouldStartRejoin = cfg.enabled || PilotCore.isRejoinArmedOnDisk()
         if (shouldStartRejoin) {

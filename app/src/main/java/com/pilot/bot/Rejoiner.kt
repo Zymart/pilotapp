@@ -24,7 +24,7 @@ data class CloneSlot(
     val pkg: String,
     @Volatile var username: String = "",
     @Volatile var userId: Long = 0L,
-    @Volatile var status: String = "EMPTY", // ACTIVE, OFFLINE, NO_DELTA_KEY, LOGGED_OUT, PAUSED, REVOKED, EMPTY, COOLDOWN
+    @Volatile var status: String = "EMPTY",
     @Volatile var placeId: String = "",
     @Volatile var jobId: String = "",
     @Volatile var gameState: String = "Logged Out",
@@ -103,8 +103,9 @@ object Rejoiner {
 
     fun loadConfig(ctx: Context): RejoinConfig {
         val p = PilotCore.prefs(ctx)
+        val flagArmed = PilotCore.isRejoinArmedOnDisk()
         return RejoinConfig(
-            enabled = p.getBoolean("rj_enabled", false),
+            enabled = p.getBoolean("rj_enabled", false) || flagArmed,
             autoStartOnBoot = p.getBoolean("rj_boot", true),
             targetPlaceId = p.getString("rj_place", "8304191830").orEmpty(),
             privateServerLinks = p.getString("rj_vip", "").orEmpty(),
@@ -120,6 +121,7 @@ object Rejoiner {
     }
 
     fun saveConfig(ctx: Context, cfg: RejoinConfig) {
+        PilotCore.setRejoinArmedOnDisk(cfg.enabled)
         PilotCore.prefs(ctx).edit()
             .putBoolean("rj_enabled", cfg.enabled)
             .putBoolean("rj_boot", cfg.autoStartOnBoot)
@@ -185,13 +187,6 @@ object Rejoiner {
         return all.size
     }
 
-    /**
-     * Dynamically organizes logged-in Roblox windows based on active count:
-     * - 1 account  -> Centered large window
-     * - 2 accounts -> Left & Right side-by-side split
-     * - 3 accounts -> Top-Left, Top-Right, and Bottom-Center
-     * - 4 accounts -> Clean 2x2 grid
-     */
     fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
         val (rawW, rawH) = PilotCore.getDisplaySize()
         val w = max(rawW, rawH)
@@ -262,17 +257,6 @@ object Rejoiner {
     }
 
     fun arrangeTopClones(ctx: Context): Int = arrangeSmartLayout(ctx, ensureLaunched = false)
-
-    private fun returnToConsoleIfOnHome(ctx: Context) {
-        val focus = SuShell.exec(
-            "dumpsys window displays 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 3; " +
-            "dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity|mResumedActivity' | head -n 2"
-        ).lowercase()
-        val onHomeLauncher = focus.contains("launcher") || focus.contains("home") || focus.contains("ugphone")
-        if (onHomeLauncher && !focus.contains("com.roblox.clien")) {
-            SuShell.exec("am start -n ${ctx.packageName}/.MainActivity --activity-reorder-to-front >/dev/null 2>&1")
-        }
-    }
 
     private fun resolveUserId(username: String): Long {
         if (username.isBlank()) return 0L
@@ -422,7 +406,6 @@ object Rejoiner {
         }
     }
 
-    /** Picks ANY available logged-in, non-paused Roblox clone (slot 1, 2, 3, or 4). */
     fun pickBestTestClone(ctx: Context): CloneSlot? {
         PilotCore.scanRbx(ctx)
         val all = discoverClones().sortedBy { it.pkg }
@@ -512,7 +495,7 @@ object Rejoiner {
         slot.reportedOnline = false
         PilotCore.log("[REJOINER] $user kicked ($code): $msg")
 
-        if (!isBotActive() || !running.get() || pausedGlobal.get()) return
+        if (!isBotActive() || !running.get() || pausedGlobal.get() || KeyAutomator.isRunning()) return
 
         when {
             code == "273" || msg.contains("same account", true) -> {
@@ -587,7 +570,7 @@ object Rejoiner {
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
                 if (!sleepWhileActive(3_500L, gen)) break
-                if (!pausedGlobal.get()) {
+                if (!pausedGlobal.get() && !KeyAutomator.isRunning()) {
                     runCatching { tickWatchdog(ctx, gen, tickCount++) }
                 }
             }
@@ -646,7 +629,7 @@ object Rejoiner {
         }
 
         for (slot in list) {
-            if (!isBotActive(gen) || pausedGlobal.get()) return
+            if (!isBotActive(gen) || pausedGlobal.get() || KeyAutomator.isRunning()) return
 
             if (slot.paused) {
                 slot.status = "PAUSED"
@@ -729,13 +712,13 @@ object Rejoiner {
         expectedLaunchGen: Long = launchGeneration.get(),
         alreadyKilled: Boolean = false
     ) {
-        if (pausedGlobal.get()) return
+        if (pausedGlobal.get() || KeyAutomator.isRunning()) return
         forceStopped.set(false)
         slot.launchPending = true
         slot.reportedOnline = false
         launchExec.execute {
             try {
-                if (forceStopped.get() || pausedGlobal.get() || launchGeneration.get() != expectedLaunchGen) return@execute
+                if (forceStopped.get() || pausedGlobal.get() || KeyAutomator.isRunning() || launchGeneration.get() != expectedLaunchGen) return@execute
                 if (running.get() && expectedGen != sessionGeneration.get()) return@execute
                 if (slot.paused || !hasLoggedInAccount(ctx, slot.pkg)) {
                     PilotCore.log("[REJOINER] Skipped ${slot.username.ifBlank { slot.pkg }} (${slot.gameState})")
@@ -795,10 +778,7 @@ object Rejoiner {
         }
 
         PilotCore.log("[REJOINER] Killed $killedCount clone(s) -> launching ${eligible.size} logged-in account(s) ($reason)")
-        if (eligible.isEmpty()) {
-            returnToConsoleIfOnHome(ctx)
-            return
-        }
+        if (eligible.isEmpty()) return
 
         eligible.forEach { slot ->
             slot.launchPending = true
@@ -817,12 +797,10 @@ object Rejoiner {
             queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = true)
         }
 
-        // Organize windows cleanly by active count (1=center, 2=left/right, 3=2+1, 4=2x2) once launched
         launchExec.execute {
             if (!forceStopped.get() && launchGeneration.get() == lGen) {
                 if (sleepWhileLaunchActive(1600L, lGen)) {
                     arrangeSmartLayout(ctx, ensureLaunched = false)
-                    returnToConsoleIfOnHome(ctx)
                 }
             }
         }
