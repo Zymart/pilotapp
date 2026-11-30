@@ -43,7 +43,7 @@ data class CloneSlot(
 )
 
 data class RejoinConfig(
-    val enabled: Boolean = false, // Defaults to OFF until user starts Auto-Rejoiner; persisted across reboots
+    val enabled: Boolean = false,
     val autoStartOnBoot: Boolean = true,
     val targetPlaceId: String = "8304191830",
     val privateServerLinks: String = "",
@@ -73,6 +73,7 @@ object Rejoiner {
     val slots = ConcurrentHashMap<String, CloneSlot>()
     private val userIdCache = ConcurrentHashMap<String, Long>()
     private val running = AtomicBoolean(false)
+    private val pausedGlobal = AtomicBoolean(false)
     private val forceStopped = AtomicBoolean(false)
     private val sessionGeneration = AtomicLong(0L)
     private val launchGeneration = AtomicLong(0L)
@@ -93,6 +94,12 @@ object Rejoiner {
     @Volatile var lastPingPlaceId: String = ""
 
     fun isRunning(): Boolean = running.get()
+    fun isPaused(): Boolean = pausedGlobal.get()
+
+    fun setPaused(paused: Boolean) {
+        pausedGlobal.set(paused)
+        PilotCore.log(if (paused) "[REJOINER] Paused — watchdog & launches suspended" else "[REJOINER] Resumed")
+    }
 
     fun loadConfig(ctx: Context): RejoinConfig {
         val p = PilotCore.prefs(ctx)
@@ -362,10 +369,6 @@ object Rejoiner {
         }
     }
 
-    /**
-     * Always prefers the 2nd Roblox instance (sorted by package name) for Delta Key Baseplate testing
-     * and 'Receive Key' tapping, falling back to the 1st only if fewer than 2 logged-in clones exist.
-     */
     fun pickBestTestClone(ctx: Context): CloneSlot? {
         PilotCore.scanRbx(ctx)
         val all = discoverClones().sortedBy { it.pkg }
@@ -385,7 +388,7 @@ object Rejoiner {
         deployBridgeLua(ctx, loadConfig(ctx))
         SuShell.exec("am force-stop $pkg")
         runCatching { Thread.sleep(300) }
-        val uri = "roblox://experiences/start?placeId=$placeId"
+        val uri = "roblox://placeId=$placeId"
         SuShell.exec("am start -p $pkg -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1")
         slots[pkg]?.apply {
             lastLaunchMs = System.currentTimeMillis()
@@ -459,7 +462,7 @@ object Rejoiner {
         slot.reportedOnline = false
         PilotCore.log("[REJOINER] $user kicked ($code): $msg")
 
-        if (!isBotActive() || !running.get()) return
+        if (!isBotActive() || !running.get() || pausedGlobal.get()) return
 
         when {
             code == "273" || msg.contains("same account", true) -> {
@@ -507,7 +510,6 @@ object Rejoiner {
         return s
     }
 
-    /** Starts Auto-Rejoiner (requires Discord Bot service to be running first). */
     fun start(ctx: Context) {
         if (!PilotCore.isRunning) {
             PilotCore.log("[REJOINER] Blocked — start Discord Bot first")
@@ -519,6 +521,7 @@ object Rejoiner {
             return
         }
         forceStopped.set(false)
+        pausedGlobal.set(false)
         val gen = sessionGeneration.incrementAndGet()
         if (!running.compareAndSet(false, true)) return
 
@@ -534,7 +537,9 @@ object Rejoiner {
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
                 if (!sleepWhileActive(3_500L, gen)) break
-                runCatching { tickWatchdog(ctx, gen, tickCount++) }
+                if (!pausedGlobal.get()) {
+                    runCatching { tickWatchdog(ctx, gen, tickCount++) }
+                }
             }
             PilotCore.log("[REJOINER] Stopped")
         }.apply { isDaemon = true; start() }
@@ -542,6 +547,7 @@ object Rejoiner {
 
     fun stop() {
         forceStopped.set(true)
+        pausedGlobal.set(false)
         sessionGeneration.incrementAndGet()
         launchGeneration.incrementAndGet()
         running.set(false)
@@ -559,7 +565,7 @@ object Rejoiner {
     }
 
     private fun tickWatchdog(ctx: Context, gen: Long, tickCount: Int) {
-        if (!isBotActive(gen) || KeyAutomator.isRunning()) return
+        if (!isBotActive(gen) || pausedGlobal.get() || KeyAutomator.isRunning()) return
 
         val cfg = loadConfig(ctx)
         if (!cfg.enabled) return
@@ -590,7 +596,7 @@ object Rejoiner {
         }
 
         for (slot in list) {
-            if (!isBotActive(gen)) return
+            if (!isBotActive(gen) || pausedGlobal.get()) return
 
             if (slot.paused) {
                 slot.status = "PAUSED"
@@ -673,12 +679,13 @@ object Rejoiner {
         expectedLaunchGen: Long = launchGeneration.get(),
         alreadyKilled: Boolean = false
     ) {
+        if (pausedGlobal.get()) return
         forceStopped.set(false)
         slot.launchPending = true
         slot.reportedOnline = false
         launchExec.execute {
             try {
-                if (forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return@execute
+                if (forceStopped.get() || pausedGlobal.get() || launchGeneration.get() != expectedLaunchGen) return@execute
                 if (running.get() && expectedGen != sessionGeneration.get()) return@execute
                 if (slot.paused || !hasLoggedInAccount(ctx, slot.pkg)) {
                     PilotCore.log("[REJOINER] Skipped ${slot.username.ifBlank { slot.pkg }} (${slot.gameState})")
@@ -777,7 +784,7 @@ object Rejoiner {
         }
         val pid = cfg.targetPlaceId.ifBlank { slot.placeId }
         return if (pid.all { it.isDigit() } && pid.isNotBlank()) {
-            "roblox://experiences/start?placeId=$pid"
+            "roblox://placeId=$pid"
         } else ""
     }
 

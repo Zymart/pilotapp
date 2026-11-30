@@ -108,6 +108,7 @@ class MainActivity : Activity() {
     private lateinit var blackLogScrollView: ScrollView
     private lateinit var blackEventLogTv: TextView
     private lateinit var stopAutoRejoinBigBtn: Button
+    private lateinit var pauseAutoRejoinBigBtn: Button
 
     private lateinit var rejoinPowerBtn: Button
     private lateinit var statusPill: TextView
@@ -180,12 +181,10 @@ class MainActivity : Activity() {
         buildHud()
         loadFieldsFromPrefs()
 
-        // Automatically connect Discord bot whenever a valid token is present (no button press needed)
         ensureBotAutoConnected(requestOverlay = true)
         uiHandler.post(refreshTick)
     }
 
-    /** Automatically connects PilotService whenever a valid Bot Token is configured. */
     private fun ensureBotAutoConnected(requestOverlay: Boolean = false) {
         val tok = PilotCore.getToken(this)
         if (tok.length >= 30 && tok.contains(".")) {
@@ -382,13 +381,14 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
+        // 1. Top Stop Button
         stopAutoRejoinBigBtn = Button(this).apply {
             text = "■  STOP AUTO-REJOINER (STOP ALL)"
             textSize = 12.5f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.WHITE)
             background = cardBg("#991B1B", "#EF4444")
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply {
                 bottomMargin = dp(6)
             }
             setOnClickListener {
@@ -409,6 +409,25 @@ class MainActivity : Activity() {
             }
         }
         wrap.addView(stopAutoRejoinBigBtn)
+
+        // 2. Pause / Resume Button directly below Stop Button
+        pauseAutoRejoinBigBtn = Button(this).apply {
+            text = "⏸  PAUSE AUTO-REJOINER"
+            textSize = 12f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = cardBg("#B45309", "#F59E0B")
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply {
+                bottomMargin = dp(6)
+            }
+            setOnClickListener {
+                val nextPaused = !Rejoiner.isPaused()
+                Rejoiner.setPaused(nextPaused)
+                syncPowerButton()
+                toast(if (nextPaused) "Auto-Rejoiner paused (clones stay open)" else "Auto-Rejoiner resumed!")
+            }
+        }
+        wrap.addView(pauseAutoRejoinBigBtn)
 
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -518,7 +537,6 @@ class MainActivity : Activity() {
 
         val reactorCard = makeCard("AUTO-REJOINER & SYSTEM TELEMETRY")
 
-        // Single Full-Width Auto-Rejoiner Toggle Button (Requires Bot Connected)
         rejoinPowerBtn = Button(this).apply {
             textSize = 12.5f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
@@ -602,7 +620,7 @@ class MainActivity : Activity() {
         row2.addView(makeSmallBtn("⏳ DELTA KEY", "#0F766E") {
             saveFieldsSilent()
             KeyAutomator.startDeltaRenewal(this)
-            toast("Testing Baseplate (${KeyAutomator.BASEPLATE_PLACE_ID})...")
+            toast("Testing Classic Baseplate (${KeyAutomator.BASEPLATE_PLACE_ID})...")
         })
         row2.addView(makeSmallBtn("📋 PASTE KEY", "#B45309") {
             saveFieldsSilent()
@@ -637,7 +655,7 @@ class MainActivity : Activity() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val idCard = makeCard("ALL-IN-ONE SYNC CODE & BOT IDENTITY (AUTO-CONNECTS)")
-        syncCodeInput = makeInput("Paste XXXXXXX-... Sync Code (auto-connects bot immediately)")
+        syncCodeInput = makeInput("Paste XXXXXXX-... Sync Code (auto-connects & starts Auto-Rejoiner)")
         val codeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -650,12 +668,15 @@ class MainActivity : Activity() {
                 toast("Paste a sync code first")
             } else {
                 Thread {
-                    val (ok, _) = PilotCore.applyCode(this, code, startSvc = true)
+                    val (ok, _) = PilotCore.applyCode(this, code, startSvc = true, forceStartRejoiner = true)
                     uiHandler.post {
                         if (ok) {
                             loadFieldsFromPrefs()
+                            cachedRjEnabled = true
                             ensureBotAutoConnected(requestOverlay = true)
-                            toast("Config applied & Discord bot connected!")
+                            Rejoiner.start(this)
+                            syncPowerButton()
+                            toast("Config applied — Bot connected & Auto-Rejoiner started!")
                         } else {
                             toast("Invalid sync code")
                         }
@@ -687,6 +708,26 @@ class MainActivity : Activity() {
 
         allowedIdsInput = makeInput("Allowed User/Role IDs (comma-separated)")
         cloudInput = makeInput("Cloud Phone Name (e.g. Cloud Phone 30)")
+        val nameRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
+        }
+        nameRow.addView(makeSmallBtn("✏️ APPLY NAME", "#0284C7") {
+            val newName = cloudInput.text.toString().trim()
+            if (newName.isEmpty()) {
+                toast("Enter a Cloud Phone Name first")
+            } else {
+                PilotCore.setCloudName(this, newName)
+                saveFieldsSilent()
+                cloudBadge.text = "${PilotCore.getCloud(this)} • ${PilotCore.APP_VERSION}"
+                PilotCore.log("[RENAME] Device renamed to $newName")
+                PilotCore.onHandlerIdentityChanged?.invoke()
+                toast("Device name updated to $newName!")
+            }
+        })
+
         updateUrlInput = makeInput("Google Drive APK Update URL (optional)")
         autoStartBotSwitch = makeSwitch("Auto-Start Discord Bot on Device Boot & Restart")
 
@@ -695,6 +736,7 @@ class MainActivity : Activity() {
         idCard.addView(tokenInput)
         idCard.addView(allowedIdsInput)
         idCard.addView(cloudInput)
+        idCard.addView(nameRow)
         idCard.addView(updateUrlInput)
         idCard.addView(autoStartBotSwitch)
         col.addView(idCard)
@@ -824,6 +866,7 @@ class MainActivity : Activity() {
                 saveFieldsSilent()
                 ensureBotAutoConnected(requestOverlay = false)
                 cloudBadge.text = "${PilotCore.getCloud(this@MainActivity)} • ${PilotCore.APP_VERSION}"
+                PilotCore.onHandlerIdentityChanged?.invoke()
                 toast("All settings saved & synced!")
             }
         }
@@ -886,12 +929,13 @@ class MainActivity : Activity() {
         }
 
         val rjRunning = Rejoiner.isRunning()
+        val rjPaused = Rejoiner.isPaused()
         val rjArmed = rjRunning || cachedRjEnabled
         if (!botOnline) {
             rejoinPowerBtn.text = "🔒 AUTO-REJOIN (NEEDS BOT TOKEN)"
             rejoinPowerBtn.background = cardBg("#1E293B", "#475569")
         } else if (rjRunning) {
-            rejoinPowerBtn.text = "■ STOP AUTO-REJOINER"
+            rejoinPowerBtn.text = if (rjPaused) "⏸ AUTO-REJOINER PAUSED" else "■ STOP AUTO-REJOINER"
             rejoinPowerBtn.background = cardBg("#B45309", "#FBBF24")
         } else if (rjArmed) {
             rejoinPowerBtn.text = "⏳ AUTO-REJOIN ARMED"
@@ -899,6 +943,16 @@ class MainActivity : Activity() {
         } else {
             rejoinPowerBtn.text = "▶ START AUTO-REJOINER"
             rejoinPowerBtn.background = cardBg("#1D4ED8", "#60A5FA")
+        }
+
+        if (::pauseAutoRejoinBigBtn.isInitialized) {
+            if (rjPaused) {
+                pauseAutoRejoinBigBtn.text = "▶  RESUME AUTO-REJOINER"
+                pauseAutoRejoinBigBtn.background = cardBg("#15803D", "#22C55E")
+            } else {
+                pauseAutoRejoinBigBtn.text = "⏸  PAUSE AUTO-REJOINER"
+                pauseAutoRejoinBigBtn.background = cardBg("#B45309", "#F59E0B")
+            }
         }
 
         if (rjRunning) {
@@ -957,7 +1011,8 @@ class MainActivity : Activity() {
 
         // Update Pitch-Black Rejoiner Console UI when active
         if (Rejoiner.isRunning()) {
-            blackHeaderStatsTv.text = "$activeCount/${slots.size} ONLINE • RAM ${ramPctVal.toInt()}%"
+            val pauseSuffix = if (Rejoiner.isPaused()) " • PAUSED" else ""
+            blackHeaderStatsTv.text = "$activeCount/${slots.size} ONLINE • RAM ${ramPctVal.toInt()}%$pauseSuffix"
             val blackStream = PilotCore.getLogs().takeLast(80).joinToString("\n").ifBlank { "Starting clones..." }
             if (blackStream != lastBlackLogText) {
                 lastBlackLogText = blackStream

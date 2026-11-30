@@ -265,6 +265,7 @@ object PilotCore {
     var onLog: (() -> Unit)? = null
     @Volatile var onAlert: ((title: String, body: String) -> Unit)? = null
     @Volatile var onTriggerHostDistribute: (() -> Unit)? = null
+    @Volatile var onHandlerIdentityChanged: (() -> Unit)? = null
     @Volatile var cachedScan: List<AccInfo> = emptyList()
 
     private val logLines = CopyOnWriteArrayList<String>()
@@ -637,7 +638,12 @@ object PilotCore {
         return "$letters-$b64"
     }
 
-    fun applyCode(c: Context, code: String, startSvc: Boolean = true): Pair<Boolean, Boolean> {
+    fun applyCode(
+        c: Context,
+        code: String,
+        startSvc: Boolean = true,
+        forceStartRejoiner: Boolean = false
+    ): Pair<Boolean, Boolean> {
         val parsed = runCatching {
             val raw = code.trim().substringAfter("-")
             JSONObject(String(Base64.decode(raw, Base64.URL_SAFE)))
@@ -667,23 +673,23 @@ object PilotCore {
         if (upd.isNotEmpty()) edit.putString("upd_url", upd)
         edit.apply()
 
-        parsed.optJSONObject("rj")?.let { r ->
-            val cur = Rejoiner.loadConfig(c)
-            Rejoiner.saveConfig(
-                c,
-                cur.copy(
-                    enabled = r.optBoolean("en", cur.enabled),
-                    autoStartOnBoot = r.optBoolean("bt", cur.autoStartOnBoot),
-                    targetPlaceId = r.optString("pid", cur.targetPlaceId),
-                    privateServerLinks = r.optString("vip", cur.privateServerLinks),
-                    fpsOptimization = r.optBoolean("fps", cur.fpsOptimization),
-                    render3dOff = r.optBoolean("r3d", cur.render3dOff),
-                    nousigiKeyPath = r.optString("nkp", cur.nousigiKeyPath),
-                    autoGetDeltaKey = r.optBoolean("adk", cur.autoGetDeltaKey),
-                    deltaPlatoUrl = r.optString("durl", cur.deltaPlatoUrl)
-                )
+        val cur = Rejoiner.loadConfig(c)
+        val r = parsed.optJSONObject("rj")
+        val nextEnabled = if (forceStartRejoiner) true else (r?.optBoolean("en", cur.enabled) ?: cur.enabled)
+        Rejoiner.saveConfig(
+            c,
+            cur.copy(
+                enabled = nextEnabled,
+                autoStartOnBoot = r?.optBoolean("bt", cur.autoStartOnBoot) ?: cur.autoStartOnBoot,
+                targetPlaceId = r?.optString("pid", cur.targetPlaceId) ?: cur.targetPlaceId,
+                privateServerLinks = r?.optString("vip", cur.privateServerLinks) ?: cur.privateServerLinks,
+                fpsOptimization = r?.optBoolean("fps", cur.fpsOptimization) ?: cur.fpsOptimization,
+                render3dOff = r?.optBoolean("r3d", cur.render3dOff) ?: cur.render3dOff,
+                nousigiKeyPath = r?.optString("nkp", cur.nousigiKeyPath) ?: cur.nousigiKeyPath,
+                autoGetDeltaKey = r?.optBoolean("adk", cur.autoGetDeltaKey) ?: cur.autoGetDeltaKey,
+                deltaPlatoUrl = r?.optString("durl", cur.deltaPlatoUrl) ?: cur.deltaPlatoUrl
             )
-        }
+        )
 
         writeSharedBackup(c)
 
@@ -692,14 +698,17 @@ object PilotCore {
         if (autoRoot) {
             autoGrantRootAndPerms(c)
             if (startSvc && getToken(c).isNotEmpty()) {
-                startService(c)
+                if (!isRunning) {
+                    startService(c)
+                } else if (nextEnabled && !Rejoiner.isRunning()) {
+                    Rejoiner.start(c)
+                }
                 started = true
             }
         }
         return true to started
     }
 
-    /** Automatically enables system-wide AdGuard DNS ad blocking (blocks popup overlays & redirects without breaking key portals). */
     @Synchronized
     fun enableSystemAdBlocker() {
         val curDns = SuShell.exec("settings get global private_dns_specifier 2>/dev/null").trim()
@@ -1235,9 +1244,10 @@ class DiscordBot(private val ctx: Context) {
     @Volatile private var activeChannelId: String = ""
 
     // First-Connected Handler Election + Automatic Failover
-    private val connectedAtMs = System.currentTimeMillis()
-    private val myHandlerId: String by lazy { "$connectedAtMs:${PilotCore.getCloud(ctx)}" }
-    private val activePeerHandlers = ConcurrentHashMap<String, Long>() // handlerId -> lastSeenMs
+    private var connectedAtMs = System.currentTimeMillis()
+    private val myHandlerId: String
+        get() = "$connectedAtMs:${PilotCore.getCloud(ctx)}"
+    private val activePeerHandlers = ConcurrentHashMap<String, Long>()
     @Volatile private var isMainHandler = false
     private var handlerBeatTask: ScheduledFuture<*>? = null
 
@@ -1245,6 +1255,15 @@ class DiscordBot(private val ctx: Context) {
         activeChannelId = PilotCore.getSsChannel(ctx)
         activePeerHandlers[myHandlerId] = System.currentTimeMillis()
         recomputeMainHandler()
+
+        PilotCore.onHandlerIdentityChanged = {
+            ioExec.execute {
+                val now = System.currentTimeMillis()
+                activePeerHandlers.entries.removeIf { it.key.startsWith("$connectedAtMs:") }
+                activePeerHandlers[myHandlerId] = now
+                recomputeMainHandler()
+            }
+        }
 
         PilotCore.onAlert = { title, body ->
             val targetCh = activeChannelId.ifEmpty { PilotCore.getSsChannel(ctx) }
@@ -1319,6 +1338,7 @@ class DiscordBot(private val ctx: Context) {
         alive = false
         PilotCore.onAlert = null
         PilotCore.onTriggerHostDistribute = null
+        PilotCore.onHandlerIdentityChanged = null
         handlerBeatTask?.cancel(true)
         hbTask?.cancel(true)
         ws?.close(1000, "Stopped")
@@ -2149,7 +2169,7 @@ class DiscordBot(private val ctx: Context) {
                         sendEmbed(
                             ch,
                             "🔑 Chrome Key Helper Started",
-                            "Started Delta key helper on **$cl** (0s ad-bait -> 6s PlatoRelay + LootLabs task solver)...",
+                            "Started Delta key helper on **$cl** (in-browser DOM solver + automatic expired-link re-fetch)...",
                             COLOR_PURPLE
                         )
                     }
@@ -3055,7 +3075,7 @@ class DiscordBot(private val ctx: Context) {
                 "✅ Full Pilot Sync Code Generated",
                 "• **Allowed IDs (${idList.size}):** `${idList.joinToString(", ")}`\n" +
                 "• **Includes:** Bot Identity + Rejoiner Settings + Delta Key Config\n\n" +
-                "**Paste into Pilot → APPLY CODE (auto-connects Discord bot):**\n```\n$syncCode\n```",
+                "**Paste into Pilot → APPLY CODE (auto-connects & starts Auto-Rejoiner):**\n```\n$syncCode\n```",
                 COLOR_GREEN
             )
 
@@ -3408,6 +3428,7 @@ class DiscordBot(private val ctx: Context) {
                 val newName = mode.removePrefix("r:").trim()
                 PilotCore.setCloudName(ctx, newName)
                 PilotCore.log("[RENAME] $myCloud -> $newName")
+                PilotCore.onHandlerIdentityChanged?.invoke()
                 replyEmbed(id, token, 4, "✅ Cloud Renamed", "Renamed **$myCloud** to **$newName**.", COLOR_GREEN)
                 return
             }
