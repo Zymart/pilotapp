@@ -47,10 +47,12 @@ data class KeyInspectReport(
 
 /**
  * In-App Embedded WebView Console Key Automator:
- * - Completes LootLabs / Linkvertise tasks in a hidden background WebView for 10s so the main
- *   LootLabs page NEVER navigates away or resets task progress.
- * - Displays real-time step & countdown status directly above the WebView console.
- * - Targets Classic Baseplate (1818) on any available logged-in Roblox clone in a fixed centered box.
+ * - Opens ANY available logged-in Roblox clone in FULLSCREEN (windowing-mode 1) on Classic Baseplate (1818)
+ *   so UGPhone never iconifies it and Delta's 'Receive Key' button is full-size and reliable.
+ * - Clicks LootLabs tasks back-to-back in parallel (routing external task popups/redirects into a hidden
+ *   background WebView so the main LootLabs page never resets), then taps Human Verification via both
+ *   DOM click and real screen coordinates.
+ * - Keeps the console alive for up to 5 minutes with a live step/countdown banner on top.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
@@ -58,7 +60,6 @@ object KeyAutomator {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
     private val cancelFlag = AtomicBoolean(false)
-    private val bgTaskRunning = AtomicBoolean(false)
     private val runGeneration = AtomicLong(0L)
 
     @Volatile private var liveStatus = "IDLE"
@@ -118,6 +119,7 @@ object KeyAutomator {
     private fun updateBanner(status: String, hostHeader: String? = null) {
         liveStatus = status
         mainHandler.post {
+            activeOverlayRoot?.visibility = View.VISIBLE
             activeStatusTv?.text = status
             if (!hostHeader.isNullOrBlank()) {
                 activeTitleTv?.text = hostHeader
@@ -127,7 +129,6 @@ object KeyAutomator {
 
     fun cancel() {
         cancelFlag.set(true)
-        bgTaskRunning.set(false)
         runGeneration.incrementAndGet()
         running.set(false)
         liveStatus = "IDLE"
@@ -197,26 +198,14 @@ object KeyAutomator {
     }
 
     /**
-     * Runs a clicked task URL inside a hidden background WebView for 10 seconds, then closes it.
-     * The main LootLabs WebView never leaves the page, so the task never resets.
+     * Loads clicked task URLs/popups inside a hidden background WebView so LootLabs registers the visit
+     * while the main WebView stays parked on LootLabs without resetting task timers.
      */
-    private fun startBackgroundTaskSession(
+    private fun routeTaskToBackgroundWebView(
         appCtx: Context,
-        gen: Long,
         targetUrl: String = "",
         transportMsg: Message? = null
     ) {
-        if (bgTaskRunning.getAndSet(true)) {
-            // Already running a 10s background task; ignore duplicate popup
-            runCatching {
-                val dummy = WebView(appCtx)
-                (transportMsg?.obj as? WebView.WebViewTransport)?.webView = dummy
-                transportMsg?.sendToTarget()
-                dummy.destroy()
-            }
-            return
-        }
-
         mainHandler.post {
             try {
                 destroyBgWebViewInternal()
@@ -257,22 +246,6 @@ object KeyAutomator {
                 PilotCore.log("[TASK-BG-ERR] ${t.message}")
             }
         }
-
-        Thread {
-            try {
-                PilotCore.log("[TASK] Completing task in background tab (10s) without leaving LootLabs...")
-                for (sec in 10 downTo 1) {
-                    if (cancelFlag.get() || runGeneration.get() != gen) return@Thread
-                    updateBanner("⏳ COMPLETING TASK IN BG (${sec}s)...")
-                    if (!sleepSafe(1000L, gen)) return@Thread
-                }
-                updateBanner("✅ TASK DONE -> UNLOCKING...")
-                PilotCore.log("[TASK] 10s background task complete — checking LootLabs unlock")
-            } finally {
-                mainHandler.post { destroyBgWebViewInternal() }
-                bgTaskRunning.set(false)
-            }
-        }.apply { isDaemon = true; start() }
     }
 
     private fun destroyBgWebViewInternal() {
@@ -299,8 +272,8 @@ object KeyAutomator {
 
                 val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 val dm = appCtx.resources.displayMetrics
-                val winW = (dm.widthPixels * if (interactiveLogin) 0.86f else 0.64f).toInt().coerceAtLeast(360)
-                val winH = (dm.heightPixels * if (interactiveLogin) 0.84f else 0.72f).toInt().coerceAtLeast(340)
+                val winW = (dm.widthPixels * if (interactiveLogin) 0.86f else 0.72f).toInt().coerceAtLeast(380)
+                val winH = (dm.heightPixels * if (interactiveLogin) 0.84f else 0.78f).toInt().coerceAtLeast(360)
 
                 val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -327,7 +300,7 @@ object KeyAutomator {
                 ).apply {
                     gravity = if (interactiveLogin) Gravity.CENTER else (Gravity.TOP or Gravity.END)
                     x = if (interactiveLogin) 0 else 12
-                    y = if (interactiveLogin) 0 else 44
+                    y = if (interactiveLogin) 0 else 38
                 }
 
                 val root = LinearLayout(appCtx).apply {
@@ -386,7 +359,6 @@ object KeyAutomator {
                 topBar.addView(closeBtn)
                 root.addView(topBar)
 
-                val currentGen = runGeneration.get()
                 val wv = WebView(appCtx).apply {
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -403,8 +375,7 @@ object KeyAutomator {
                             resultMsg: Message?
                         ): Boolean {
                             if (interactiveLogin || resultMsg == null) return false
-                            // Route task popups/new-tabs into a hidden 10s background WebView so main LootLabs never resets
-                            startBackgroundTaskSession(appCtx, currentGen, transportMsg = resultMsg)
+                            routeTaskToBackgroundWebView(appCtx, transportMsg = resultMsg)
                             return true
                         }
                     }
@@ -438,10 +409,8 @@ object KeyAutomator {
                                 PilotCore.log("[ADBLOCK] Blocked ad redirect -> ${nextUrl.take(55)}")
                                 return true
                             }
-                            // If a LootLabs/Linkvertise task tries to navigate the main tab to an external sponsor site,
-                            // run that sponsor site in the 10s hidden background WebView instead so LootLabs never resets!
                             if (!interactiveLogin && request?.isForMainFrame == true && !isLockerOrPortalUrl(nextUrl)) {
-                                startBackgroundTaskSession(appCtx, currentGen, targetUrl = nextUrl)
+                                routeTaskToBackgroundWebView(appCtx, targetUrl = nextUrl)
                                 return true
                             }
                             return false
@@ -519,6 +488,31 @@ object KeyAutomator {
         }
         latch.await(3, TimeUnit.SECONDS)
         return resultStr
+    }
+
+    /** Dispatches a real hardware tap onto a CSS bounding rect inside the visible WebView overlay. */
+    private fun tapWebViewCssRect(cssLeft: Float, cssTop: Float, cssWidth: Float, cssHeight: Float) {
+        val wv = activeWebView ?: return
+        var screenX = -1
+        var screenY = -1
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            runCatching {
+                val loc = IntArray(2)
+                wv.getLocationOnScreen(loc)
+                @Suppress("DEPRECATION")
+                val scale = wv.scale.takeIf { it > 0f } ?: wv.resources.displayMetrics.density
+                val cx = cssLeft + (cssWidth.coerceAtLeast(16f) / 2f)
+                val cy = cssTop + (cssHeight.coerceAtLeast(16f) / 2f)
+                screenX = loc[0] + (cx * scale).toInt()
+                screenY = loc[1] + (cy * scale).toInt()
+            }
+            latch.countDown()
+        }
+        latch.await(2, TimeUnit.SECONDS)
+        if (screenX > 0 && screenY > 0) {
+            SuShell.exec("input tap $screenX $screenY")
+        }
     }
 
     private fun decodeJsEvalResult(raw: String?): String {
@@ -665,7 +659,7 @@ object KeyAutomator {
             KeyInspectReport(
                 title = "⚠️ Delta Key Not Cached",
                 summary = "No cached Delta key file found on disk (Delta verifies key in-memory on game launch).",
-                details = "Use **⏳ DELTA KEY** in the app (opens any available Roblox instance in a fixed centered box) to renew inside Pilot's WebView console.",
+                details = "Use **⏳ DELTA KEY** in the app (opens any available logged-in Roblox clone fullscreen) to renew inside Pilot's WebView console.",
                 keyFound = "None",
                 isHealthy = false
             )
@@ -711,101 +705,109 @@ object KeyAutomator {
         return updateNousigiKeyEverywhere(ctx, clean)
     }
 
-    // --- Delta Key Renewal (Any Available Logged-In Clone -> Fixed Window Box -> Receive Key -> WebView Console) ---
+    // --- Delta Key Renewal (Any Available Logged-In Clone -> Fullscreen Baseplate 1818 -> Receive Key -> WebView Console) ---
 
-    private fun snapCloneToFixedKeyBox(pkg: String): Rect {
+    /**
+     * Expands the target Roblox clone to FULLSCREEN (windowing-mode 1, 0..fullW x 0..fullH)
+     * so UGPhone never collapses it into a floating icon and Delta's 'Receive Key' button is full-size.
+     */
+    private fun maximizeCloneFullscreen(pkg: String): Rect {
         val (rawW, rawH) = PilotCore.getDisplaySize()
         val w = max(rawW, rawH)
         val h = min(rawW, rawH)
-        val left = (w * 0.12f).toInt()
-        val top = (h * 0.05f).toInt()
-        val right = (w * 0.88f).toInt()
-        val bottom = (h * 0.92f).toInt()
 
         val taskId = PilotCore.findTaskId(pkg)
         if (taskId != null) {
             SuShell.exec(
-                "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
-                "am task resize $taskId $left $top $right $bottom >/dev/null 2>&1"
+                "am task set-windowing-mode $taskId 1 >/dev/null 2>&1; " +
+                "am task resize $taskId 0 0 $w $h >/dev/null 2>&1"
             )
             runCatching { Thread.sleep(350L) }
-            val actual = PilotCore.findOuterWindowBounds(pkg)
-            if (actual != null && actual.width() > 260) return actual
         }
-        return PilotCore.findOuterWindowBounds(pkg) ?: Rect(left, top, right, bottom)
+        val actual = PilotCore.findOuterWindowBounds(pkg)
+        return if (actual != null && actual.width() > 300) actual else Rect(0, 0, w, h)
     }
 
     private fun fetchFreshDeltaUrlFromAvailableClone(ctx: Context, gen: Long): String {
-        val clone = Rejoiner.pickBestTestClone(ctx)
-        if (clone == null) {
+        PilotCore.scanRbx(ctx)
+        val allClones = Rejoiner.discoverClones().sortedBy { it.pkg }
+        val availableClones = allClones.filter { !it.paused && Rejoiner.hasLoggedInAccount(ctx, it.pkg) }
+
+        if (availableClones.isEmpty()) {
             updateBanner("IDLE (NO LOGGED-IN CLONE)")
             PilotCore.log("[DELTA-KEY] No logged-in Roblox clone available")
             return ""
         }
 
-        val slotLabel = clone.pkg.removePrefix("com.roblox.")
-        updateBanner("DELTA KEY: JOINING BASEPLATE ($slotLabel)")
-        PilotCore.log("[DELTA-KEY] Opening available instance ($slotLabel / ${clone.username}) on Baseplate ($BASEPLATE_PLACE_ID) in fixed window...")
+        // Try available logged-in clones until one copies the PlatoRelay URL
+        for (clone in availableClones) {
+            if (cancelFlag.get() || runGeneration.get() != gen) return ""
 
-        Rejoiner.deployBridgeLua(ctx, Rejoiner.loadConfig(ctx))
-        SuShell.exec("am force-stop ${clone.pkg}")
-        if (!sleepSafe(400L, gen)) return ""
+            val slotLabel = clone.pkg.removePrefix("com.roblox.")
+            updateBanner("DELTA KEY: OPENING $slotLabel FULLSCREEN")
+            PilotCore.log("[DELTA-KEY] Opening available clone ($slotLabel / ${clone.username}) fullscreen on Baseplate ($BASEPLATE_PLACE_ID)...")
 
-        SuShell.exec("am start -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1")
-        clone.lastLaunchMs = System.currentTimeMillis()
-        clone.lastPingMs = 0L
-        clone.launchPending = false
-        clone.reportedOnline = false
+            Rejoiner.deployBridgeLua(ctx, Rejoiner.loadConfig(ctx))
+            SuShell.exec("am force-stop ${clone.pkg}")
+            if (!sleepSafe(450L, gen)) return ""
 
-        var scanAttempt = 0
-        val searchDeadline = System.currentTimeMillis() + 42_000L
-        while (System.currentTimeMillis() < searchDeadline) {
-            if (!sleepSafe(2500L, gen)) return ""
-            scanAttempt += 1
+            SuShell.exec("am start -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1")
+            clone.lastLaunchMs = System.currentTimeMillis()
+            clone.lastPingMs = 0L
+            clone.launchPending = false
+            clone.reportedOnline = false
 
-            SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-            val box = snapCloneToFixedKeyBox(clone.pkg)
+            var scanAttempt = 0
+            val searchDeadline = System.currentTimeMillis() + 36_000L
+            while (System.currentTimeMillis() < searchDeadline) {
+                if (!sleepSafe(2400L, gen)) return ""
+                scanAttempt += 1
 
-            val nodes = dumpAndParseUi()
-            val receiveBtn = nodes.firstOrNull { n ->
-                val l = n.label.lowercase()
-                n.enabled && n.cx in box.left..box.right && n.cy in box.top..box.bottom &&
-                    (l.contains("receive key") || l.contains("get key") || l.contains("copy key link") || l.contains("copy link"))
-            }
-            if (receiveBtn != null) {
-                updateBanner("DELTA KEY: TAPPING RECEIVE KEY")
-                PilotCore.log("[DELTA-KEY] Tapping '${receiveBtn.label}' on $slotLabel at (${receiveBtn.cx}, ${receiveBtn.cy})...")
-                SuShell.exec("input tap ${receiveBtn.cx} ${receiveBtn.cy}")
-                if (!sleepSafe(1500L, gen)) return ""
-                val clip = readClipboard(ctx)
-                if (clip.startsWith("http", true)) {
-                    val cfg = Rejoiner.loadConfig(ctx)
-                    Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clip))
-                    PilotCore.log("[DELTA-KEY] Caught fresh key URL: $clip")
-                    return clip
+                SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+                val box = maximizeCloneFullscreen(clone.pkg)
+
+                // 1. Check XML nodes across the fullscreen window first
+                val nodes = dumpAndParseUi()
+                val receiveBtn = nodes.firstOrNull { n ->
+                    val l = n.label.lowercase()
+                    n.enabled && n.cy > 40 &&
+                        (l.contains("receive key") || l.contains("get key") || l.contains("copy key link") || l.contains("copy link"))
                 }
-            }
+                if (receiveBtn != null) {
+                    updateBanner("DELTA KEY: TAPPING RECEIVE KEY")
+                    PilotCore.log("[DELTA-KEY] Tapping '${receiveBtn.label}' on $slotLabel at (${receiveBtn.cx}, ${receiveBtn.cy})...")
+                    SuShell.exec("input tap ${receiveBtn.cx} ${receiveBtn.cy}")
+                    if (!sleepSafe(1500L, gen)) return ""
+                    val clip = readClipboard(ctx)
+                    if (clip.startsWith("http", true)) {
+                        val cfg = Rejoiner.loadConfig(ctx)
+                        Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clip))
+                        PilotCore.log("[DELTA-KEY] Caught fresh key URL from $slotLabel: $clip")
+                        return clip
+                    }
+                }
 
-            if (scanAttempt >= 3) {
-                val contentTop = box.top + 36
-                val contentW = (box.right - box.left).coerceAtLeast(300)
-                val contentH = (box.bottom - contentTop).coerceAtLeast(240)
-                val tapPoints = listOf(
-                    (box.left + (contentW * 0.37f).toInt()) to (contentTop + (contentH * 0.67f).toInt()),
-                    (box.left + (contentW * 0.50f).toInt()) to (contentTop + (contentH * 0.67f).toInt()),
-                    (box.left + (contentW * 0.37f).toInt()) to (contentTop + (contentH * 0.73f).toInt())
-                )
-                val (tx, ty) = tapPoints[(scanAttempt - 3) % tapPoints.size]
-                updateBanner("DELTA KEY: FIXED-BOX TAP ($tx, $ty)")
-                PilotCore.log("[DELTA-KEY] Tapping calibrated Receive Key position ($tx, $ty) inside fixed box...")
-                SuShell.exec("input tap $tx $ty")
-                if (!sleepSafe(1400L, gen)) return ""
-                val clip = readClipboard(ctx)
-                if (clip.startsWith("http", true)) {
-                    val cfg = Rejoiner.loadConfig(ctx)
-                    Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clip))
-                    PilotCore.log("[DELTA-KEY] Caught fresh key URL: $clip")
-                    return clip
+                // 2. Fullscreen calibrated Receive Key coordinates (Delta's left action button in landscape fullscreen)
+                if (scanAttempt >= 3) {
+                    val fullW = box.width().coerceAtLeast(640)
+                    val fullH = box.height().coerceAtLeast(360)
+                    val tapPoints = listOf(
+                        (box.left + (fullW * 0.36f).toInt()) to (box.top + (fullH * 0.66f).toInt()),
+                        (box.left + (fullW * 0.36f).toInt()) to (box.top + (fullH * 0.72f).toInt()),
+                        (box.left + (fullW * 0.50f).toInt()) to (box.top + (fullH * 0.66f).toInt())
+                    )
+                    val (tx, ty) = tapPoints[(scanAttempt - 3) % tapPoints.size]
+                    updateBanner("DELTA KEY: FULLSCREEN TAP ($tx, $ty)")
+                    PilotCore.log("[DELTA-KEY] Tapping fullscreen Receive Key position ($tx, $ty) on $slotLabel...")
+                    SuShell.exec("input tap $tx $ty")
+                    if (!sleepSafe(1400L, gen)) return ""
+                    val clip = readClipboard(ctx)
+                    if (clip.startsWith("http", true)) {
+                        val cfg = Rejoiner.loadConfig(ctx)
+                        Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clip))
+                        PilotCore.log("[DELTA-KEY] Caught fresh key URL from $slotLabel: $clip")
+                        return clip
+                    }
                 }
             }
         }
@@ -815,7 +817,6 @@ object KeyAutomator {
     fun startDeltaRenewal(ctx: Context, explicitUrl: String = "") {
         PilotCore.enableSystemAdBlocker()
         cancelFlag.set(false)
-        bgTaskRunning.set(false)
         val gen = runGeneration.incrementAndGet()
         running.set(true)
         updateBanner("DELTA KEY: PREPARING CLONE")
@@ -830,7 +831,7 @@ object KeyAutomator {
                 }
 
                 if (targetUrl.isEmpty()) {
-                    PilotCore.log("[DELTA-KEY] Could not obtain PlatoRelay URL from clone")
+                    PilotCore.log("[DELTA-KEY] Could not obtain PlatoRelay URL from available clones")
                     return@Thread
                 }
 
@@ -853,7 +854,6 @@ object KeyAutomator {
                     }
                 }
             } finally {
-                bgTaskRunning.set(false)
                 destroyWebViewConsole()
                 if (runGeneration.get() == gen) {
                     running.set(false)
@@ -866,7 +866,6 @@ object KeyAutomator {
     fun startNousigiKeyGeneration(ctx: Context, portalUrl: String) {
         PilotCore.enableSystemAdBlocker()
         cancelFlag.set(false)
-        bgTaskRunning.set(false)
         val gen = runGeneration.incrementAndGet()
         running.set(true)
         updateBanner("NOUSIGI 5-KEY: IN-APP CONSOLE")
@@ -876,7 +875,6 @@ object KeyAutomator {
                 openInAppWebConsole(ctx, portalUrl, interactiveLogin = false)
                 solvePortalInsideWebView(ctx, gen, isNousigiPool = true)
             } finally {
-                bgTaskRunning.set(false)
                 destroyWebViewConsole()
                 if (runGeneration.get() == gen) {
                     running.set(false)
@@ -892,10 +890,18 @@ object KeyAutomator {
         CANCELLED_OR_TIMEOUT
     }
 
+    /**
+     * Automates LootLabs / PlatoRelay / Linkvertise inside Pilot's WebView console:
+     * - Clicks Task 1 -> as soon as Task 1 shows its timer, immediately clicks Task 2 in parallel
+     *   so all task timers count down simultaneously without resetting LootLabs.
+     * - Detects the final Human Verification step (checkbox / Turnstile / Verify widget) and dispatches
+     *   both a DOM click and a real hardware screen tap at the element's coordinates.
+     * - Stays active for up to 5 minutes so the console never disappears prematurely.
+     */
     private fun solvePortalInsideWebView(ctx: Context, gen: Long, isNousigiPool: Boolean): PortalOutcome {
         val collectedKeys = LinkedHashSet<String>()
         val targetCount = if (isNousigiPool) 5 else 1
-        val deadline = System.currentTimeMillis() + (if (isNousigiPool) 240_000L else 120_000L)
+        val deadline = System.currentTimeMillis() + (if (isNousigiPool) 360_000L else 300_000L)
 
         val domAutomationJs = """
             (function() {
@@ -912,7 +918,7 @@ object KeyAutomator {
                 // Strip inline ad overlays inside the DOM
                 document.querySelectorAll('iframe[src*="ads"], iframe[src*="doubleclick"], div[id*="ad-overlay"], div[class*="popup-ad"]').forEach(el => el.remove());
 
-                // 1. Check if the key is already displayed on the page
+                // 1. Extract issued key if rendered on page
                 const keyCandidates = Array.from(document.querySelectorAll('input[readonly], input[type="text"], code, pre, span, div, p'))
                     .map(el => (el.value || el.innerText || '').trim())
                     .filter(t => /^[A-Za-z0-9_-]{16,64}$/.test(t) && !t.startsWith('http'));
@@ -939,47 +945,90 @@ object KeyAutomator {
                     return true;
                 }
 
-                // 2. Check primary unlock / continue / copy buttons first
+                const now = Date.now();
+
+                // 2. Check for Human Verification / Cloudflare Turnstile / Checkbox step (final step)
+                const verifySelectors = [
+                    'iframe[src*="challenges.cloudflare.com"]',
+                    'iframe[src*="turnstile"]',
+                    'iframe[src*="hcaptcha"]',
+                    'input[type="checkbox"]',
+                    '[class*="turnstile"]',
+                    '[id*="turnstile"]',
+                    '[class*="captcha"]'
+                ];
+                for (const sel of verifySelectors) {
+                    const el = document.querySelector(sel);
+                    if (!el || el.offsetParent === null) continue;
+                    const lastVerify = parseInt(el.dataset.pilotVerifyTs || '0', 10);
+                    if (now - lastVerify < 6000) continue;
+                    el.dataset.pilotVerifyTs = String(now);
+                    el.scrollIntoView({ block: 'center' });
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 8 && r.height > 8) {
+                        fireClick(el);
+                        return 'VERIFY:' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height) + ',Human Verification';
+                    }
+                }
+
+                // 3. Check primary unlock / continue / copy / human-verify buttons
                 const unlockTargets = [
                     'copy key', 'copy', 'unlock content', 'unlock', 'get key', 'receive key',
                     'create key', 'generate key', 'continue', 'go to destination',
-                    'proceed to target', 'free access', 'authorize', 'allow', 'next', 'claim'
+                    'proceed to target', 'free access', 'authorize', 'allow', 'next', 'claim',
+                    'i am human', 'verify you are human', 'human verification', 'click to verify', 'verify'
                 ];
                 const clickables = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'));
                 for (const el of clickables) {
                     if (!isUsable(el)) continue;
                     const txt = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase();
-                    if (!txt || txt.length > 48) continue;
+                    if (!txt || txt.length > 52) continue;
                     if (txt.includes('sponsored') || txt.includes('download') || txt.includes('install')) continue;
                     if (unlockTargets.some(t => txt === t || txt.startsWith(t))) {
+                        const lastBtn = parseInt(el.dataset.pilotBtnTs || '0', 10);
+                        if (now - lastBtn < 3500) continue;
+                        el.dataset.pilotBtnTs = String(now);
                         fireClick(el);
+                        const r = el.getBoundingClientRect();
+                        if (txt.includes('verify') || txt.includes('human')) {
+                            return 'VERIFY:' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height) + ',' + txt;
+                        }
                         return 'CLICKED:' + txt;
                     }
                 }
 
-                // 3. Check uncompleted LootLabs / Linkvertise task items (cards, rows, links, buttons)
-                const now = Date.now();
+                // 4. Parallel LootLabs task runner: click Task 1, then immediately click Task 2 while Task 1's timer runs!
                 const taskKeywords = [
-                    'read', 'article', 'discover', 'explore', 'visit', 'website',
-                    'click', 'view', 'open', 'offer', 'task', 'step', 'start', 'search', 'browse'
+                    'read', 'article', 'discover', 'explore', 'visit', 'website', 'search results',
+                    'click', 'view', 'open', 'offer', 'task', 'step', 'start', 'search', 'browse', 'rewarded'
                 ];
                 const taskCandidates = Array.from(document.querySelectorAll(
                     'a, button, [role="button"], [class*="task"], [class*="step"], [class*="item"], [class*="card"], [class*="offer"]'
                 ));
+                let runningTimers = 0;
                 for (const el of taskCandidates) {
-                    if (!isUsable(el)) continue;
-                    const lastTry = parseInt(el.dataset.pilotTaskTs || '0', 10);
-                    if (now - lastTry < 15000) continue; // Cooldown while 10s background timer completes
-
                     const rawTxt = (el.innerText || el.getAttribute('aria-label') || '').trim();
                     const low = rawTxt.toLowerCase();
-                    if (!low || low.length < 3 || low.length > 95) continue;
+                    if (!low || low.length < 3 || low.length > 110) continue;
 
-                    // Skip tasks that are already completed
                     const parentLow = (el.parentElement ? el.parentElement.innerText : '').toLowerCase();
+                    // Skip completed tasks
                     if (low.includes('completed') || low.includes('verified') || low.includes('done') ||
                         low.includes('✓') || low.includes('✔') ||
-                        (parentLow.includes('completed') && parentLow.length < 140)) {
+                        (parentLow.includes('completed') && parentLow.length < 150)) {
+                        continue;
+                    }
+
+                    // If this task already has an active countdown timer (e.g. "9s", "0:08", "waiting"), skip it and click the NEXT task!
+                    if (/\b\d+\s*s\b/.test(low) || /\b0:\d{2}\b/.test(low) || low.includes('checking') || low.includes('in progress')) {
+                        runningTimers++;
+                        continue;
+                    }
+
+                    if (!isUsable(el)) continue;
+                    const lastTry = parseInt(el.dataset.pilotTaskTs || '0', 10);
+                    if (now - lastTry < 22000) {
+                        runningTimers++;
                         continue;
                     }
 
@@ -990,9 +1039,13 @@ object KeyAutomator {
                     if (isExternalTaskLink || matchesTaskText) {
                         el.dataset.pilotTaskTs = String(now);
                         fireClick(el);
-                        const shortLabel = rawTxt.replace(/\s+/g, ' ').slice(0, 28);
+                        const shortLabel = rawTxt.replace(/\s+/g, ' ').slice(0, 26);
                         return 'TASK:' + shortLabel;
                     }
+                }
+
+                if (runningTimers > 0) {
+                    return 'TIMERS:' + runningTimers + ' TASK TIMER(S) RUNNING';
                 }
 
                 return 'WAIT:' + (document.title || location.hostname);
@@ -1007,11 +1060,6 @@ object KeyAutomator {
                 if (onCapturedKey(ctx, clip, collectedKeys, targetCount, isNousigiPool)) {
                     return PortalOutcome.SUCCESS
                 }
-            }
-
-            // While a 10s background task is actively counting down, let it finish without clicking another task
-            if (bgTaskRunning.get()) {
-                continue
             }
 
             val domRes = evalJsInWebView(domAutomationJs)
@@ -1029,10 +1077,27 @@ object KeyAutomator {
                         }
                     }
                 }
+                domRes.startsWith("VERIFY:") -> {
+                    val parts = domRes.removePrefix("VERIFY:").split(",", limit = 5)
+                    if (parts.size >= 4) {
+                        val l = parts[0].toFloatOrNull() ?: 0f
+                        val t = parts[1].toFloatOrNull() ?: 0f
+                        val w = parts[2].toFloatOrNull() ?: 0f
+                        val h = parts[3].toFloatOrNull() ?: 0f
+                        val label = parts.getOrNull(4).orEmpty().uppercase().take(22)
+                        updateBanner("🛡️ HUMAN VERIFY: $label")
+                        PilotCore.log("[VERIFY] Tapping Human Verification '$label'")
+                        tapWebViewCssRect(l, t, w, h)
+                    }
+                }
                 domRes.startsWith("TASK:") -> {
                     val taskLabel = domRes.removePrefix("TASK:").trim()
-                    updateBanner("🎯 DOING TASK: ${taskLabel.uppercase()}")
-                    PilotCore.log("[TASK] Clicked LootLabs task '$taskLabel'")
+                    updateBanner("🎯 STARTED TASK: ${taskLabel.uppercase()}")
+                    PilotCore.log("[TASK] Clicked LootLabs task '$taskLabel' (advancing to next task)")
+                }
+                domRes.startsWith("TIMERS:") -> {
+                    val info = domRes.removePrefix("TIMERS:")
+                    updateBanner("⏳ $info...")
                 }
                 domRes.startsWith("CLICKED:") -> {
                     val btnLabel = domRes.removePrefix("CLICKED:").uppercase().take(24)
@@ -1044,7 +1109,7 @@ object KeyAutomator {
                     val bannerMsg = if (isNousigiPool) {
                         "POOL (${collectedKeys.size}/5) • $pageTag"
                     } else {
-                        "SCANNING PAGE • $pageTag"
+                        "SCANNING • $pageTag"
                     }
                     updateBanner(bannerMsg)
                 }
