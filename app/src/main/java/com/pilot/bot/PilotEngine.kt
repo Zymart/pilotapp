@@ -171,57 +171,51 @@ object AppUpdater {
                 return "Root stage failed: $copyRes"
             }
 
+            // Persist whether Auto-Rejoiner was active before update so it resumes automatically right after install
+            val wasRejoinActive = Rejoiner.isRunning() || Rejoiner.loadConfig(c).enabled || PilotCore.isRejoinArmedOnDisk()
+            PilotCore.setRejoinArmedOnDisk(wasRejoinActive)
             prefs.edit().putString("last_upd_tag", newTag).commit()
 
-            PilotCore.log("[UPD] Installing APK via pm install...")
-            val res = SuShell.exec("pm install -r -d -g '$tmpPath' 2>&1")
+            PilotCore.log("[UPD] Launching detached OTA installer (rejoin=$wasRejoinActive)...")
+            val scriptPath = "/data/local/tmp/pilot_do_install.sh"
+            val logPath = "/data/local/tmp/pilot_upd.log"
+            val swapScript = """
+                #!/system/bin/sh
+                trap '' HUP PIPE INT TERM
+                exec >"$logPath" 2>&1
+                echo ${'$'}$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+                echo ${'$'}$ > /dev/cpuset/background/tasks 2>/dev/null
+                sleep 1
+                rm -rf /data/local/tmp/pilot_prefs_bak
+                cp -rf /data/data/com.pilot.bot/shared_prefs /data/local/tmp/pilot_prefs_bak 2>/dev/null
+                if ! pm install -r -d -g "$tmpPath"; then
+                  pm uninstall com.pilot.bot
+                  sleep 1
+                  pm install -g "$tmpPath"
+                fi
+                rm -f "$tmpPath" "$scriptPath"
+                if [ -d /data/local/tmp/pilot_prefs_bak ]; then
+                  mkdir -p /data/data/com.pilot.bot/shared_prefs
+                  cp -rf /data/local/tmp/pilot_prefs_bak/. /data/data/com.pilot.bot/shared_prefs/
+                  uid=${'$'}(stat -c "%u:%g" /data/data/com.pilot.bot 2>/dev/null)
+                  [ -n "${'$'}uid" ] && chown -R ${'$'}uid /data/data/com.pilot.bot/shared_prefs
+                  restorecon -RF /data/data/com.pilot.bot 2>/dev/null
+                  rm -rf /data/local/tmp/pilot_prefs_bak
+                fi
+                sleep 1
+                date +%s > /data/local/tmp/pilot_heartbeat.ts
+                am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
+                am start -n com.pilot.bot/.MainActivity --activity-reorder-to-front >/dev/null 2>&1
+            """.trimIndent()
+            val localSh = File(c.cacheDir, "pilot_do_install.sh")
+            localSh.writeText(swapScript)
+            SuShell.exec("cp '${localSh.absolutePath}' '$scriptPath' && chmod 755 '$scriptPath'")
+            localSh.delete()
 
-            return if (res.contains("Success", ignoreCase = true)) {
-                SuShell.exec("rm -f '$tmpPath'")
-                PilotCore.log("[UPD] Installed! Restarting service...")
-                "Update installed! Restarting bot (was ${PilotCore.APP_VERSION})..."
-            } else if (res.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true)) {
-                PilotCore.log("[UPD] Signature changed — launching detached reinstall...")
-                val scriptPath = "/data/local/tmp/pilot_do_install.sh"
-                val logPath = "/data/local/tmp/pilot_upd.log"
-                val swapScript = """
-                    #!/system/bin/sh
-                    trap '' HUP PIPE INT TERM
-                    exec >"$logPath" 2>&1
-                    echo ${'$'}$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
-                    echo ${'$'}$ > /dev/cpuset/background/tasks 2>/dev/null
-                    sleep 2
-                    rm -rf /data/local/tmp/pilot_prefs_bak
-                    cp -rf /data/data/com.pilot.bot/shared_prefs /data/local/tmp/pilot_prefs_bak 2>/dev/null
-                    pm uninstall com.pilot.bot
-                    sleep 1
-                    pm install -g "$tmpPath"
-                    rm -f "$tmpPath" "$scriptPath"
-                    if [ -d /data/local/tmp/pilot_prefs_bak ]; then
-                      mkdir -p /data/data/com.pilot.bot/shared_prefs
-                      cp -rf /data/local/tmp/pilot_prefs_bak/. /data/data/com.pilot.bot/shared_prefs/
-                      uid=${'$'}(stat -c "%u:%g" /data/data/com.pilot.bot 2>/dev/null)
-                      [ -n "${'$'}uid" ] && chown -R ${'$'}uid /data/data/com.pilot.bot/shared_prefs
-                      restorecon -RF /data/data/com.pilot.bot 2>/dev/null
-                      rm -rf /data/local/tmp/pilot_prefs_bak
-                    fi
-                    sleep 1
-                    am start-foreground-service -n com.pilot.bot/.PilotService || am startservice -n com.pilot.bot/.PilotService
-                    am start -n com.pilot.bot/.MainActivity >/dev/null 2>&1
-                """.trimIndent()
-                val localSh = File(c.cacheDir, "pilot_do_install.sh")
-                localSh.writeText(swapScript)
-                SuShell.exec("cp '${localSh.absolutePath}' '$scriptPath' && chmod 755 '$scriptPath'")
-                localSh.delete()
-                runCatching {
-                    ProcessBuilder("su", "-c", "nohup sh '$scriptPath' </dev/null >/dev/null 2>&1 &").start()
-                }
-                "Signature migrated! Reinstalling & restarting bot in ~5s..."
-            } else {
-                SuShell.exec("rm -f '$tmpPath'")
-                PilotCore.log("[UPD] Install failed: $res")
-                "Install failed: $res"
+            runCatching {
+                ProcessBuilder("su", "-c", "setsid sh '$scriptPath' </dev/null >/dev/null 2>&1 &").start()
             }
+            return "Installing update & reopening Pilot automatically (was ${PilotCore.APP_VERSION})..."
         } finally {
             updating = false
         }
@@ -258,6 +252,7 @@ object AppUpdater {
 object PilotCore {
     const val APP_VERSION = "v1.4.6"
     private const val SHARED_SYNC_PATH = "/sdcard/pilot_sync.txt"
+    private const val REJOIN_ARMED_PATH = "/sdcard/pilot_rejoin_armed.flag"
     private const val KEY_POOL_PATH = "/sdcard/pilot_keypool.json"
     private const val GUARDIAN_SCRIPT = "/data/local/tmp/pilot_guardian.sh"
     private const val GUARDIAN_STOP_FLAG = "/data/local/tmp/pilot_guardian.stop"
@@ -313,7 +308,21 @@ object PilotCore {
     fun shouldAutoStart(c: Context): Boolean =
         prefs(c).getBoolean("bot_should_autostart", true)
 
-    /** Touches the heartbeat timestamp file so the external root guardian knows Pilot is alive and responsive. */
+    fun setRejoinArmedOnDisk(armed: Boolean) {
+        if (armed) {
+            runCatching { File(REJOIN_ARMED_PATH).writeText("1") }
+            SuShell.exec("printf '1' > '$REJOIN_ARMED_PATH' && chmod 666 '$REJOIN_ARMED_PATH'")
+        } else {
+            runCatching { File(REJOIN_ARMED_PATH).delete() }
+            SuShell.exec("rm -f '$REJOIN_ARMED_PATH'")
+        }
+    }
+
+    fun isRejoinArmedOnDisk(): Boolean {
+        if (File(REJOIN_ARMED_PATH).exists()) return true
+        return SuShell.exec("[ -f '$REJOIN_ARMED_PATH' ] && echo YES").contains("YES")
+    }
+
     fun touchHeartbeat() {
         runCatching {
             File(HEARTBEAT_FILE).writeText((System.currentTimeMillis() / 1000L).toString())
@@ -341,12 +350,6 @@ object PilotCore {
         log("[CORE] Discord bot service stopped")
     }
 
-    /**
-     * Detached Immortal Root Watchdog:
-     * - Escapes app cgroups so Android LMK never kills it when com.pilot.bot crashes.
-     * - Monitors BOTH process death (pidof) AND main-thread freeze (heartbeat > 12s stale).
-     * - Automatically force-stops frozen instances, restarts PilotService, AND reopens MainActivity.
-     */
     fun startRootGuardian(c: Context) {
         val myPid = android.os.Process.myPid()
         touchHeartbeat()
@@ -373,7 +376,6 @@ object PilotCore {
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
                 am start -n com.pilot.bot/.MainActivity --activity-reorder-to-front >/dev/null 2>&1
               elif [ "${'$'}diff" -gt 14 ]; then
-                # App froze / ANR — force-kill frozen process and reopen immediately
                 am force-stop com.pilot.bot >/dev/null 2>&1
                 sleep 1
                 date +%s > '$HEARTBEAT_FILE'
@@ -393,7 +395,6 @@ object PilotCore {
         )
         local.delete()
 
-        // Only spawn guardian if not already running
         val existing = SuShell.exec("pgrep -f pilot_guardian.sh 2>/dev/null").trim()
         if (existing.isEmpty()) {
             runCatching {
@@ -720,6 +721,7 @@ object PilotCore {
         val cur = Rejoiner.loadConfig(c)
         val r = parsed.optJSONObject("rj")
         val nextEnabled = if (forceStartRejoiner) true else (r?.optBoolean("en", cur.enabled) ?: cur.enabled)
+        setRejoinArmedOnDisk(nextEnabled)
         Rejoiner.saveConfig(
             c,
             cur.copy(
@@ -1277,9 +1279,11 @@ class DiscordBot(private val ctx: Context) {
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
-    private val exec = Executors.newSingleThreadScheduledExecutor()
+    // Dedicated isolated heartbeat thread so heavy SuShell work in Rejoiner NEVER starves Discord heartbeats
+    private val hbExec = Executors.newSingleThreadScheduledExecutor()
+    private val pktExec = Executors.newCachedThreadPool()
     private val interactionExec = Executors.newCachedThreadPool()
-    private val ioExec = Executors.newFixedThreadPool(3)
+    private val ioExec = Executors.newFixedThreadPool(4)
     private var ws: WebSocket? = null
     private var hbTask: ScheduledFuture<*>? = null
     private var seq: Int? = null
@@ -1287,26 +1291,8 @@ class DiscordBot(private val ctx: Context) {
     @Volatile private var alive = true
     @Volatile private var activeChannelId: String = ""
 
-    private var connectedAtMs = System.currentTimeMillis()
-    private val myHandlerId: String
-        get() = "$connectedAtMs:${PilotCore.getCloud(ctx)}"
-    private val activePeerHandlers = ConcurrentHashMap<String, Long>()
-    @Volatile private var isMainHandler = false
-    private var handlerBeatTask: ScheduledFuture<*>? = null
-
     fun start() {
         activeChannelId = PilotCore.getSsChannel(ctx)
-        activePeerHandlers[myHandlerId] = System.currentTimeMillis()
-        recomputeMainHandler()
-
-        PilotCore.onHandlerIdentityChanged = {
-            ioExec.execute {
-                val now = System.currentTimeMillis()
-                activePeerHandlers.entries.removeIf { it.key.startsWith("$connectedAtMs:") }
-                activePeerHandlers[myHandlerId] = now
-                recomputeMainHandler()
-            }
-        }
 
         PilotCore.onAlert = { title, body ->
             val targetCh = activeChannelId.ifEmpty { PilotCore.getSsChannel(ctx) }
@@ -1335,46 +1321,7 @@ class DiscordBot(private val ctx: Context) {
             }
         }
 
-        handlerBeatTask = exec.scheduleAtFixedRate({
-            runCatching {
-                val now = System.currentTimeMillis()
-                activePeerHandlers[myHandlerId] = now
-                activePeerHandlers.entries.removeIf { (now - it.value) > 22_000L }
-                recomputeMainHandler()
-
-                val ch = activeChannelId.ifEmpty { PilotCore.getSsChannel(ctx) }
-                if (ch.isNotEmpty() && botId.isNotEmpty()) {
-                    val sentRaw = apiPost(
-                        "https://discord.com/api/v10/channels/$ch/messages",
-                        JSONObject().put("content", "PILOT_HANDLER_BEAT::$myHandlerId")
-                    )
-                    val sentId = runCatching { JSONObject(sentRaw).getString("id") }.getOrDefault("")
-                    if (sentId.isNotEmpty()) {
-                        Thread.sleep(600L)
-                        apiDelete("https://discord.com/api/v10/channels/$ch/messages/$sentId")
-                    }
-                }
-            }
-        }, 2, 10, TimeUnit.SECONDS)
-
         connect()
-    }
-
-    @Synchronized
-    private fun recomputeMainHandler() {
-        val now = System.currentTimeMillis()
-        activePeerHandlers[myHandlerId] = now
-        val livePeers = activePeerHandlers.filterValues { (now - it) <= 22_000L }.keys
-        val leader = livePeers.minWithOrNull(compareBy<String>(
-            { it.substringBefore(':').toLongOrNull() ?: Long.MAX_VALUE },
-            { it }
-        )) ?: myHandlerId
-
-        val wasMain = isMainHandler
-        isMainHandler = (leader == myHandlerId)
-        if (isMainHandler && !wasMain) {
-            PilotCore.log("[HANDLER] ${PilotCore.getCloud(ctx)} elected as MAIN Discord Handler")
-        }
     }
 
     fun stop() {
@@ -1382,12 +1329,17 @@ class DiscordBot(private val ctx: Context) {
         PilotCore.onAlert = null
         PilotCore.onTriggerHostDistribute = null
         PilotCore.onHandlerIdentityChanged = null
-        handlerBeatTask?.cancel(true)
         hbTask?.cancel(true)
         ws?.close(1000, "Stopped")
-        exec.shutdownNow()
+        hbExec.shutdownNow()
+        pktExec.shutdownNow()
         interactionExec.shutdownNow()
         ioExec.shutdownNow()
+    }
+
+    private fun cloudJitterMs(): Long {
+        val cl = PilotCore.getCloud(ctx)
+        return ((abs(cl.hashCode()) % 16) * 115L) + 120L
     }
 
     private fun buildEmbed(
@@ -1497,35 +1449,29 @@ class DiscordBot(private val ctx: Context) {
         val myCloud = PilotCore.getCloud(ctx)
         val titlePrefix = "🔄 Pilot OTA Update"
 
-        if (!isMainHandler) {
-            runCatching { Thread.sleep(1100L) }
-        }
+        runCatching { Thread.sleep(cloudJitterMs()) }
 
         var canonical = findCanonicalEmbedMessage(ch, anchorMsgId, titlePrefix)
-        if (canonical == null && isMainHandler) {
+        if (canonical == null) {
             val postedRaw = sendEmbed(
                 ch,
                 "$titlePrefix — 1 Cloud Updating...",
                 "• **$myCloud:** ⏳ Downloading & installing...",
                 COLOR_BLUE
             )
-            canonical = runCatching { JSONObject(postedRaw) }.getOrNull()
-        } else if (canonical == null) {
-            runCatching { Thread.sleep(1200L) }
-            canonical = findCanonicalEmbedMessage(ch, anchorMsgId, titlePrefix)
-            if (canonical == null) {
-                val postedRaw = sendEmbed(
-                    ch,
-                    "$titlePrefix — 1 Cloud Updating...",
-                    "• **$myCloud:** ⏳ Downloading & installing...",
-                    COLOR_BLUE
-                )
+            val postedId = runCatching { JSONObject(postedRaw).getString("id") }.getOrDefault("")
+            runCatching { Thread.sleep(450L) }
+            val check = findCanonicalEmbedMessage(ch, anchorMsgId, titlePrefix)
+            if (check != null && postedId.isNotEmpty() && check.optString("id") != postedId) {
+                apiDelete("https://discord.com/api/v10/channels/$ch/messages/$postedId")
+                canonical = check
+            } else if (postedId.isNotEmpty()) {
                 canonical = runCatching { JSONObject(postedRaw) }.getOrNull()
             }
         }
 
         val targetMsgId = canonical?.optString("id").orEmpty()
-        if (targetMsgId.isNotEmpty() && !isMainHandler) {
+        if (targetMsgId.isNotEmpty()) {
             val stagger = ((abs(myCloud.hashCode()) % 24) * 180L) + 350L
             runCatching { Thread.sleep(stagger) }
             patchSharedUpdateLine(ch, targetMsgId, myCloud, "⏳ Downloading & installing...")
@@ -1533,7 +1479,7 @@ class DiscordBot(private val ctx: Context) {
 
         val resultStatus = AppUpdater.checkAndInstall(ctx, force = true)
         val icon = when {
-            resultStatus.contains("installed", true) || resultStatus.contains("migrated", true) -> "✅"
+            resultStatus.contains("installed", true) || resultStatus.contains("Installing update", true) -> "✅"
             resultStatus.contains("Already up to date", true) -> "ℹ️"
             else -> "❌"
         }
@@ -1627,14 +1573,14 @@ class DiscordBot(private val ctx: Context) {
         }
 
         if (matches.isEmpty()) {
-            if (triggerMsgId.isNotEmpty() && isMainHandler) {
+            if (triggerMsgId.isNotEmpty()) {
                 runCatching { Thread.sleep(2400L) }
                 if (!hasBotRepliedAfter(ch, triggerMsgId)) {
-                    sendEmbed(
-                        ch,
+                    postSingleCoordinatorEmbed(
+                        ch, triggerMsgId,
                         "⚠️ Account Not Found",
                         "No matching account found for `$query` on any online cloud phone.",
-                        COLOR_AMBER
+                        COLOR_AMBER, null
                     )
                 }
             }
@@ -1879,7 +1825,7 @@ class DiscordBot(private val ctx: Context) {
         val req = Request.Builder().url("wss://gateway.discord.gg/?v=10&encoding=json").build()
         ws = wsClient.newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(w: WebSocket, text: String) {
-                exec.execute { handlePacket(w, JSONObject(text)) }
+                pktExec.execute { handlePacket(w, JSONObject(text)) }
             }
             override fun onClosed(w: WebSocket, code: Int, reason: String) { scheduleReconnect() }
             override fun onFailure(w: WebSocket, t: Throwable, response: Response?) { scheduleReconnect() }
@@ -1888,7 +1834,7 @@ class DiscordBot(private val ctx: Context) {
 
     private fun scheduleReconnect() {
         hbTask?.cancel(true)
-        if (alive) exec.schedule({ connect() }, 4, TimeUnit.SECONDS)
+        if (alive) hbExec.schedule({ connect() }, 4, TimeUnit.SECONDS)
     }
 
     private fun handlePacket(w: WebSocket, pkt: JSONObject) {
@@ -1897,8 +1843,10 @@ class DiscordBot(private val ctx: Context) {
             10 -> {
                 val interval = max(1000L, pkt.getJSONObject("d").getLong("heartbeat_interval"))
                 hbTask?.cancel(true)
-                hbTask = exec.scheduleAtFixedRate({
-                    w.send(JSONObject().put("op", 1).put("d", seq ?: JSONObject.NULL).toString())
+                hbTask = hbExec.scheduleAtFixedRate({
+                    runCatching {
+                        w.send(JSONObject().put("op", 1).put("d", seq ?: JSONObject.NULL).toString())
+                    }
                 }, Random.nextLong(500L, interval), interval, TimeUnit.MILLISECONDS)
 
                 val idPayload = JSONObject().put("op", 2).put("d", JSONObject()
@@ -1916,8 +1864,6 @@ class DiscordBot(private val ctx: Context) {
                     val userObj = d.getJSONObject("user")
                     botId = userObj.optString("id", "")
                     val u = userObj.getString("username")
-                    activePeerHandlers[myHandlerId] = System.currentTimeMillis()
-                    recomputeMainHandler()
                     PilotCore.log("[ONLINE] $u | ${PilotCore.getCloud(ctx)} (${PilotCore.APP_VERSION})")
                 } else if (type == "MESSAGE_CREATE") onMessageCreate(d)
                 else if (type == "INTERACTION_CREATE") interactionExec.execute { onInteraction(d) }
@@ -1935,15 +1881,6 @@ class DiscordBot(private val ctx: Context) {
         val cl = PilotCore.getCloud(ctx)
 
         if (authorId == botId) {
-            if (content.startsWith("PILOT_HANDLER_BEAT::")) {
-                val peerId = content.removePrefix("PILOT_HANDLER_BEAT::").trim()
-                if (peerId.isNotEmpty()) {
-                    activePeerHandlers[peerId] = System.currentTimeMillis()
-                    recomputeMainHandler()
-                }
-                return
-            }
-
             val atts = d.optJSONArray("attachments")
             if (atts != null && atts.length() > 0) {
                 val fname = atts.getJSONObject(0).optString("filename")
@@ -2020,21 +1957,17 @@ class DiscordBot(private val ctx: Context) {
         val arg = parts.getOrNull(1)?.trim() ?: ""
 
         when (cmd) {
-            "!help", "!commands" -> ioExec.execute {
-                if (isMainHandler) sendHelp(ch, msgId)
-            }
+            "!help", "!commands" -> ioExec.execute { sendHelp(ch, msgId) }
             "!version", "!ver" -> ioExec.execute {
                 collectAndPostSharedCloudMenu(ch, msgId, "scan_device", "📱 Online Pilot Fleet (${PilotCore.APP_VERSION})")
             }
             "!health" -> ioExec.execute {
-                Thread.sleep(((abs(cl.hashCode()) % 12) * 100L))
+                Thread.sleep(cloudJitterMs())
                 val specs = PilotCore.collectDeviceSpecs(ctx)
                 val slots = Rejoiner.discoverClones()
                 val active = slots.count { it.status == "ACTIVE" }
                 val cpuEntry = specs.entries.firstOrNull { it.key.startsWith("CPU") }
-                val roleTag = if (isMainHandler) "👑 Main Handler" else "📱 Worker Node"
                 val fields = listOf(
-                    Triple("Role", roleTag, true),
                     Triple("Slots", "**$active / ${slots.size}** ACTIVE", true),
                     Triple("RAM", specs["RAM"] ?: "N/A", true),
                     Triple(cpuEntry?.key ?: "CPU", cpuEntry?.value ?: "N/A", true),
@@ -2045,9 +1978,7 @@ class DiscordBot(private val ctx: Context) {
             "!addkeys" -> ioExec.execute {
                 val tokens = arg.split(Regex("\\s+")).filter { it.isNotBlank() }
                 if (tokens.isEmpty()) {
-                    if (isMainHandler) {
-                        sendEmbed(ch, "⚠️ Missing Keys", "Usage: `!addkeys [host_cloud] <key1> <key2> <key3> <key4> <key5>`", COLOR_AMBER)
-                    }
+                    postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Keys", "Usage: `!addkeys [host_cloud] <key1> <key2> <key3> <key4> <key5>`", COLOR_AMBER, null)
                     return@execute
                 }
                 val firstIsCloud = tokens.size >= 2 && tokens[0].length < 20 && !tokens[0].contains("_")
@@ -2055,7 +1986,10 @@ class DiscordBot(private val ctx: Context) {
                 val keyList = if (firstIsCloud) tokens.drop(1) else tokens
 
                 if (targetHost.isNotEmpty() && !PilotCore.matchesCloudTarget(ctx, targetHost)) return@execute
-                if (targetHost.isEmpty() && !isMainHandler) return@execute
+                if (targetHost.isEmpty()) {
+                    Thread.sleep(cloudJitterMs())
+                    if (hasBotRepliedAfter(ch, msgId)) return@execute
+                }
 
                 val entries = PilotCore.setKeyHostPool(ctx, cl, keyList)
                 if (entries.isEmpty()) {
@@ -2120,28 +2054,28 @@ class DiscordBot(private val ctx: Context) {
                     if (match != null) {
                         val (embed, rows) = buildNousigiEditorPayload(cl, match.user)
                         sendEmbed(ch, embed.getString("title"), embed.getString("description"), COLOR_PURPLE, extractFields(embed), rows)
-                    } else if (isMainHandler) {
+                    } else {
                         runCatching { Thread.sleep(2400L) }
                         if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Account Not Found", "No account matching `$arg` found on any online UGPhone.", COLOR_AMBER)
+                            postSingleCoordinatorEmbed(ch, msgId, "⚠️ Account Not Found", "No account matching `$arg` found on any online UGPhone.", COLOR_AMBER, null)
                         }
                     }
                 }
             }
             "!createconfig", "!newconfig" -> ioExec.execute {
-                if (!isMainHandler) return@execute
                 val btn = JSONObject()
                     .put("type", 2)
                     .put("style", 1)
                     .put("label", "⚙️ Open Config Builder")
                     .put("custom_id", "pilot_cfg_btn:open:$cl")
                 val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(btn)))
-                sendEmbed(
+                postSingleCoordinatorEmbed(
                     ch,
+                    msgId,
                     "🛠️ Pilot Sync Config Builder",
                     "Click the button below to enter your **Bot Token** (include one `@` inside to bypass Discord's scanner) and **Allowed User/Role ID(s)** (comma-separated).",
                     COLOR_BLUE,
-                    components = row
+                    row
                 )
             }
             "!login" -> ioExec.execute {
@@ -2156,9 +2090,7 @@ class DiscordBot(private val ctx: Context) {
             }
             "!rejoin" -> {
                 if (arg.isEmpty()) {
-                    if (isMainHandler) {
-                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Username", "Usage: `!rejoin <username>`", COLOR_AMBER) }
-                    }
+                    ioExec.execute { postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Username", "Usage: `!rejoin <username>`", COLOR_AMBER, null) }
                 } else {
                     ioExec.execute {
                         val list = PilotCore.scanRbx(ctx)
@@ -2171,10 +2103,10 @@ class DiscordBot(private val ctx: Context) {
                             sendEmbed(ch, "🔁 Force-Rejoining Account", "Restarting **${match.user}** (`${match.pkg}`) on **$cl**...", COLOR_BLUE)
                             val slot = Rejoiner.slots.getOrPut(match.pkg) { CloneSlot(match.pkg, username = match.user, status = "ACTIVE") }
                             Rejoiner.queueStaggeredLaunch(ctx, slot, "Manual !rejoin")
-                        } else if (isMainHandler) {
+                        } else {
                             runCatching { Thread.sleep(2400L) }
                             if (!hasBotRepliedAfter(ch, msgId)) {
-                                sendEmbed(ch, "⚠️ Active Account Not Found", "No logged-in account found for `$arg` on any online cloud phone.", COLOR_AMBER)
+                                postSingleCoordinatorEmbed(ch, msgId, "⚠️ Active Account Not Found", "No logged-in account found for `$arg` on any online cloud phone.", COLOR_AMBER, null)
                             }
                         }
                     }
@@ -2200,21 +2132,21 @@ class DiscordBot(private val ctx: Context) {
                 val url = tokens.firstOrNull { it.startsWith("http", true) }.orEmpty()
                 val targetCloud = tokens.firstOrNull { !it.startsWith("http", true) }.orEmpty()
                 if (url.isEmpty()) {
-                    if (isMainHandler) {
-                        ioExec.execute { sendEmbed(ch, "⚠️ Missing URL", "Usage: `!getkey [cloud] <platorelay_url>`", COLOR_AMBER) }
-                    }
+                    ioExec.execute { postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing URL", "Usage: `!getkey [cloud] <platorelay_url>`", COLOR_AMBER, null) }
                     return
                 }
                 if (targetCloud.isNotEmpty() && !PilotCore.matchesCloudTarget(ctx, targetCloud)) return
-                if (targetCloud.isEmpty() && !isMainHandler) return
                 ioExec.execute {
                     if (targetCloud.isEmpty()) {
-                        sendEmbed(
+                        val won = postSingleCoordinatorEmbed(
                             ch,
+                            msgId,
                             "🔑 Chrome Key Helper Started",
                             "Started Delta key helper on **$cl** (in-browser DOM solver + automatic expired-link re-fetch)...",
-                            COLOR_PURPLE
+                            COLOR_PURPLE,
+                            null
                         )
+                        if (!won) return@execute
                     }
                     KeyAutomator.startDeltaRenewal(ctx, explicitUrl = url)
                 }
@@ -2222,9 +2154,7 @@ class DiscordBot(private val ctx: Context) {
             "!setkey" -> {
                 val tokens = arg.split(Regex("\\s+")).filter { it.isNotEmpty() }
                 if (tokens.isEmpty()) {
-                    if (isMainHandler) {
-                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Key", "Usage: `!setkey [cloud] <nousigi_or_delta_key>`", COLOR_AMBER) }
-                    }
+                    ioExec.execute { postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Key", "Usage: `!setkey [cloud] <nousigi_or_delta_key>`", COLOR_AMBER, null) }
                     return
                 }
                 val targetCloud = if (tokens.size >= 2) tokens[0] else ""
@@ -2356,9 +2286,7 @@ class DiscordBot(private val ctx: Context) {
             }
             "!rename" -> {
                 if (arg.isEmpty()) {
-                    if (isMainHandler) {
-                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Name", "Usage: `!rename <New Cloud Name>`", COLOR_AMBER) }
-                    }
+                    ioExec.execute { postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Name", "Usage: `!rename <New Cloud Name>`", COLOR_AMBER, null) }
                 } else {
                     ioExec.execute {
                         collectAndPostSharedCloudMenu(ch, msgId, "r:$arg", "✏️ Select Cloud to Rename to `$arg`")
@@ -2374,11 +2302,11 @@ class DiscordBot(private val ctx: Context) {
             "!sschannel" -> {
                 PilotCore.saveSsChannel(ctx, ch)
                 ioExec.execute {
-                    if (isMainHandler) {
-                        sendEmbed(ch, "✅ Alert & Screenshot Channel Set", "All online UGPhones synced to `<#$ch>`.", COLOR_GREEN)
-                    } else {
-                        PilotCore.log("[SYNC] Screenshot channel synced to $ch")
-                    }
+                    val won = postSingleCoordinatorEmbed(
+                        ch, msgId, "✅ Alert & Screenshot Channel Set",
+                        "All online UGPhones synced to `<#$ch>`.", COLOR_GREEN, null
+                    )
+                    if (!won) PilotCore.log("[SYNC] Screenshot channel synced to $ch")
                 }
             }
             "!ss" -> ioExec.execute {
@@ -2392,18 +2320,14 @@ class DiscordBot(private val ctx: Context) {
             }
             "!checkstatus" -> {
                 if (arg.isEmpty()) {
-                    if (isMainHandler) {
-                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Username", "Usage: `!checkstatus <username>`", COLOR_AMBER) }
-                    }
+                    ioExec.execute { postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Username", "Usage: `!checkstatus <username>`", COLOR_AMBER, null) }
                 } else {
                     ioExec.execute { sendAccountShot(ch, msgId, arg) }
                 }
             }
             "!search" -> {
                 if (arg.isEmpty()) {
-                    if (isMainHandler) {
-                        ioExec.execute { sendEmbed(ch, "⚠️ Missing Username", "Usage: `!search <username>`", COLOR_AMBER) }
-                    }
+                    ioExec.execute { postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Username", "Usage: `!search <username>`", COLOR_AMBER, null) }
                     return
                 }
                 ioExec.execute {
@@ -2416,35 +2340,36 @@ class DiscordBot(private val ctx: Context) {
                     }
                     if (hits.isNotEmpty()) {
                         sendEmbed(ch, "🔍 Match Found on $cl", hits.joinToString("\n"), COLOR_GREEN)
-                    } else if (isMainHandler) {
+                    } else {
                         runCatching { Thread.sleep(2400L) }
                         if (!hasBotRepliedAfter(ch, msgId)) {
-                            sendEmbed(ch, "⚠️ Account Not Found", "No matching account found for `$arg` on any online cloud phone.", COLOR_AMBER)
+                            postSingleCoordinatorEmbed(ch, msgId, "⚠️ Account Not Found", "No matching account found for `$arg` on any online cloud phone.", COLOR_AMBER, null)
                         }
                     }
                 }
             }
             "!config" -> {
-                if (!isMainHandler) return
                 ioExec.execute {
                     val code = PilotCore.makeCode(ctx, autoRoot = true)
-                    sendEmbed(
+                    val won = postSingleCoordinatorEmbed(
                         ch,
+                        msgId,
                         "📋 Full Pilot Sync Code",
                         "Includes **Bot Identity + Rejoiner + Key Settings**:\n```\n$code\n```",
-                        COLOR_BLUE
+                        COLOR_BLUE,
+                        null
                     )
-                    val dmRes = apiPost("https://discord.com/api/v10/users/@me/channels", JSONObject().put("recipient_id", authorId))
-                    val dmCh = runCatching { JSONObject(dmRes).getString("id") }.getOrDefault("")
-                    if (dmCh.isNotEmpty()) {
-                        sendEmbed(dmCh, "📋 Your Full Pilot Sync Code", "`$code`\n```\n$code\n```", COLOR_BLUE)
+                    if (won) {
+                        val dmRes = apiPost("https://discord.com/api/v10/users/@me/channels", JSONObject().put("recipient_id", authorId))
+                        val dmCh = runCatching { JSONObject(dmRes).getString("id") }.getOrDefault("")
+                        if (dmCh.isNotEmpty()) {
+                            sendEmbed(dmCh, "📋 Your Full Pilot Sync Code", "`$code`\n```\n$code\n```", COLOR_BLUE)
+                        }
                     }
                 }
             }
             else -> ioExec.execute {
-                if (isMainHandler) {
-                    sendEmbed(ch, "⚠️ Unknown Command", "Type `!help` to view all available commands.", COLOR_AMBER)
-                }
+                postSingleCoordinatorEmbed(ch, msgId, "⚠️ Unknown Command", "Type `!help` to view all available commands.", COLOR_AMBER, null)
             }
         }
     }
@@ -2532,10 +2457,20 @@ class DiscordBot(private val ctx: Context) {
         color: Int,
         components: JSONArray?
     ): Boolean {
-        if (!isMainHandler) return false
+        runCatching { Thread.sleep(cloudJitterMs()) }
         if (findCanonicalEmbedMessage(ch, anchorMsgId, title) != null) return false
+
         val postedRaw = sendEmbed(ch, title, description, color, emptyList(), components)
-        return runCatching { JSONObject(postedRaw).getString("id") }.getOrDefault("").isNotEmpty()
+        val postedId = runCatching { JSONObject(postedRaw).getString("id") }.getOrDefault("")
+        if (postedId.isEmpty()) return false
+
+        runCatching { Thread.sleep(450L) }
+        val canonical = findCanonicalEmbedMessage(ch, anchorMsgId, title)
+        if (canonical != null && canonical.optString("id") != postedId) {
+            apiDelete("https://discord.com/api/v10/channels/$ch/messages/$postedId")
+            return false
+        }
+        return true
     }
 
     private fun naturalCompare(a: String, b: String): Int {
@@ -2560,10 +2495,12 @@ class DiscordBot(private val ctx: Context) {
     ) {
         val myCloud = PilotCore.getCloud(ctx)
         val myVer = PilotCore.APP_VERSION
-        val roleLabel = if (isMainHandler) "Main Handler" else "Online"
+
+        val rankJitter = (abs(myCloud.hashCode()) % 18) * 145L + 150L
+        runCatching { Thread.sleep(rankJitter) }
 
         var existing = findCanonicalEmbedMessage(ch, anchorMsgId, title)
-        if (existing == null && isMainHandler) {
+        if (existing == null) {
             val opts = JSONArray()
             if (includeAllOption) {
                 opts.put(
@@ -2577,7 +2514,7 @@ class DiscordBot(private val ctx: Context) {
                 JSONObject()
                     .put("label", "📱 $myCloud".take(100))
                     .put("value", myCloud.take(100))
-                    .put("description", "$myVer ($roleLabel) • Tap to select".take(100))
+                    .put("description", "$myVer • Tap to select".take(100))
             )
             val menu = JSONObject()
                 .put("type", 3)
@@ -2585,104 +2522,85 @@ class DiscordBot(private val ctx: Context) {
                 .put("placeholder", "Select Cloud Phone...")
                 .put("options", opts)
             val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-            sendEmbed(ch, title, "Choose a UGPhone from the dropdown below (or pass cloud name directly):", COLOR_BLUE, emptyList(), row)
-            return
-        }
+            val postedRaw = sendEmbed(ch, title, "Choose a UGPhone from the dropdown below (or pass cloud name directly):", COLOR_BLUE, emptyList(), row)
+            val postedId = runCatching { JSONObject(postedRaw).getString("id") }.getOrDefault("")
 
-        if (existing == null) {
-            runCatching { Thread.sleep(1100L) }
-            existing = findCanonicalEmbedMessage(ch, anchorMsgId, title)
-            if (existing == null) {
-                val opts = JSONArray()
-                if (includeAllOption) {
-                    opts.put(
-                        JSONObject()
-                            .put("label", "🌐 ALL ONLINE CLOUDS")
-                            .put("value", "ALL")
-                            .put("description", "Apply across every online UGPhone")
-                    )
-                }
-                opts.put(
-                    JSONObject()
-                        .put("label", "📱 $myCloud".take(100))
-                        .put("value", myCloud.take(100))
-                        .put("description", "$myVer ($roleLabel) • Tap to select".take(100))
-                )
-                val menu = JSONObject()
-                    .put("type", 3)
-                    .put("custom_id", "pilot_cloud:$mode:row0")
-                    .put("placeholder", "Select Cloud Phone...")
-                    .put("options", opts)
-                val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-                sendEmbed(ch, title, "Choose a UGPhone from the dropdown below (or pass cloud name directly):", COLOR_BLUE, emptyList(), row)
+            runCatching { Thread.sleep(500L) }
+            val canonical = findCanonicalEmbedMessage(ch, anchorMsgId, title)
+            if (canonical != null && postedId.isNotEmpty() && canonical.optString("id") != postedId) {
+                apiDelete("https://discord.com/api/v10/channels/$ch/messages/$postedId")
+                existing = canonical
+            } else {
                 return
             }
         }
 
-        val staggerMs = ((abs(myCloud.hashCode()) % 28) * 200L) + 350L
-        runCatching { Thread.sleep(staggerMs) }
-
         val targetId = existing.optString("id")
         if (targetId.isEmpty()) return
 
-        val latestRaw = apiGet("https://discord.com/api/v10/channels/$ch/messages/$targetId")
-        val latestMsg = runCatching { JSONObject(latestRaw) }.getOrNull() ?: return
-        val comps = latestMsg.optJSONArray("components") ?: return
+        repeat(3) { attempt ->
+            if (attempt > 0) {
+                runCatching { Thread.sleep(((abs(myCloud.hashCode()) % 12) * 160L) + 250L) }
+            }
+            val latestRaw = apiGet("https://discord.com/api/v10/channels/$ch/messages/$targetId")
+            val latestMsg = runCatching { JSONObject(latestRaw) }.getOrNull() ?: return
+            val comps = latestMsg.optJSONArray("components") ?: return
 
-        val seenClouds = LinkedHashMap<String, JSONObject>()
-        var hasAllOpt = includeAllOption
-        for (r in 0 until comps.length()) {
-            val rowComps = comps.getJSONObject(r).optJSONArray("components") ?: continue
-            for (c in 0 until rowComps.length()) {
-                val opts = rowComps.getJSONObject(c).optJSONArray("options") ?: continue
-                for (o in 0 until opts.length()) {
-                    val opt = opts.getJSONObject(o)
-                    val v = opt.optString("value")
-                    if (v == "ALL") hasAllOpt = true
-                    else if (v.isNotEmpty()) seenClouds[v] = opt
+            val seenClouds = LinkedHashMap<String, JSONObject>()
+            var hasAllOpt = includeAllOption
+            for (r in 0 until comps.length()) {
+                val rowComps = comps.getJSONObject(r).optJSONArray("components") ?: continue
+                for (c in 0 until rowComps.length()) {
+                    val opts = rowComps.getJSONObject(c).optJSONArray("options") ?: continue
+                    for (o in 0 until opts.length()) {
+                        val opt = opts.getJSONObject(o)
+                        val v = opt.optString("value")
+                        if (v == "ALL") hasAllOpt = true
+                        else if (v.isNotEmpty()) seenClouds[v] = opt
+                    }
                 }
             }
-        }
 
-        if (seenClouds.containsKey(myCloud)) return
+            if (seenClouds.containsKey(myCloud)) return
 
-        seenClouds[myCloud] = JSONObject()
-            .put("label", "📱 $myCloud".take(100))
-            .put("value", myCloud.take(100))
-            .put("description", "$myVer ($roleLabel) • Tap to select".take(100))
+            seenClouds[myCloud] = JSONObject()
+                .put("label", "📱 $myCloud".take(100))
+                .put("value", myCloud.take(100))
+                .put("description", "$myVer • Tap to select".take(100))
 
-        val sortedOpts = mutableListOf<JSONObject>()
-        if (hasAllOpt) {
-            sortedOpts.add(
-                JSONObject()
-                    .put("label", "🌐 ALL ONLINE CLOUDS")
-                    .put("value", "ALL")
-                    .put("description", "Apply across all ${seenClouds.size} online clouds")
-            )
-        }
-        seenClouds.keys.sortedWith { a, b -> naturalCompare(a, b) }.forEach { k ->
-            seenClouds[k]?.let { sortedOpts.add(it) }
-        }
-
-        val newRows = JSONArray()
-        val chunks = sortedOpts.chunked(25).take(5)
-        chunks.forEachIndexed { idx, chunk ->
-            val arr = JSONArray()
-            chunk.forEach { arr.put(it) }
-            val ph = if (chunks.size > 1) {
-                "Select Cloud (${idx * 25 + 1}–${idx * 25 + chunk.size})..."
-            } else {
-                "Select Cloud (${seenClouds.size} online)..."
+            val sortedOpts = mutableListOf<JSONObject>()
+            if (hasAllOpt) {
+                sortedOpts.add(
+                    JSONObject()
+                        .put("label", "🌐 ALL ONLINE CLOUDS")
+                        .put("value", "ALL")
+                        .put("description", "Apply across all ${seenClouds.size} online clouds")
+                )
             }
-            val menu = JSONObject()
-                .put("type", 3)
-                .put("custom_id", "pilot_cloud:$mode:row$idx")
-                .put("placeholder", ph)
-                .put("options", arr)
-            newRows.put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-        }
+            seenClouds.keys.sortedWith { a, b -> naturalCompare(a, b) }.forEach { k ->
+                seenClouds[k]?.let { sortedOpts.add(it) }
+            }
 
-        apiPatch("https://discord.com/api/v10/channels/$ch/messages/$targetId", JSONObject().put("components", newRows))
+            val newRows = JSONArray()
+            val chunks = sortedOpts.chunked(25).take(5)
+            chunks.forEachIndexed { idx, chunk ->
+                val arr = JSONArray()
+                chunk.forEach { arr.put(it) }
+                val ph = if (chunks.size > 1) {
+                    "Select Cloud (${idx * 25 + 1}–${idx * 25 + chunk.size})..."
+                } else {
+                    "Select Cloud (${seenClouds.size} online)..."
+                }
+                val menu = JSONObject()
+                    .put("type", 3)
+                    .put("custom_id", "pilot_cloud:$mode:row$idx")
+                    .put("placeholder", ph)
+                    .put("options", arr)
+                newRows.put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
+            }
+
+            apiPatch("https://discord.com/api/v10/channels/$ch/messages/$targetId", JSONObject().put("components", newRows))
+        }
     }
 
     private fun findCanonicalEmbedMessage(ch: String, anchorMsgId: String, embedTitlePrefix: String): JSONObject? {
@@ -2709,9 +2627,7 @@ class DiscordBot(private val ctx: Context) {
         return runCatching {
             val arr = JSONArray(afterRaw)
             (0 until arr.length()).any { i ->
-                val m = arr.getJSONObject(i)
-                m.optJSONObject("author")?.optString("id") == botId &&
-                    !m.optString("content").startsWith("PILOT_HANDLER_BEAT::")
+                arr.getJSONObject(i).optJSONObject("author")?.optString("id") == botId
             }
         }.getOrDefault(false)
     }
@@ -2769,9 +2685,6 @@ class DiscordBot(private val ctx: Context) {
     }
 
     private fun sendHelp(ch: String, triggerMsgId: String) {
-        if (!isMainHandler) return
-        if (hasBotRepliedAfter(ch, triggerMsgId)) return
-
         val fields = listOf(
             Triple(
                 "👑 5-Key Host Pool (1 Key = 1 UGPhone)",
@@ -2797,13 +2710,24 @@ class DiscordBot(private val ctx: Context) {
             )
         )
 
-        sendEmbed(
+        val won = postSingleCoordinatorEmbed(
             ch,
+            triggerMsgId,
             "📖 Pilot Fleet Commands (${PilotCore.APP_VERSION})",
-            "Main Handler: **${PilotCore.getCloud(ctx)}** (auto-failover enabled):",
+            "All multi-phone menus, device dashboards, and alerts run cleanly in embeds:",
             COLOR_BLUE,
-            fields
+            null
         )
+        if (won) {
+            val canonical = findCanonicalEmbedMessage(ch, triggerMsgId, "📖 Pilot Fleet Commands")
+            val targetId = canonical?.optString("id").orEmpty()
+            if (targetId.isNotEmpty()) {
+                apiPatch(
+                    "https://discord.com/api/v10/channels/$ch/messages/$targetId",
+                    JSONObject().put("embeds", JSONArray().put(buildEmbed("📖 Pilot Fleet Commands (${PilotCore.APP_VERSION})", "All multi-phone menus, device dashboards, and alerts run cleanly in embeds:", COLOR_BLUE, fields)))
+                )
+            }
+        }
     }
 
     private fun openCreateConfigModal(id: String, token: String, targetCloud: String) {
@@ -3063,9 +2987,10 @@ class DiscordBot(private val ctx: Context) {
                 } else {
                     prev.copy(enabled = true, targetPlaceId = targetLink, privateServerLinks = "")
                 }
+                PilotCore.setRejoinArmedOnDisk(true)
                 Rejoiner.saveConfig(ctx, updated)
                 if (!Rejoiner.isRunning() && PilotCore.isRunning) Rejoiner.start(ctx)
-                if (targetCloud != "ALL" || isMainHandler) {
+                if (!targetCloud.equals("ALL", true) || myCloud.equals(PilotCore.getCloud(ctx), true)) {
                     replyEmbed(
                         id, token, 4,
                         "✅ Rejoiner Target Updated ($targetCloud)",
@@ -3264,67 +3189,70 @@ class DiscordBot(private val ctx: Context) {
                 return
             }
 
+            // Defer IMMEDIATELY (< 200ms) before running any SuShell commands
             deferInteraction(id, token, ephemeral = (devAction == "ss"))
 
-            when (devAction) {
-                "check_nousigi" -> {
-                    val rep = KeyAutomator.inspectNousigiKey(ctx)
-                    editDeferredEmbed(
-                        appId, token,
-                        "${rep.title} ($myCloud)",
-                        "${rep.summary}\n\n${rep.details}",
-                        if (rep.isHealthy) COLOR_GREEN else COLOR_AMBER
-                    )
-                }
-                "check_delta" -> {
-                    val rep = KeyAutomator.inspectDeltaKey(ctx)
-                    editDeferredEmbed(
-                        appId, token,
-                        "${rep.title} ($myCloud)",
-                        "${rep.summary}\n\n${rep.details}",
-                        if (rep.isHealthy) COLOR_GREEN else COLOR_AMBER
-                    )
-                }
-                "nousigi_cfg" -> {
-                    val list = PilotCore.scanRbx(ctx).filter { it.user != "Empty" }
-                    if (list.isEmpty()) {
-                        editDeferredEmbed(appId, token, "🎛️ Nousigi Config ($myCloud)", "No accounts found on **$myCloud**.", COLOR_AMBER)
-                    } else if (list.size == 1) {
-                        val (embed, rowsComp) = buildNousigiEditorPayload(myCloud, list[0].user)
-                        val body = JSONObject().put("content", "").put("embeds", JSONArray().put(embed)).put("components", rowsComp)
-                        apiPatchNoAuth("https://discord.com/api/v10/webhooks/$appId/$token/messages/@original", body)
-                    } else {
-                        val opts = JSONArray()
-                        list.take(25).forEach { a ->
-                            opts.put(JSONObject().put("label", "${a.user} [${a.status}]").put("value", a.user))
-                        }
-                        val menu = JSONObject().put("type", 3).put("custom_id", "pilot_ns_acc:pick:$myCloud")
-                            .put("placeholder", "Select account on $myCloud...").put("options", opts)
-                        val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-                        editDeferredEmbed(appId, token, "🎛️ Select Account ($myCloud)", "Choose an account to configure its Nousigi JSON:", COLOR_PURPLE, components = row)
+            ioExec.execute {
+                when (devAction) {
+                    "check_nousigi" -> {
+                        val rep = KeyAutomator.inspectNousigiKey(ctx)
+                        editDeferredEmbed(
+                            appId, token,
+                            "${rep.title} ($myCloud)",
+                            "${rep.summary}\n\n${rep.details}",
+                            if (rep.isHealthy) COLOR_GREEN else COLOR_AMBER
+                        )
                     }
-                }
-                "rejoin_all" -> {
-                    editDeferredEmbed(appId, token, "🔁 Rejoin All Queued ($myCloud)", "Restarting active logged-in clones only (skipping Empty/Logged Out)...", COLOR_BLUE)
-                    Rejoiner.killAllAndStaggeredRejoin(ctx, "!scan Rejoin All button")
-                }
-                "kill_all" -> {
-                    val list = Rejoiner.discoverClones()
-                    list.forEach { SuShell.exec("am force-stop ${it.pkg}") }
-                    editDeferredEmbed(appId, token, "🛑 Force-Stopped Clones ($myCloud)", "Stopped **${list.size}** Roblox clone(s).", COLOR_RED)
-                }
-                "arrange" -> {
-                    val n = PilotCore.arrange2x2(ctx)
-                    editDeferredEmbed(appId, token, "🪟 Arranged 2×2 Grid ($myCloud)", "Snapped **$n** logged-in clone(s) into 2×2 freeform windows.", COLOR_GREEN)
-                }
-                "ss" -> {
-                    editDeferredEmbed(appId, token, "📸 Capturing Screenshot ($myCloud)", "Uploading full device screen...", COLOR_BLUE)
-                    if (ch.isNotEmpty()) captureAndSendAll(ch)
-                }
-                "reboot" -> {
-                    editDeferredEmbed(appId, token, "🔄 Rebooting Device ($myCloud)", "Rebooting UGPhone now...", COLOR_RED)
-                    Thread.sleep(1200)
-                    SuShell.exec("reboot")
+                    "check_delta" -> {
+                        val rep = KeyAutomator.inspectDeltaKey(ctx)
+                        editDeferredEmbed(
+                            appId, token,
+                            "${rep.title} ($myCloud)",
+                            "${rep.summary}\n\n${rep.details}",
+                            if (rep.isHealthy) COLOR_GREEN else COLOR_AMBER
+                        )
+                    }
+                    "nousigi_cfg" -> {
+                        val list = PilotCore.scanRbx(ctx).filter { it.user != "Empty" }
+                        if (list.isEmpty()) {
+                            editDeferredEmbed(appId, token, "🎛️ Nousigi Config ($myCloud)", "No accounts found on **$myCloud**.", COLOR_AMBER)
+                        } else if (list.size == 1) {
+                            val (embed, rowsComp) = buildNousigiEditorPayload(myCloud, list[0].user)
+                            val body = JSONObject().put("content", "").put("embeds", JSONArray().put(embed)).put("components", rowsComp)
+                            apiPatchNoAuth("https://discord.com/api/v10/webhooks/$appId/$token/messages/@original", body)
+                        } else {
+                            val opts = JSONArray()
+                            list.take(25).forEach { a ->
+                                opts.put(JSONObject().put("label", "${a.user} [${a.status}]").put("value", a.user))
+                            }
+                            val menu = JSONObject().put("type", 3).put("custom_id", "pilot_ns_acc:pick:$myCloud")
+                                .put("placeholder", "Select account on $myCloud...").put("options", opts)
+                            val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
+                            editDeferredEmbed(appId, token, "🎛️ Select Account ($myCloud)", "Choose an account to configure its Nousigi JSON:", COLOR_PURPLE, components = row)
+                        }
+                    }
+                    "rejoin_all" -> {
+                        editDeferredEmbed(appId, token, "🔁 Rejoin All Queued ($myCloud)", "Restarting active logged-in clones only (skipping Empty/Logged Out)...", COLOR_BLUE)
+                        Rejoiner.killAllAndStaggeredRejoin(ctx, "!scan Rejoin All button")
+                    }
+                    "kill_all" -> {
+                        val list = Rejoiner.discoverClones()
+                        list.forEach { SuShell.exec("am force-stop ${it.pkg}") }
+                        editDeferredEmbed(appId, token, "🛑 Force-Stopped Clones ($myCloud)", "Stopped **${list.size}** Roblox clone(s).", COLOR_RED)
+                    }
+                    "arrange" -> {
+                        val n = PilotCore.arrange2x2(ctx)
+                        editDeferredEmbed(appId, token, "🪟 Arranged 2×2 Grid ($myCloud)", "Snapped **$n** logged-in clone(s) into 2×2 freeform windows.", COLOR_GREEN)
+                    }
+                    "ss" -> {
+                        editDeferredEmbed(appId, token, "📸 Capturing Screenshot ($myCloud)", "Uploading full device screen...", COLOR_BLUE)
+                        if (ch.isNotEmpty()) captureAndSendAll(ch)
+                    }
+                    "reboot" -> {
+                        editDeferredEmbed(appId, token, "🔄 Rebooting Device ($myCloud)", "Rebooting UGPhone now...", COLOR_RED)
+                        Thread.sleep(1200)
+                        SuShell.exec("reboot")
+                    }
                 }
             }
             return
@@ -3404,51 +3332,66 @@ class DiscordBot(private val ctx: Context) {
             }
 
             if (mode == "scan_device") {
+                // Acknowledge Discord within < 200ms FIRST so it never times out while SuShell collects specs
                 deferInteraction(id, token, ephemeral = false)
-                val (embed, buttons) = buildDeviceScanDashboard(myCloud)
-                val body = JSONObject()
-                    .put("content", "")
-                    .put("embeds", JSONArray().put(embed))
-                    .put("components", buttons)
-                apiPatchNoAuth("https://discord.com/api/v10/webhooks/$appId/$token/messages/@original", body)
+                ioExec.execute {
+                    val (embed, buttons) = buildDeviceScanDashboard(myCloud)
+                    val body = JSONObject()
+                        .put("content", "")
+                        .put("embeds", JSONArray().put(embed))
+                        .put("components", buttons)
+                    apiPatchNoAuth("https://discord.com/api/v10/webhooks/$appId/$token/messages/@original", body)
+                }
                 return
             }
 
             if (mode == "nousigi_pick") {
-                val list = PilotCore.scanRbx(ctx).filter { it.user != "Empty" }
-                if (list.isEmpty()) {
-                    replyEmbed(id, token, 4, "🎛️ $myCloud", "No accounts found on **$myCloud**.", COLOR_AMBER)
-                    return
+                deferInteraction(id, token, ephemeral = false)
+                ioExec.execute {
+                    val list = PilotCore.scanRbx(ctx).filter { it.user != "Empty" }
+                    if (list.isEmpty()) {
+                        editDeferredEmbed(appId, token, "🎛️ $myCloud", "No accounts found on **$myCloud**.", COLOR_AMBER)
+                        return@execute
+                    }
+                    val opts = JSONArray()
+                    list.take(25).forEach { a ->
+                        opts.put(JSONObject().put("label", "${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})").put("value", a.user))
+                    }
+                    val menu = JSONObject().put("type", 3).put("custom_id", "pilot_ns_acc:pick:$myCloud")
+                        .put("placeholder", "Select account on $myCloud...").put("options", opts)
+                    val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
+                    editDeferredEmbed(appId, token, "🎛️ Select Account ($myCloud)", PilotCore.fmtAll(list), COLOR_PURPLE, components = row)
                 }
-                val opts = JSONArray()
-                list.take(25).forEach { a ->
-                    opts.put(JSONObject().put("label", "${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})").put("value", a.user))
-                }
-                val menu = JSONObject().put("type", 3).put("custom_id", "pilot_ns_acc:pick:$myCloud")
-                    .put("placeholder", "Select account on $myCloud...").put("options", opts)
-                val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-                replyEmbed(id, token, 4, "🎛️ Select Account ($myCloud)", PilotCore.fmtAll(list), COLOR_PURPLE, components = row, ephemeral = false)
                 return
             }
 
             if (mode == "ar") {
-                if (isAll && !isMainHandler) return
+                if (isAll) {
+                    runCatching { Thread.sleep(cloudJitterMs()) }
+                    if (hasBotRepliedAfter(ch, msgId)) return
+                }
                 sendRejoinerPanelReply(id, token, if (isAll) "ALL" else myCloud)
                 return
             }
 
             if (mode == "arrange") {
-                val n = PilotCore.arrange2x2(ctx)
-                if (!isAll) replyEmbed(id, token, 4, "🪟 Arranged 2×2 ($myCloud)", "Snapped **$n** logged-in clones into 2×2 grid.", COLOR_GREEN)
-                else sendEmbed(ch, "🪟 Arranged 2×2 ($myCloud)", "Snapped **$n** logged-in clones into 2×2 grid.", COLOR_GREEN)
+                if (!isAll) deferInteraction(id, token, ephemeral = true)
+                ioExec.execute {
+                    val n = PilotCore.arrange2x2(ctx)
+                    if (!isAll) editDeferredEmbed(appId, token, "🪟 Arranged 2×2 ($myCloud)", "Snapped **$n** logged-in clones into 2×2 grid.", COLOR_GREEN)
+                    else sendEmbed(ch, "🪟 Arranged 2×2 ($myCloud)", "Snapped **$n** logged-in clones into 2×2 grid.", COLOR_GREEN)
+                }
                 return
             }
 
             if (mode == "killall") {
-                val list = Rejoiner.discoverClones()
-                list.forEach { SuShell.exec("am force-stop ${it.pkg}") }
-                if (!isAll) replyEmbed(id, token, 4, "🛑 Force-Stopped ($myCloud)", "Stopped **${list.size}** clones.", COLOR_RED)
-                else sendEmbed(ch, "🛑 Force-Stopped ($myCloud)", "Stopped **${list.size}** clones.", COLOR_RED)
+                if (!isAll) deferInteraction(id, token, ephemeral = true)
+                ioExec.execute {
+                    val list = Rejoiner.discoverClones()
+                    list.forEach { SuShell.exec("am force-stop ${it.pkg}") }
+                    if (!isAll) editDeferredEmbed(appId, token, "🛑 Force-Stopped ($myCloud)", "Stopped **${list.size}** clones.", COLOR_RED)
+                    else sendEmbed(ch, "🛑 Force-Stopped ($myCloud)", "Stopped **${list.size}** clones.", COLOR_RED)
+                }
                 return
             }
 
@@ -3471,7 +3414,6 @@ class DiscordBot(private val ctx: Context) {
                 val newName = mode.removePrefix("r:").trim()
                 PilotCore.setCloudName(ctx, newName)
                 PilotCore.log("[RENAME] $myCloud -> $newName")
-                PilotCore.onHandlerIdentityChanged?.invoke()
                 replyEmbed(id, token, 4, "✅ Cloud Renamed", "Renamed **$myCloud** to **$newName**.", COLOR_GREEN)
                 return
             }
@@ -3489,77 +3431,83 @@ class DiscordBot(private val ctx: Context) {
                 val srcPkg = srcParts[1]
                 val srcUser = srcParts[2]
 
-                val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
-                val opts = JSONArray()
-                list.forEachIndexed { i, a ->
-                    if (!(myCloud.equals(srcCloud, ignoreCase = true) && a.pkg == srcPkg)) {
-                        opts.put(
-                            JSONObject()
-                                .put("label", "[${i + 1}] ${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})".take(100))
-                                .put("value", a.pkg.take(100))
-                                .put("description", "Move $srcUser into this slot on $myCloud".take(100))
-                        )
+                deferInteraction(id, token, ephemeral = true)
+                ioExec.execute {
+                    val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
+                    val opts = JSONArray()
+                    list.forEachIndexed { i, a ->
+                        if (!(myCloud.equals(srcCloud, ignoreCase = true) && a.pkg == srcPkg)) {
+                            opts.put(
+                                JSONObject()
+                                    .put("label", "[${i + 1}] ${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})".take(100))
+                                    .put("value", a.pkg.take(100))
+                                    .put("description", "Move $srcUser into this slot on $myCloud".take(100))
+                            )
+                        }
                     }
+                    if (opts.length() == 0) {
+                        editDeferredEmbed(appId, token, "⚠️ No Slots Available", "No destination slots available on **$myCloud**.", COLOR_AMBER)
+                        return@execute
+                    }
+                    val menu = JSONObject()
+                        .put("type", 3)
+                        .put("custom_id", "pilot_cs3:$srcCloud|$srcPkg|$srcUser:$myCloud")
+                        .put("placeholder", "Pick destination slot on $myCloud...")
+                        .put("options", opts)
+                    val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
+                    editDeferredEmbed(
+                        appId, token,
+                        "📦 Select Destination Slot ($myCloud)",
+                        "Moving **$srcUser** from **$srcCloud**:\n${PilotCore.fmtAll(list)}",
+                        COLOR_BLUE, components = row
+                    )
                 }
-                if (opts.length() == 0) {
-                    replyEmbed(id, token, 4, "⚠️ No Slots Available", "No destination slots available on **$myCloud**.", COLOR_AMBER)
-                    return
-                }
-                val menu = JSONObject()
-                    .put("type", 3)
-                    .put("custom_id", "pilot_cs3:$srcCloud|$srcPkg|$srcUser:$myCloud")
-                    .put("placeholder", "Pick destination slot on $myCloud...")
-                    .put("options", opts)
-                val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-                replyEmbed(
-                    id, token, 4,
-                    "📦 Select Destination Slot ($myCloud)",
-                    "Moving **$srcUser** from **$srcCloud**:\n${PilotCore.fmtAll(list)}",
-                    COLOR_BLUE, components = row
-                )
                 return
             }
 
-            val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
-            if (list.isEmpty()) {
-                replyEmbed(id, token, 4, "📱 $myCloud", "No Roblox instances found.", COLOR_AMBER)
-                return
-            }
+            deferInteraction(id, token, ephemeral = true)
+            ioExec.execute {
+                val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
+                if (list.isEmpty()) {
+                    editDeferredEmbed(appId, token, "📱 $myCloud", "No Roblox instances found.", COLOR_AMBER)
+                    return@execute
+                }
 
-            if (mode == "login") {
-                val opts = JSONArray()
-                list.take(25).forEachIndexed { idx, a ->
-                    opts.put(JSONObject()
-                        .put("label", "[${idx + 1}] ${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})".take(100))
-                        .put("value", a.pkg.take(100))
-                        .put("description", "Login Roblox account into ${a.pkg}".take(100)))
+                if (mode == "login") {
+                    val opts = JSONArray()
+                    list.take(25).forEachIndexed { idx, a ->
+                        opts.put(JSONObject()
+                            .put("label", "[${idx + 1}] ${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})".take(100))
+                            .put("value", a.pkg.take(100))
+                            .put("description", "Login Roblox account into ${a.pkg}".take(100)))
+                    }
+                    val menu = JSONObject().put("type", 3).put("custom_id", "pilot_login_slot:go:$myCloud")
+                        .put("placeholder", "Select Roblox slot on $myCloud...").put("options", opts)
+                    val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
+                    editDeferredEmbed(appId, token, "🔐 Select Slot ($myCloud)", PilotCore.fmtAll(list), COLOR_BLUE, components = row)
+                } else if (mode == "cs1") {
+                    val activeList = list.filter { it.user != "Empty" }
+                    if (activeList.isEmpty()) {
+                        editDeferredEmbed(appId, token, "📱 $myCloud", "No accounts available to move.", COLOR_AMBER)
+                        return@execute
+                    }
+                    val opts = JSONArray()
+                    activeList.take(25).forEach { a ->
+                        opts.put(JSONObject().put("label", "${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})".take(100)).put("value", "${a.pkg}|${a.user}".take(100)))
+                    }
+                    val menu = JSONObject().put("type", 3).put("custom_id", "pilot_cs2:move:$myCloud")
+                        .put("placeholder", "Select account to move from $myCloud...").put("options", opts)
+                    val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
+                    editDeferredEmbed(appId, token, "📦 Select Account to Move ($myCloud)", PilotCore.fmtAll(list), COLOR_BLUE, components = row)
+                } else {
+                    val opts = JSONArray().put(JSONObject().put("label", if (mode == "d") "DELETE ALL DATA & HISTORY" else "LOGOUT ALL ON THIS CLOUD").put("value", "ALL"))
+                    list.take(24).forEach { a -> opts.put(JSONObject().put("label", "${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})".take(100)).put("value", a.pkg.take(100))) }
+                    val menu = JSONObject().put("type", 3).put("custom_id", "pilot_acc:$mode:$myCloud")
+                        .put("placeholder", "Select account on $myCloud...").put("options", opts)
+                    val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
+                    val label = if (mode == "d") "Select account to **DELETE** (revokes token + wipes vault + user JSONs + history):" else "Select account to **LOGOUT** (revokes token + wipes vault):"
+                    editDeferredEmbed(appId, token, if (mode == "d") "🗑️ Delete Slot ($myCloud)" else "🚪 Logout Slot ($myCloud)", "$label\n${PilotCore.fmtAll(list)}", COLOR_AMBER, components = row)
                 }
-                val menu = JSONObject().put("type", 3).put("custom_id", "pilot_login_slot:go:$myCloud")
-                    .put("placeholder", "Select Roblox slot on $myCloud...").put("options", opts)
-                val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-                replyEmbed(id, token, 4, "🔐 Select Slot ($myCloud)", PilotCore.fmtAll(list), COLOR_BLUE, components = row)
-            } else if (mode == "cs1") {
-                val activeList = list.filter { it.user != "Empty" }
-                if (activeList.isEmpty()) {
-                    replyEmbed(id, token, 4, "📱 $myCloud", "No accounts available to move.", COLOR_AMBER)
-                    return
-                }
-                val opts = JSONArray()
-                activeList.take(25).forEach { a ->
-                    opts.put(JSONObject().put("label", "${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})".take(100)).put("value", "${a.pkg}|${a.user}".take(100)))
-                }
-                val menu = JSONObject().put("type", 3).put("custom_id", "pilot_cs2:move:$myCloud")
-                    .put("placeholder", "Select account to move from $myCloud...").put("options", opts)
-                val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-                replyEmbed(id, token, 4, "📦 Select Account to Move ($myCloud)", PilotCore.fmtAll(list), COLOR_BLUE, components = row)
-            } else {
-                val opts = JSONArray().put(JSONObject().put("label", if (mode == "d") "DELETE ALL DATA & HISTORY" else "LOGOUT ALL ON THIS CLOUD").put("value", "ALL"))
-                list.take(24).forEach { a -> opts.put(JSONObject().put("label", "${a.user} [${a.status}] (${a.pkg.removePrefix("com.roblox.")})".take(100)).put("value", a.pkg.take(100))) }
-                val menu = JSONObject().put("type", 3).put("custom_id", "pilot_acc:$mode:$myCloud")
-                    .put("placeholder", "Select account on $myCloud...").put("options", opts)
-                val row = JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(menu)))
-                val label = if (mode == "d") "Select account to **DELETE** (revokes token + wipes vault + user JSONs + history):" else "Select account to **LOGOUT** (revokes token + wipes vault):"
-                replyEmbed(id, token, 4, if (mode == "d") "🗑️ Delete Slot ($myCloud)" else "🚪 Logout Slot ($myCloud)", "$label\n${PilotCore.fmtAll(list)}", COLOR_AMBER, components = row)
             }
             return
         }
@@ -3620,6 +3568,7 @@ class DiscordBot(private val ctx: Context) {
             when (sel) {
                 "TOGGLE_RJ" -> {
                     val nextEnabled = !cfg.enabled
+                    PilotCore.setRejoinArmedOnDisk(nextEnabled)
                     Rejoiner.saveConfig(ctx, cfg.copy(enabled = nextEnabled))
                     if (nextEnabled && PilotCore.isRunning) Rejoiner.start(ctx) else Rejoiner.stop()
                 }
@@ -3629,7 +3578,7 @@ class DiscordBot(private val ctx: Context) {
                 "RUN_DELTA" -> KeyAutomator.startDeltaRenewal(ctx)
                 "REJOIN_ALL" -> ioExec.execute { Rejoiner.killAllAndStaggeredRejoin(ctx, "Discord panel") }
                 "ON_LINK" -> {
-                    if (!isAllTarget || isMainHandler) {
+                    if (!isAllTarget || myCloud.equals(PilotCore.getCloud(ctx), true)) {
                         val fTarget = JSONObject()
                             .put("type", 4).put("custom_id", "target")
                             .put("label", "Place ID or Private Server URL")
@@ -3646,15 +3595,16 @@ class DiscordBot(private val ctx: Context) {
                 }
                 else -> if (sel.startsWith("GAME:")) {
                     val pid = sel.removePrefix("GAME:")
+                    PilotCore.setRejoinArmedOnDisk(true)
                     Rejoiner.saveConfig(ctx, cfg.copy(enabled = true, targetPlaceId = pid, privateServerLinks = ""))
                     if (!Rejoiner.isRunning() && PilotCore.isRunning) Rejoiner.start(ctx)
                 }
             }
-            if (!isAllTarget || isMainHandler) {
+            if (!isAllTarget) {
                 replyEmbed(
                     id, token, 7,
                     "✅ Rejoiner Setting Updated",
-                    if (!isAllTarget) "Applied **$sel** on **$myCloud**." else "Applied **$sel** across **ALL ONLINE CLOUDS**.",
+                    "Applied **$sel** on **$myCloud**.",
                     COLOR_GREEN, components = JSONArray()
                 )
             }
@@ -3864,13 +3814,17 @@ class PilotService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pilot::Lock").apply { acquire() }
 
         bot = DiscordBot(this).apply { start() }
-        if (Rejoiner.loadConfig(this).enabled) {
+
+        // Resume Auto-Rejoiner automatically if it was active before restart/update
+        val cfg = Rejoiner.loadConfig(this)
+        val shouldStartRejoin = cfg.enabled || PilotCore.isRejoinArmedOnDisk()
+        if (shouldStartRejoin) {
+            if (!cfg.enabled) Rejoiner.saveConfig(this, cfg.copy(enabled = true))
             Rejoiner.start(this)
         } else {
             PilotCore.log("[CORE] Discord bot connected — Auto-Rejoiner is OFF")
         }
 
-        // Continuous 2-second service heartbeat so external root guardian detects crashes/ANRs immediately
         syncExec.scheduleAtFixedRate({
             PilotCore.touchHeartbeat()
         }, 1, 2, TimeUnit.SECONDS)
