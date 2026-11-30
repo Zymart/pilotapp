@@ -207,6 +207,7 @@ object AppUpdater {
                     fi
                     sleep 1
                     am start-foreground-service -n com.pilot.bot/.PilotService || am startservice -n com.pilot.bot/.PilotService
+                    am start -n com.pilot.bot/.MainActivity >/dev/null 2>&1
                 """.trimIndent()
                 val localSh = File(c.cacheDir, "pilot_do_install.sh")
                 localSh.writeText(swapScript)
@@ -260,6 +261,7 @@ object PilotCore {
     private const val KEY_POOL_PATH = "/sdcard/pilot_keypool.json"
     private const val GUARDIAN_SCRIPT = "/data/local/tmp/pilot_guardian.sh"
     private const val GUARDIAN_STOP_FLAG = "/data/local/tmp/pilot_guardian.stop"
+    private const val HEARTBEAT_FILE = "/data/local/tmp/pilot_heartbeat.ts"
 
     var logs = "Engine $APP_VERSION initialized.\n"
     var onLog: (() -> Unit)? = null
@@ -311,8 +313,18 @@ object PilotCore {
     fun shouldAutoStart(c: Context): Boolean =
         prefs(c).getBoolean("bot_should_autostart", true)
 
+    /** Touches the heartbeat timestamp file so the external root guardian knows Pilot is alive and responsive. */
+    fun touchHeartbeat() {
+        runCatching {
+            File(HEARTBEAT_FILE).writeText((System.currentTimeMillis() / 1000L).toString())
+        }.onFailure {
+            SuShell.exec("date +%s > '$HEARTBEAT_FILE' 2>/dev/null")
+        }
+    }
+
     fun startService(c: Context) {
         val app = c.applicationContext
+        touchHeartbeat()
         val svc = Intent(app, PilotService::class.java)
         runCatching {
             if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(svc) else app.startService(svc)
@@ -329,17 +341,44 @@ object PilotCore {
         log("[CORE] Discord bot service stopped")
     }
 
+    /**
+     * Detached Immortal Root Watchdog:
+     * - Escapes app cgroups so Android LMK never kills it when com.pilot.bot crashes.
+     * - Monitors BOTH process death (pidof) AND main-thread freeze (heartbeat > 12s stale).
+     * - Automatically force-stops frozen instances, restarts PilotService, AND reopens MainActivity.
+     */
     fun startRootGuardian(c: Context) {
         val myPid = android.os.Process.myPid()
+        touchHeartbeat()
         val guardSh = """
             #!/system/bin/sh
+            trap '' HUP PIPE INT TERM
+            echo ${'$'}$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+            echo ${'$'}$ > /dev/cpuset/background/tasks 2>/dev/null
+            echo -900 > /proc/${'$'}$/oom_score_adj 2>/dev/null
             rm -f '$GUARDIAN_STOP_FLAG'
+
             while [ ! -f '$GUARDIAN_STOP_FLAG' ]; do
-              sleep 8
+              sleep 4
               [ -f '$GUARDIAN_STOP_FLAG' ] && exit 0
+
               pid=${'$'}(pidof com.pilot.bot)
+              now=${'$'}(date +%s)
+              hb=${'$'}(cat '$HEARTBEAT_FILE' 2>/dev/null | tr -dc '0-9')
+              [ -z "${'$'}hb" ] && hb=${'$'}now
+              diff=${'$'}((now - hb))
+
               if [ -z "${'$'}pid" ]; then
+                date +%s > '$HEARTBEAT_FILE'
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
+                am start -n com.pilot.bot/.MainActivity --activity-reorder-to-front >/dev/null 2>&1
+              elif [ "${'$'}diff" -gt 14 ]; then
+                # App froze / ANR — force-kill frozen process and reopen immediately
+                am force-stop com.pilot.bot >/dev/null 2>&1
+                sleep 1
+                date +%s > '$HEARTBEAT_FILE'
+                am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
+                am start -n com.pilot.bot/.MainActivity --activity-reorder-to-front >/dev/null 2>&1
               else
                 echo -800 > /proc/${'$'}pid/oom_score_adj 2>/dev/null
               fi
@@ -353,8 +392,13 @@ object PilotCore {
             "cp '${local.absolutePath}' '$GUARDIAN_SCRIPT' && chmod 755 '$GUARDIAN_SCRIPT'"
         )
         local.delete()
-        runCatching {
-            ProcessBuilder("su", "-c", "nohup sh '$GUARDIAN_SCRIPT' </dev/null >/dev/null 2>&1 &").start()
+
+        // Only spawn guardian if not already running
+        val existing = SuShell.exec("pgrep -f pilot_guardian.sh 2>/dev/null").trim()
+        if (existing.isEmpty()) {
+            runCatching {
+                ProcessBuilder("su", "-c", "setsid sh '$GUARDIAN_SCRIPT' </dev/null >/dev/null 2>&1 &").start()
+            }
         }
     }
 
@@ -1243,7 +1287,6 @@ class DiscordBot(private val ctx: Context) {
     @Volatile private var alive = true
     @Volatile private var activeChannelId: String = ""
 
-    // First-Connected Handler Election + Automatic Failover
     private var connectedAtMs = System.currentTimeMillis()
     private val myHandlerId: String
         get() = "$connectedAtMs:${PilotCore.getCloud(ctx)}"
@@ -3800,6 +3843,7 @@ class PilotService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        PilotCore.touchHeartbeat()
         PilotCore.enableSystemAdBlocker()
         PilotCore.tryAutoSeedFromDisk(this)
         PilotCore.startRootGuardian(this)
@@ -3825,6 +3869,11 @@ class PilotService : Service() {
         } else {
             PilotCore.log("[CORE] Discord bot connected — Auto-Rejoiner is OFF")
         }
+
+        // Continuous 2-second service heartbeat so external root guardian detects crashes/ANRs immediately
+        syncExec.scheduleAtFixedRate({
+            PilotCore.touchHeartbeat()
+        }, 1, 2, TimeUnit.SECONDS)
 
         var last: List<AccInfo>? = null
         syncExec.scheduleAtFixedRate({

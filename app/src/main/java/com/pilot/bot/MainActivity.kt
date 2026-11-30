@@ -164,6 +164,7 @@ class MainActivity : Activity() {
 
     private val refreshTick = object : Runnable {
         override fun run() {
+            PilotCore.touchHeartbeat()
             syncPowerButton()
             refreshTelemetry()
             uiHandler.postDelayed(this, 1200L)
@@ -176,6 +177,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         runCatching { window.decorView.setLayerType(View.LAYER_TYPE_SOFTWARE, null) }
 
+        PilotCore.touchHeartbeat()
         PilotCore.tryAutoSeedFromDisk(this)
         cachedRjEnabled = Rejoiner.loadConfig(this).enabled
         buildHud()
@@ -231,6 +233,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         pausedAtMs = 0L
+        PilotCore.touchHeartbeat()
         KeyAutomator.setAppForeground(true)
         cachedRjEnabled = Rejoiner.loadConfig(this).enabled
         ensureBotAutoConnected(requestOverlay = false)
@@ -295,7 +298,6 @@ class MainActivity : Activity() {
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
 
-        // --- 1. STANDARD FLEET / CONFIG / CONSOLE HUD ---
         normalHudContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -362,7 +364,6 @@ class MainActivity : Activity() {
         frame.addView(consolePane)
         normalHudContainer.addView(frame)
 
-        // --- 2. PITCH-BLACK AUTO-REJOINER CONSOLE MODE ---
         blackConsoleContainer = buildBlackRejoinerConsoleView()
 
         rootLayout.addView(normalHudContainer)
@@ -381,7 +382,6 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
-        // 1. Top Stop Button
         stopAutoRejoinBigBtn = Button(this).apply {
             text = "■  STOP AUTO-REJOINER (STOP ALL)"
             textSize = 12.5f
@@ -410,7 +410,6 @@ class MainActivity : Activity() {
         }
         wrap.addView(stopAutoRejoinBigBtn)
 
-        // 2. Pause / Resume Button directly below Stop Button
         pauseAutoRejoinBigBtn = Button(this).apply {
             text = "⏸  PAUSE AUTO-REJOINER"
             textSize = 12f
@@ -919,7 +918,7 @@ class MainActivity : Activity() {
             statusPill.setTextColor(Color.parseColor("#4ADE80"))
             statusPill.background = cardBg("#052E16", "#166534")
         } else if (hasToken) {
-            statusPill.text = "⏳ CONNECTING BOT..."
+            statusPill.text = "⏳ STARTING BOT..."
             statusPill.setTextColor(Color.parseColor("#38BDF8"))
             statusPill.background = cardBg("#0C4A6E", "#0284C7")
         } else {
@@ -931,14 +930,14 @@ class MainActivity : Activity() {
         val rjRunning = Rejoiner.isRunning()
         val rjPaused = Rejoiner.isPaused()
         val rjArmed = rjRunning || cachedRjEnabled
-        if (!botOnline) {
+        if (!hasToken) {
             rejoinPowerBtn.text = "🔒 AUTO-REJOIN (NEEDS BOT TOKEN)"
             rejoinPowerBtn.background = cardBg("#1E293B", "#475569")
         } else if (rjRunning) {
             rejoinPowerBtn.text = if (rjPaused) "⏸ AUTO-REJOINER PAUSED" else "■ STOP AUTO-REJOINER"
             rejoinPowerBtn.background = cardBg("#B45309", "#FBBF24")
         } else if (rjArmed) {
-            rejoinPowerBtn.text = "⏳ AUTO-REJOIN ARMED"
+            rejoinPowerBtn.text = "⏳ AUTO-REJOIN STARTING..."
             rejoinPowerBtn.background = cardBg("#0369A1", "#38BDF8")
         } else {
             rejoinPowerBtn.text = "▶ START AUTO-REJOINER"
@@ -1009,7 +1008,6 @@ class MainActivity : Activity() {
             }
         }
 
-        // Update Pitch-Black Rejoiner Console UI when active
         if (Rejoiner.isRunning()) {
             val pauseSuffix = if (Rejoiner.isPaused()) " • PAUSED" else ""
             blackHeaderStatsTv.text = "$activeCount/${slots.size} ONLINE • RAM ${ramPctVal.toInt()}%$pauseSuffix"
@@ -1112,7 +1110,6 @@ class MainActivity : Activity() {
             return
         }
 
-        // Standard Fleet Tab Slot Matrix
         val newMatrixSig = slots.joinToString("|") { s ->
             val pingBucket = if (s.lastPingMs > 0L) ((now - s.lastPingMs) / 3000L).toString() else "n"
             "${s.pkg}:${s.username}:${s.status}:${s.gameState}:${s.fps}:${s.pingMs}:${s.memMb}:$pingBucket"
