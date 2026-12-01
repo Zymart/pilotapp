@@ -49,9 +49,8 @@ data class KeyInspectReport(
  * Single-WebView Sequential Key Automator & Live Clipboard Detector:
  * - Zero background WebViews (eliminates dual-Chromium lag).
  * - Executes LootLabs tasks strictly ONE BY ONE in top-to-bottom order:
- *   clicks Task 1 -> waits until its checkmark appears (never re-clicking while spinning) ->
- *   moves to Task 2 -> Task 3 -> Task 4 ('CONFIRM YOU ARE HUMAN' + Turnstile checkbox + Continue) ->
- *   clicks 'CLAIM REWARD'.
+ *   clicks Task 1 -> waits until its checkmark appears -> moves to Task 2 -> Task 3 ->
+ *   Task 4 ('CONFIRM YOU ARE HUMAN' + Turnstile checkbox + Continue) -> 'CLAIM REWARD'.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
@@ -454,7 +453,11 @@ object KeyAutomator {
         return resultStr
     }
 
-    private fun tapWebViewCssPoint(cssX: Float, cssY: Float) {
+    /**
+     * Taps a normalized [0.0..1.0] viewport point inside Pilot's WebView overlay.
+     * Immune to DPI / useWideViewPort / WebView.scale mismatches.
+     */
+    private fun tapWebViewNormalizedPoint(normX: Float, normY: Float) {
         val wv = activeWebView ?: return
         var screenX = -1
         var screenY = -1
@@ -463,10 +466,10 @@ object KeyAutomator {
             runCatching {
                 val loc = IntArray(2)
                 wv.getLocationOnScreen(loc)
-                @Suppress("DEPRECATION")
-                val scale = wv.scale.takeIf { it > 0f } ?: wv.resources.displayMetrics.density
-                screenX = loc[0] + (cssX * scale).toInt()
-                screenY = loc[1] + (cssY * scale).toInt()
+                val w = wv.width.coerceAtLeast(100)
+                val h = wv.height.coerceAtLeast(100)
+                screenX = loc[0] + (w * normX.coerceIn(0.02f, 0.98f)).toInt()
+                screenY = loc[1] + (h * normY.coerceIn(0.02f, 0.98f)).toInt()
             }
             latch.countDown()
         }
@@ -474,12 +477,6 @@ object KeyAutomator {
         if (screenX > 0 && screenY > 0) {
             SuShell.exec("input tap $screenX $screenY")
         }
-    }
-
-    private fun tapWebViewCssRect(cssLeft: Float, cssTop: Float, cssWidth: Float, cssHeight: Float) {
-        val cx = cssLeft + (cssWidth.coerceAtLeast(16f) / 2f)
-        val cy = cssTop + (cssHeight.coerceAtLeast(16f) / 2f)
-        tapWebViewCssPoint(cx, cy)
     }
 
     private fun decodeJsEvalResult(raw: String?): String {
@@ -929,7 +926,8 @@ object KeyAutomator {
     /**
      * Strict sequential LootLabs solver:
      * 1. Collects all task rows in top-to-bottom order (Task 1 -> Task 2 -> Task 3 -> Task 4).
-     * 2. Clicks Task 1 ONCE, then waits quietly until its checkmark appears (never re-clicking while spinning).
+     * 2. Taps Task 1 ONCE via normalized screen touch + DOM click, then waits quietly until its checkmark appears.
+     *    (If no timer/spinner starts within 10s because the page was still hydrating, re-taps once.)
      * 3. Moves to Task 2, waits until checked, then Task 3, then Task 4 ('CONFIRM YOU ARE HUMAN').
      * 4. When 'Complete the quick check below' opens, taps the Turnstile checkbox below it and clicks 'Continue'.
      * 5. Once all tasks are checked, clicks 'CLAIM REWARD'.
@@ -943,6 +941,9 @@ object KeyAutomator {
             (function() {
                 window.__pilotActiveTask = window.__pilotActiveTask || null;
                 window.__pilotLastTurnstileTap = window.__pilotLastTurnstileTap || 0;
+
+                const vw = window.innerWidth || document.documentElement.clientWidth || 1;
+                const vh = window.innerHeight || document.documentElement.clientHeight || 1;
 
                 const bodyText = (document.body ? document.body.innerText : '').toLowerCase();
                 const expiredPhrases = [
@@ -963,7 +964,6 @@ object KeyAutomator {
                 }
 
                 function fireClick(el) {
-                    el.scrollIntoView({ block: 'center' });
                     const opts = { bubbles: true, cancelable: true, view: window };
                     el.dispatchEvent(new PointerEvent('pointerdown', opts));
                     el.dispatchEvent(new MouseEvent('mousedown', opts));
@@ -984,7 +984,7 @@ object KeyAutomator {
                 const now = Date.now();
 
                 // 2. If 'Confirm you are human / Complete the quick check below' panel is open:
-                //    first click 'Continue' if enabled, otherwise tap the Cloudflare Turnstile checkbox below it.
+                //    click 'Continue' if enabled, otherwise tap the Turnstile checkbox below the subheading.
                 const subHeaders = Array.from(document.querySelectorAll('p, span, div, h2, h3'));
                 for (const el of subHeaders) {
                     const txt = (el.innerText || '').trim().toLowerCase();
@@ -1011,7 +1011,7 @@ object KeyAutomator {
                                 const centerX = updatedSub.left + (updatedSub.width * 0.50);
                                 const boxX = Math.max(updatedSub.left + 16, centerX - 124);
                                 const boxY = updatedSub.bottom + 38;
-                                return 'VERIFY_BOX:' + boxX.toFixed(1) + ',' + boxY.toFixed(1) + ',Turnstile Checkbox';
+                                return 'VERIFY_NORM:' + (boxX / vw).toFixed(4) + ',' + (boxY / vh).toFixed(4) + ',Turnstile Checkbox';
                             }
                             return 'WAIT_TASK:HUMAN CHECK:VERIFYING CLOUDFLARE';
                         }
@@ -1032,7 +1032,7 @@ object KeyAutomator {
                             const updated = ifr.getBoundingClientRect();
                             const boxX = updated.left + 26;
                             const boxY = updated.top + (updated.height * 0.50);
-                            return 'VERIFY_BOX:' + boxX.toFixed(1) + ',' + boxY.toFixed(1) + ',Turnstile Checkbox';
+                            return 'VERIFY_NORM:' + (boxX / vw).toFixed(4) + ',' + (boxY / vh).toFixed(4) + ',Turnstile Checkbox';
                         }
                         return 'WAIT_TASK:HUMAN CHECK:CLOUDFLARE';
                     }
@@ -1098,11 +1098,11 @@ object KeyAutomator {
                         svgHtml.includes('#16a34a') || svgHtml.includes('#4ade80') ||
                         svgHtml.includes('34, 197, 94') || svgHtml.includes('16, 185, 129');
 
-                    // Detect active spinning ring / countdown timer (exclude static '~180 sec' label)
+                    // Only count REAL running timers/spinners (never static <circle> inside unstarted arrow icons!)
                     const noEstLow = low.replace(/~\s*\d+\s*sec/g, '');
                     const hasCountdown = /\b\d+\s*s\b/.test(noEstLow) || /\b0:\d{2}\b/.test(noEstLow) ||
                         noEstLow.includes('checking') || noEstLow.includes('in progress');
-                    const hasRingSpinner = el.querySelector('circle, [class*="spin"], [class*="loader"], [aria-busy="true"]') !== null;
+                    const hasActiveSpinner = el.querySelector('[class*="animate-spin"], [class*="spinner"], [class*="loader"], [aria-busy="true"]') !== null;
 
                     tasks.push({
                         el,
@@ -1111,7 +1111,7 @@ object KeyAutomator {
                         top: r.top,
                         rect: r,
                         isChecked,
-                        isRunning: !isChecked && (hasCountdown || hasRingSpinner)
+                        isActivelySpinning: !isChecked && (hasCountdown || hasActiveSpinner)
                     });
                 }
 
@@ -1126,28 +1126,40 @@ object KeyAutomator {
                         continue;
                     }
 
-                    // If this task is currently spinning OR was already clicked within the last 210s, WAIT for its checkmark!
-                    const isLockedActive = window.__pilotActiveTask &&
-                        window.__pilotActiveTask.key === t.key &&
-                        (now - window.__pilotActiveTask.ts < 210000);
+                    const active = window.__pilotActiveTask;
+                    const isSameActive = active && active.key === t.key;
+                    const elapsedMs = isSameActive ? (now - active.ts) : 999999;
 
-                    if (t.isRunning || isLockedActive) {
-                        if (!window.__pilotActiveTask || window.__pilotActiveTask.key !== t.key) {
-                            window.__pilotActiveTask = { key: t.key, ts: now };
+                    // Wait quietly if it is actively spinning OR within 10s of our click OR locked within 210s while spinning
+                    if (t.isActivelySpinning || (isSameActive && elapsedMs < 10000)) {
+                        if (!isSameActive) {
+                            window.__pilotActiveTask = { key: t.key, ts: now, retries: 0 };
                         }
                         return 'WAIT_TASK:' + (i + 1) + '/' + tasks.length + ':' + t.shortTitle;
                     }
 
-                    // Otherwise, this is the next unstarted task in sequence — click it ONCE and wait!
+                    // If we clicked it >10s ago and NO timer/spinner started (e.g. page was still hydrating), allow 1 clean re-tap; otherwise keep waiting up to 210s
+                    if (isSameActive && elapsedMs < 210000 && (active.retries || 0) >= 1) {
+                        return 'WAIT_TASK:' + (i + 1) + '/' + tasks.length + ':' + t.shortTitle;
+                    }
+
                     if (!isUsable(t.el)) continue;
-                    window.__pilotActiveTask = { key: t.key, ts: now };
+
+                    const nextRetries = isSameActive ? ((active.retries || 0) + 1) : 0;
+                    window.__pilotActiveTask = { key: t.key, ts: now, retries: nextRetries };
+
+                    t.el.scrollIntoView({ block: 'center' });
+                    const freshRect = t.el.getBoundingClientRect();
+                    const cx = freshRect.left + (freshRect.width * 0.50);
+                    const cy = freshRect.top + (freshRect.height * 0.50);
+
                     const href = t.el.getAttribute('href') || (t.el.closest('a') ? t.el.closest('a').getAttribute('href') : '') || '';
                     if (href.startsWith('http') && !href.includes(location.hostname)) {
                         try { fetch(href, { mode: 'no-cors', credentials: 'omit' }).catch(() => {}); } catch (e) {}
                     }
                     fireClick(t.el);
-                    return 'TASK_TAP:' + Math.round(t.rect.left) + ',' + Math.round(t.rect.top) + ',' +
-                        Math.round(t.rect.width) + ',' + Math.round(t.rect.height) + ',' +
+
+                    return 'TASK_NORM:' + (cx / vw).toFixed(4) + ',' + (cy / vh).toFixed(4) + ',' +
                         '[' + (i + 1) + '/' + tasks.length + '] ' + t.shortTitle;
                 }
 
@@ -1180,28 +1192,26 @@ object KeyAutomator {
                         }
                     }
                 }
-                domRes.startsWith("VERIFY_BOX:") -> {
-                    val parts = domRes.removePrefix("VERIFY_BOX:").split(",", limit = 3)
+                domRes.startsWith("VERIFY_NORM:") -> {
+                    val parts = domRes.removePrefix("VERIFY_NORM:").split(",", limit = 3)
                     if (parts.size >= 2) {
-                        val x = parts[0].toFloatOrNull() ?: 0f
-                        val y = parts[1].toFloatOrNull() ?: 0f
+                        val nx = parts[0].toFloatOrNull() ?: 0.5f
+                        val ny = parts[1].toFloatOrNull() ?: 0.5f
                         val label = parts.getOrNull(2).orEmpty().uppercase().take(20)
                         updateBanner("🛡️ TAP CHECKBOX: $label")
-                        PilotCore.log("[VERIFY] Tapping Turnstile checkbox at CSS ($x, $y)")
-                        tapWebViewCssPoint(x, y)
+                        PilotCore.log("[VERIFY] Tapping Turnstile checkbox at norm ($nx, $ny)")
+                        tapWebViewNormalizedPoint(nx, ny)
                     }
                 }
-                domRes.startsWith("TASK_TAP:") -> {
-                    val parts = domRes.removePrefix("TASK_TAP:").split(",", limit = 5)
-                    if (parts.size >= 5) {
-                        val l = parts[0].toFloatOrNull() ?: 0f
-                        val t = parts[1].toFloatOrNull() ?: 0f
-                        val w = parts[2].toFloatOrNull() ?: 0f
-                        val h = parts[3].toFloatOrNull() ?: 0f
-                        val taskLabel = parts[4].trim()
+                domRes.startsWith("TASK_NORM:") -> {
+                    val parts = domRes.removePrefix("TASK_NORM:").split(",", limit = 3)
+                    if (parts.size >= 3) {
+                        val nx = parts[0].toFloatOrNull() ?: 0.5f
+                        val ny = parts[1].toFloatOrNull() ?: 0.5f
+                        val taskLabel = parts[2].trim()
                         updateBanner("🎯 STARTED TASK $taskLabel")
-                        PilotCore.log("[TASK] Clicked $taskLabel — waiting for checkmark before next task")
-                        tapWebViewCssRect(l, t, w, h)
+                        PilotCore.log("[TASK] Tapped $taskLabel at norm ($nx, $ny) — waiting for checkmark")
+                        tapWebViewNormalizedPoint(nx, ny)
                     }
                 }
                 domRes.startsWith("WAIT_TASK:") -> {
