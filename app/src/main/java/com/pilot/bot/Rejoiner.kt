@@ -198,11 +198,6 @@ object Rejoiner {
         return all.size
     }
 
-    /**
-     * Writes App Cloner's FreeFormWindow bounds (free_form_window_left/top/right/bottom)
-     * directly into /data/data/<pkg>/shared_prefs/${pkg}_preferences.xml (creating it if absent)
-     * so FreeFormWindowActivity.loadActivityBounds() opens the clone with exact target bounds.
-     */
     fun syncAppClonerBounds(pkg: String, bounds: Rect?) {
         val r = bounds ?: run {
             val (rw, rh) = PilotCore.getDisplaySize()

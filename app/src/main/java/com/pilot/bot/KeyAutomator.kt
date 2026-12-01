@@ -60,11 +60,11 @@ data class KeyCheckpoint(
 )
 
 /**
- * Crash-Proof Single-WebView Sequential Key Automator:
- * - Never drops to IDLE until the target key(s) are captured or explicitly cancelled (✕).
- * - Auto-resumes saved checkpoints if Android LMK restarts PilotService mid-run.
- * - Keeps PilotCore heartbeat alive so root guardian never force-stops Pilot during WebView work.
- * - Survives Chromium RenderProcessGone / hung renderers by rebuilding the WebView in-place.
+ * Low-Lag, Crash-Proof Sequential Key Automator:
+ * - Arms Root Guardian even when running standalone (no Discord token required) so any LMK
+ *   process kill auto-restarts Pilot within 4s and resumes /sdcard/pilot_key_checkpoint.json.
+ * - Uses software WebView rendering + CSS animation freeze to prevent GPU/RAM spikes on Task 2.
+ * - Detaches dead WebViews before destroying so Chromium RenderProcessGone never crashes Pilot.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
@@ -100,7 +100,8 @@ object KeyAutomator {
         "onclickalgo", "acscdn", "bet365", "1xbet", "taboola", "outbrain", "mgid",
         "adnxs", "rubiconproject", "pubmatic", "criteo", "zedo", "revcontent",
         "googlevideo.com", "youtube.com/embed", "youtube-nocookie.com",
-        ".mp4", ".m3u8", ".webm", ".ts?"
+        ".mp4", ".m3u8", ".webm", ".ts?", "clarity.ms", "hotjar", "sentry.io",
+        "googletagmanager", "google-analytics", "connect.facebook.net"
     )
 
     private val KEY_PORTAL_HOSTS = listOf(
@@ -127,8 +128,6 @@ object KeyAutomator {
         if (host.isEmpty()) return false
         return KEY_PORTAL_HOSTS.any { host == it || host.endsWith(".$it") }
     }
-
-    // --- Backup Progress Checkpoint Persistence ---
 
     @Synchronized
     fun saveCheckpoint(
@@ -190,11 +189,6 @@ object KeyAutomator {
         SuShell.exec("rm -f '$CHECKPOINT_FILE' >/dev/null 2>&1")
     }
 
-    /**
-     * Called by PilotService.onCreate() and Rejoiner.start():
-     * 1. Attaches live clipboard detector for manual or automated Receive Key taps.
-     * 2. Automatically resumes any unfinished key checkpoint if the OS restarted the app mid-run.
-     */
     fun attachClipboardDetector(ctx: Context) {
         val appCtx = ctx.applicationContext
         if (clipListenerAttached.compareAndSet(false, true)) {
@@ -268,6 +262,9 @@ object KeyAutomator {
         runGeneration.incrementAndGet()
         running.set(false)
         liveStatus = "IDLE"
+        if (!PilotCore.isRunning) {
+            PilotCore.stopRootGuardian()
+        }
         destroyWebViewConsole()
     }
 
@@ -276,7 +273,7 @@ object KeyAutomator {
         while (System.currentTimeMillis() < end) {
             if (cancelFlag.get() || runGeneration.get() != gen) return false
             PilotCore.touchHeartbeat()
-            val step = (end - System.currentTimeMillis()).coerceIn(1L, 350L)
+            val step = (end - System.currentTimeMillis()).coerceIn(1L, 450L)
             try {
                 Thread.sleep(step)
             } catch (_: InterruptedException) {
@@ -307,6 +304,7 @@ object KeyAutomator {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureStandardWebView(wv: WebView, blockImagesInitially: Boolean = true) {
+        wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -319,7 +317,7 @@ object KeyAutomator {
             mediaPlaybackRequiresUserGesture = true
             blockNetworkImage = blockImagesInitially
             loadsImagesAutomatically = !blockImagesInitially
-            cacheMode = WebSettings.LOAD_DEFAULT
+            cacheMode = WebSettings.LOAD_NO_CACHE
             setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
@@ -431,6 +429,20 @@ object KeyAutomator {
                         completedTasks = existing?.completedTasks ?: emptyList(),
                         collectedKeys = existing?.collectedKeys ?: emptyList()
                     )
+                    runCatching {
+                        view?.evaluateJavascript(
+                            """
+                            (function(){
+                                if (document.getElementById('pilot-lite-css')) return;
+                                const s = document.createElement('style');
+                                s.id = 'pilot-lite-css';
+                                s.textContent = '*, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; box-shadow: none !important; backdrop-filter: none !important; }';
+                                (document.head || document.documentElement).appendChild(s);
+                            })();
+                            """.trimIndent(),
+                            null
+                        )
+                    }
                 }
                 val host = runCatching { Uri.parse(clean).host.orEmpty() }.getOrDefault("")
                 if (host.isNotEmpty()) {
@@ -440,11 +452,22 @@ object KeyAutomator {
 
             @TargetApi(Build.VERSION_CODES.O)
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                PilotCore.log("[WEBVIEW-RECOVER] Renderer terminated (didCrash=${detail?.didCrash()}) — rebuilding WebView...")
+                PilotCore.log("[WEBVIEW-RECOVER] Renderer killed (didCrash=${detail?.didCrash()}) — rebuilding safely...")
                 rebuildWebViewInPlace(appCtx, interactiveLogin)
                 return true
             }
         }
+    }
+
+    private fun detachAndDestroyWebViewSafely(root: LinearLayout?, wv: WebView?) {
+        if (wv == null) return
+        runCatching {
+            wv.stopLoading()
+            root?.removeView(wv)
+        }
+        mainHandler.postDelayed({
+            runCatching { wv.destroy() }
+        }, 350L)
     }
 
     private fun rebuildWebViewInPlace(ctx: Context, interactiveLogin: Boolean = false) {
@@ -454,15 +477,9 @@ object KeyAutomator {
             try {
                 val root = activeOverlayRoot
                 val oldWv = activeWebView
-                if (oldWv != null) {
-                    runCatching {
-                        oldWv.stopLoading()
-                        oldWv.clearHistory()
-                        root?.removeView(oldWv)
-                        oldWv.destroy()
-                    }
-                    activeWebView = null
-                }
+                activeWebView = null
+                detachAndDestroyWebViewSafely(root, oldWv)
+
                 if (root != null && !cancelFlag.get()) {
                     val resumeUrl = loadCheckpoint(appCtx)?.url
                         ?.ifBlank { currentPortalUrl }
@@ -641,14 +658,7 @@ object KeyAutomator {
         activeTitleTv = null
         activeStatusTv = null
 
-        runCatching {
-            if (oldWv != null) {
-                oldWv.stopLoading()
-                oldWv.clearHistory()
-                root?.removeView(oldWv)
-                oldWv.destroy()
-            }
-        }
+        detachAndDestroyWebViewSafely(root, oldWv)
         runCatching {
             if (root != null) {
                 wm?.removeViewImmediate(root)
@@ -671,7 +681,7 @@ object KeyAutomator {
                 latch.countDown()
             }
         }
-        latch.await(2, TimeUnit.SECONDS)
+        latch.await(2500, TimeUnit.MILLISECONDS)
         return resultStr
     }
 
@@ -989,7 +999,7 @@ object KeyAutomator {
                     Rejoiner.saveConfig(ctx, Rejoiner.loadConfig(ctx).copy(deltaPlatoUrl = caught))
                     return caught
                 }
-                if (!sleepSafe(400L, gen)) return ""
+                if (!sleepSafe(450L, gen)) return ""
             }
 
             val initialBox = maximizeAndGetLiveBounds(clone.pkg, fullW, fullH)
@@ -1052,17 +1062,13 @@ object KeyAutomator {
                         PilotCore.log("[DELTA-KEY] Caught fresh key URL from $slotLabel: $caughtUrl")
                         return caughtUrl
                     }
-                    if (!sleepSafe(350L, gen)) return ""
+                    if (!sleepSafe(400L, gen)) return ""
                 }
             }
         }
         return ""
     }
 
-    /**
-     * Continuously automates Delta key renewal until a valid key is captured
-     * or cancel() / ✕ is explicitly triggered. Never drops to IDLE early.
-     */
     fun startDeltaRenewal(ctx: Context, explicitUrl: String = "") {
         val appCtx = ctx.applicationContext
         cancelFlag.set(false)
@@ -1070,6 +1076,8 @@ object KeyAutomator {
         running.set(true)
         currentIsNousigiPool = false
         updateBanner("DELTA KEY: PREPARING CLONE")
+
+        PilotCore.startRootGuardian(appCtx)
 
         Thread {
             try {
@@ -1121,8 +1129,7 @@ object KeyAutomator {
                     )
 
                     when (outcome) {
-                        PortalOutcome.SUCCESS -> break
-                        PortalOutcome.CANCELLED -> break
+                        PortalOutcome.SUCCESS, PortalOutcome.CANCELLED -> break
                         PortalOutcome.EXPIRED_LINK -> {
                             destroyWebViewConsole()
                             clearCheckpoint(appCtx)
@@ -1136,7 +1143,7 @@ object KeyAutomator {
                             PilotCore.log("[DELTA-KEY] Cycle stalled/reloading — keeping automation alive...")
                             updateBanner("♻️ RELOADING CHECKPOINT...")
                             rebuildWebViewInPlace(appCtx, interactiveLogin = false)
-                            if (!sleepSafe(2_000L, gen)) break
+                            if (!sleepSafe(2_500L, gen)) break
                         }
                     }
                 }
@@ -1145,15 +1152,14 @@ object KeyAutomator {
                 if (runGeneration.get() == gen) {
                     running.set(false)
                     liveStatus = "IDLE"
+                    if (!PilotCore.isRunning) {
+                        PilotCore.stopRootGuardian()
+                    }
                 }
             }
         }.apply { isDaemon = true; start() }
     }
 
-    /**
-     * Continuously automates Nousigi 5-key pool generation until all 5 keys are captured
-     * or cancel() / ✕ is explicitly triggered.
-     */
     fun startNousigiKeyGeneration(ctx: Context, portalUrl: String) {
         val appCtx = ctx.applicationContext
         cancelFlag.set(false)
@@ -1161,6 +1167,8 @@ object KeyAutomator {
         running.set(true)
         currentIsNousigiPool = true
         updateBanner("NOUSIGI 5-KEY: IN-APP CONSOLE")
+
+        PilotCore.startRootGuardian(appCtx)
 
         Thread {
             try {
@@ -1206,7 +1214,7 @@ object KeyAutomator {
                         PortalOutcome.STALLED_OR_RELOAD -> {
                             updateBanner("♻️ RELOADING NOUSIGI POOL...")
                             rebuildWebViewInPlace(appCtx, interactiveLogin = false)
-                            if (!sleepSafe(2_000L, gen)) break
+                            if (!sleepSafe(2_500L, gen)) break
                         }
                     }
                 }
@@ -1215,6 +1223,9 @@ object KeyAutomator {
                 if (runGeneration.get() == gen) {
                     running.set(false)
                     liveStatus = "IDLE"
+                    if (!PilotCore.isRunning) {
+                        PilotCore.stopRootGuardian()
+                    }
                 }
             }
         }.apply { isDaemon = true; start() }
@@ -1262,7 +1273,6 @@ object KeyAutomator {
                     return 'EXPIRED';
                 }
 
-                // 1. Extract issued key if rendered on page
                 const keyCandidates = Array.from(document.querySelectorAll('input[readonly], input[type="text"], code, pre, span, div, p'))
                     .map(el => (el.value || el.innerText || '').trim())
                     .filter(t => /^[A-Za-z0-9_-]{16,64}$/.test(t) && !t.startsWith('http'));
@@ -1290,7 +1300,6 @@ object KeyAutomator {
 
                 const now = Date.now();
 
-                // 2. If 'Confirm you are human / Complete the quick check below' panel is open:
                 const subHeaders = Array.from(document.querySelectorAll('p, span, div, h2, h3'));
                 for (const el of subHeaders) {
                     const txt = (el.innerText || '').trim().toLowerCase();
@@ -1324,7 +1333,6 @@ object KeyAutomator {
                     }
                 }
 
-                // 3. Check standalone Turnstile iframe if present
                 const turnstileIframes = Array.from(document.querySelectorAll(
                     'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="hcaptcha"]'
                 ));
@@ -1344,7 +1352,6 @@ object KeyAutomator {
                     }
                 }
 
-                // 4. Primary unlock / Claim Reward / Continue / Copy buttons (when unlocked)
                 const unlockTargets = [
                     'copy key', 'copy', 'claim reward', 'unlock content', 'unlock', 'get key', 'receive key',
                     'create key', 'generate key', 'continue', 'go to destination',
@@ -1365,10 +1372,10 @@ object KeyAutomator {
                     }
                 }
 
-                // 5. Strict sequential LootLabs task runner (Task 1 -> wait until checked -> Task 2 -> ...)
                 const taskKeywords = [
                     'be up to date', 'subscribe', 'watch a video', 'watch', 'video',
                     'complete and get rewarded', 'confirm you are human',
+                    'click & send', 'send sms', 'unlock your reward',
                     'explore content', 'quick survey', 'quick verification',
                     'read', 'article', 'discover', 'explore', 'visit', 'website',
                     'search results', 'offer', 'task', 'step', 'search', 'browse', 'rewarded'
@@ -1400,6 +1407,7 @@ object KeyAutomator {
                         low.includes('✓') || low.includes('✔') ||
                         svgHtml.includes('#22c55e') || svgHtml.includes('#10b981') ||
                         svgHtml.includes('#16a34a') || svgHtml.includes('#4ade80') ||
+                        svgHtml.includes('#38bdf8') || svgHtml.includes('#06b6d4') ||
                         svgHtml.includes('34, 197, 94') || svgHtml.includes('16, 185, 129');
 
                     const noEstLow = low.replace(/~\s*\d+\s*sec/g, '');
@@ -1434,7 +1442,7 @@ object KeyAutomator {
                     const isSameActive = active && active.key === t.key;
                     const elapsedMs = isSameActive ? (now - active.ts) : 999999;
 
-                    if (t.isActivelySpinning || (isSameActive && elapsedMs < 10000)) {
+                    if (t.isActivelySpinning || (isSameActive && elapsedMs < 12000)) {
                         if (!isSameActive) {
                             window.__pilotActiveTask = { key: t.key, ts: now, retries: 0 };
                         }
@@ -1466,7 +1474,7 @@ object KeyAutomator {
         """.trimIndent()
 
         while (System.currentTimeMillis() < cycleDeadline) {
-            if (!sleepSafe(2000L, gen)) return PortalOutcome.CANCELLED
+            if (!sleepSafe(3500L, gen)) return PortalOutcome.CANCELLED
 
             val clip = readClipboard(ctx)
             if (looksLikeValidKey(clip) && clip !in collectedKeys) {
@@ -1482,7 +1490,7 @@ object KeyAutomator {
             val domRes = evalJsInWebView(domAutomationJs)
             if (domRes.isEmpty()) {
                 consecutiveEmptyEval++
-                if (consecutiveEmptyEval >= 6) {
+                if (consecutiveEmptyEval >= 5) {
                     PilotCore.log("[WEBVIEW-WATCHDOG] Renderer unresponsive — recovering WebView...")
                     return PortalOutcome.STALLED_OR_RELOAD
                 }

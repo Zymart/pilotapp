@@ -374,7 +374,7 @@ object PilotCore {
                 date +%s > '$HEARTBEAT_FILE'
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
                 am start -n com.pilot.bot/.MainActivity --activity-reorder-to-front >/dev/null 2>&1
-              elif [ "${'$'}diff" -gt 14 ]; then
+              elif [ "${'$'}diff" -gt 22 ]; then
                 am force-stop com.pilot.bot >/dev/null 2>&1
                 sleep 1
                 date +%s > '$HEARTBEAT_FILE'
@@ -3925,6 +3925,7 @@ class BootReceiver : BroadcastReceiver() {
         val appCtx = context.applicationContext
         PilotCore.enableSystemAdBlocker()
         PilotCore.tryAutoSeedFromDisk(appCtx)
+        KeyAutomator.attachClipboardDetector(appCtx)
         if (PilotCore.getToken(appCtx).isNotEmpty() && PilotCore.shouldAutoStart(appCtx)) {
             PilotCore.startService(appCtx)
         }
