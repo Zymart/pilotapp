@@ -46,12 +46,12 @@ data class KeyInspectReport(
 )
 
 /**
- * Low-lag In-App WebView Console Key Automator + Live Clipboard Detector:
- * - Writes fullscreen bounds into App Cloner's ${pkg}_preferences.xml after force-stop so
- *   FreeFormWindowActivity opens Roblox in true landscape fullscreen on Baseplate (1818).
- * - Continuously listens to Android's ClipboardManager: whether Receive Key is clicked
- *   automatically by Pilot OR manually by you, any copied portal URL immediately opens
- *   Pilot's WebView console to complete tasks + Turnstile verification.
+ * Single-WebView Sequential Key Automator & Live Clipboard Detector:
+ * - Zero background WebViews (eliminates dual-Chromium lag).
+ * - Executes LootLabs tasks strictly ONE BY ONE in top-to-bottom order:
+ *   clicks Task 1 -> waits until its checkmark appears (never re-clicking while spinning) ->
+ *   moves to Task 2 -> Task 3 -> Task 4 ('CONFIRM YOU ARE HUMAN' + Turnstile checkbox + Continue) ->
+ *   clicks 'CLAIM REWARD'.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
@@ -72,7 +72,6 @@ object KeyAutomator {
     @Volatile private var activeWindowManager: WindowManager? = null
     @Volatile private var activeOverlayRoot: LinearLayout? = null
     @Volatile private var activeWebView: WebView? = null
-    @Volatile private var bgWebView: WebView? = null
     @Volatile private var activeTitleTv: TextView? = null
     @Volatile private var activeStatusTv: TextView? = null
 
@@ -109,10 +108,6 @@ object KeyAutomator {
         return KEY_PORTAL_HOSTS.any { host == it || host.endsWith(".$it") }
     }
 
-    /**
-     * Attaches a global Android ClipboardManager listener so copying a key link (manually or
-     * automatically) immediately triggers Pilot's WebView console solver.
-     */
     fun attachClipboardDetector(ctx: Context) {
         val appCtx = ctx.applicationContext
         if (!clipListenerAttached.compareAndSet(false, true)) return
@@ -136,7 +131,6 @@ object KeyAutomator {
                         detectedPortalUrl = clip
                         PilotCore.log("[CLIP-DETECT] Caught key portal URL -> $clip")
 
-                        // If KeyAutomator isn't already running, jump straight into the WebView console!
                         if (!running.get()) {
                             SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
                             startDeltaRenewal(appCtx, explicitUrl = clip)
@@ -221,8 +215,8 @@ object KeyAutomator {
             builtInZoomControls = false
             displayZoomControls = false
             mediaPlaybackRequiresUserGesture = true
-            setSupportMultipleWindows(true)
-            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             userAgentString = userAgentString
                 .replace("; wv", "")
@@ -237,63 +231,6 @@ object KeyAutomator {
         val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
         if (host.isEmpty()) return true
         return LOCKER_AND_PORTAL_HOSTS.any { host == it || host.endsWith(".$it") }
-    }
-
-    private fun routeTaskToBackgroundWebView(
-        appCtx: Context,
-        targetUrl: String = "",
-        transportMsg: Message? = null
-    ) {
-        mainHandler.post {
-            try {
-                destroyBgWebViewInternal()
-                val childWv = WebView(appCtx).apply {
-                    visibility = View.GONE
-                    layoutParams = LinearLayout.LayoutParams(1, 1)
-                }
-                configureStandardWebView(childWv)
-                childWv.webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): WebResourceResponse? {
-                        val reqUrl = request?.url?.toString()?.lowercase().orEmpty()
-                        if (reqUrl.isNotEmpty() && AD_BLOCK_KEYWORDS.any { reqUrl.contains(it) }) {
-                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                        }
-                        return super.shouldInterceptRequest(view, request)
-                    }
-
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                        val u = request?.url?.toString()?.lowercase().orEmpty()
-                        return !u.startsWith("http://") && !u.startsWith("https://")
-                    }
-                }
-
-                activeOverlayRoot?.addView(childWv)
-                bgWebView = childWv
-
-                if (transportMsg != null) {
-                    val transport = transportMsg.obj as? WebView.WebViewTransport
-                    transport?.webView = childWv
-                    transportMsg.sendToTarget()
-                } else if (targetUrl.isNotBlank()) {
-                    childWv.loadUrl(targetUrl)
-                }
-            } catch (t: Throwable) {
-                PilotCore.log("[TASK-BG-ERR] ${t.message}")
-            }
-        }
-    }
-
-    private fun destroyBgWebViewInternal() {
-        runCatching {
-            bgWebView?.stopLoading()
-            bgWebView?.loadUrl("about:blank")
-            activeOverlayRoot?.removeView(bgWebView)
-            bgWebView?.destroy()
-        }
-        bgWebView = null
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -411,11 +348,7 @@ object KeyAutomator {
                             isDialog: Boolean,
                             isUserGesture: Boolean,
                             resultMsg: Message?
-                        ): Boolean {
-                            if (interactiveLogin || resultMsg == null) return false
-                            routeTaskToBackgroundWebView(appCtx, transportMsg = resultMsg)
-                            return true
-                        }
+                        ): Boolean = false
                     }
 
                     webViewClient = object : WebViewClient() {
@@ -440,11 +373,9 @@ object KeyAutomator {
                                 return true
                             }
                             if (AD_BLOCK_KEYWORDS.any { low.contains(it) }) {
-                                PilotCore.log("[ADBLOCK] Blocked ad redirect -> ${nextUrl.take(55)}")
                                 return true
                             }
                             if (!interactiveLogin && request?.isForMainFrame == true && !isLockerOrPortalUrl(nextUrl)) {
-                                routeTaskToBackgroundWebView(appCtx, targetUrl = nextUrl)
                                 return true
                             }
                             return false
@@ -487,7 +418,6 @@ object KeyAutomator {
     }
 
     private fun destroyWebViewConsoleInternal() {
-        destroyBgWebViewInternal()
         runCatching {
             activeWebView?.stopLoading()
             activeWebView?.loadUrl("about:blank")
@@ -739,12 +669,6 @@ object KeyAutomator {
         return updateNousigiKeyEverywhere(ctx, clean)
     }
 
-    /**
-     * Expands the clone to landscape fullscreen:
-     * 1. Writes fullscreen bounds into App Cloner's ${pkg}_preferences.xml.
-     * 2. Taps the blue title-bar Maximize (□) button if still windowed AND forces task windowing-mode 1.
-     * 3. Always returns the live window Rect so subsequent taps stay strictly inside the window.
-     */
     private fun maximizeAndGetLiveBounds(pkg: String, fullW: Int, fullH: Int): Rect {
         Rejoiner.syncAppClonerBounds(pkg, Rect(0, 0, fullW, fullH))
         val bounds = PilotCore.findOuterWindowBounds(pkg)
@@ -828,11 +752,9 @@ object KeyAutomator {
             updateBanner("DELTA KEY: OPENING $slotLabel FULLSCREEN")
             PilotCore.log("[DELTA-KEY] Launching available clone ($slotLabel / ${clone.username}) fullscreen (${fullW}x${fullH}) on Baseplate ($BASEPLATE_PLACE_ID)...")
 
-            // 1. Force-stop FIRST so FreeFormWindow.onActivityPaused cannot overwrite preferences afterward
             SuShell.exec("logcat -c 2>/dev/null; am force-stop ${clone.pkg}")
             if (!sleepSafe(300L, gen)) return ""
 
-            // 2. Write fullscreen bounds directly into App Cloner's ${pkg}_preferences.xml BEFORE launch
             Rejoiner.syncAppClonerBounds(clone.pkg, Rect(0, 0, fullW, fullH))
             setClipboard(ctx, "")
             detectedPortalUrl = ""
@@ -843,7 +765,6 @@ object KeyAutomator {
             clone.launchPending = false
             clone.reportedOnline = false
 
-            // Fast-polling 9.5s load wait: if user manually taps Receive Key during load, catch it immediately!
             val loadEnd = System.currentTimeMillis() + 9_500L
             while (System.currentTimeMillis() < loadEnd) {
                 val caught = checkCaughtPortalUrl(ctx)
@@ -855,7 +776,6 @@ object KeyAutomator {
                 if (!sleepSafe(400L, gen)) return ""
             }
 
-            // Maximize window right after load and run ONE fast XML check for exact Receive Key node
             val initialBox = maximizeAndGetLiveBounds(clone.pkg, fullW, fullH)
             val xmlBtn = findReceiveKeyXmlButton(initialBox)
             if (xmlBtn != null) {
@@ -870,13 +790,12 @@ object KeyAutomator {
                 }
             }
 
-            // Sweep calibrated Receive Key coordinates strictly inside the LIVE window bounds
             val relPoints = listOf(
-                0.37f to 0.67f, // Primary 'Receive Key' button center
-                0.37f to 0.73f, // Lower row variant
-                0.44f to 0.67f, // Inner-left edge
-                0.37f to 0.61f, // Upper row variant
-                0.50f to 0.67f  // Center fallback
+                0.37f to 0.67f,
+                0.37f to 0.73f,
+                0.44f to 0.67f,
+                0.37f to 0.61f,
+                0.50f to 0.67f
             )
 
             val startTs = System.currentTimeMillis()
@@ -908,7 +827,6 @@ object KeyAutomator {
                 updateBanner("DELTA KEY: TAP RECEIVE KEY ($tx, $ty)")
                 SuShell.exec("input tap $tx $ty")
 
-                // Poll clipboard every 350ms for 1.4s so manual OR auto copy triggers immediately
                 val waitEnd = System.currentTimeMillis() + 1400L
                 while (System.currentTimeMillis() < waitEnd) {
                     val caughtUrl = checkCaughtPortalUrl(ctx)
@@ -937,7 +855,6 @@ object KeyAutomator {
                 PilotCore.enableSystemAdBlocker()
                 Rejoiner.deployBridgeLua(ctx, Rejoiner.loadConfig(ctx))
 
-                // Check explicit URL, live clipboard portal URL, or saved URL first
                 val liveClipUrl = readClipboard(ctx).takeIf { isKeyPortalUrl(it) }.orEmpty()
                 var targetUrl = explicitUrl.trim()
                     .ifEmpty { liveClipUrl }
@@ -1009,6 +926,14 @@ object KeyAutomator {
         CANCELLED_OR_TIMEOUT
     }
 
+    /**
+     * Strict sequential LootLabs solver:
+     * 1. Collects all task rows in top-to-bottom order (Task 1 -> Task 2 -> Task 3 -> Task 4).
+     * 2. Clicks Task 1 ONCE, then waits quietly until its checkmark appears (never re-clicking while spinning).
+     * 3. Moves to Task 2, waits until checked, then Task 3, then Task 4 ('CONFIRM YOU ARE HUMAN').
+     * 4. When 'Complete the quick check below' opens, taps the Turnstile checkbox below it and clicks 'Continue'.
+     * 5. Once all tasks are checked, clicks 'CLAIM REWARD'.
+     */
     private fun solvePortalInsideWebView(ctx: Context, gen: Long, isNousigiPool: Boolean): PortalOutcome {
         val collectedKeys = LinkedHashSet<String>()
         val targetCount = if (isNousigiPool) 5 else 1
@@ -1016,6 +941,9 @@ object KeyAutomator {
 
         val domAutomationJs = """
             (function() {
+                window.__pilotActiveTask = window.__pilotActiveTask || null;
+                window.__pilotLastTurnstileTap = window.__pilotLastTurnstileTap || 0;
+
                 const bodyText = (document.body ? document.body.innerText : '').toLowerCase();
                 const expiredPhrases = [
                     'link expired', 'has expired', 'token expired', 'session expired',
@@ -1026,8 +954,7 @@ object KeyAutomator {
                     return 'EXPIRED';
                 }
 
-                document.querySelectorAll('iframe[src*="ads"], iframe[src*="doubleclick"], div[id*="ad-overlay"], div[class*="popup-ad"]').forEach(el => el.remove());
-
+                // 1. Extract issued key if rendered on page
                 const keyCandidates = Array.from(document.querySelectorAll('input[readonly], input[type="text"], code, pre, span, div, p'))
                     .map(el => (el.value || el.innerText || '').trim())
                     .filter(t => /^[A-Za-z0-9_-]{16,64}$/.test(t) && !t.startsWith('http'));
@@ -1056,55 +983,66 @@ object KeyAutomator {
 
                 const now = Date.now();
 
-                // 1. Cloudflare Turnstile / Human verification left checkbox
-                const verifySelectors = [
-                    'iframe[src*="challenges.cloudflare.com"]',
-                    'iframe[src*="turnstile"]',
-                    'iframe[src*="hcaptcha"]',
-                    '[class*="cf-turnstile"]',
-                    '[id*="cf-turnstile"]',
-                    '[class*="turnstile"]',
-                    '[id*="turnstile"]'
-                ];
-                for (const sel of verifySelectors) {
-                    const el = document.querySelector(sel);
-                    if (!el || el.offsetParent === null) continue;
-                    const lastVerify = parseInt(el.dataset.pilotVerifyTs || '0', 10);
-                    if (now - lastVerify < 5500) continue;
-                    el.dataset.pilotVerifyTs = String(now);
-                    el.scrollIntoView({ block: 'center' });
-                    const r = el.getBoundingClientRect();
-                    if (r.width > 20 && r.height > 16) {
-                        const boxX = r.left + Math.min(24, r.width * 0.10);
-                        const boxY = r.top + (r.height * 0.50);
-                        return 'VERIFY_BOX:' + boxX.toFixed(1) + ',' + boxY.toFixed(1) + ',Verify Human';
-                    }
-                }
-
-                // 2. 'Confirm you are human' card/widget -> target left checkbox
-                const allEls = Array.from(document.querySelectorAll('div, section, button, a, label, span'));
-                for (const el of allEls) {
+                // 2. If 'Confirm you are human / Complete the quick check below' panel is open:
+                //    first click 'Continue' if enabled, otherwise tap the Cloudflare Turnstile checkbox below it.
+                const subHeaders = Array.from(document.querySelectorAll('p, span, div, h2, h3'));
+                for (const el of subHeaders) {
                     const txt = (el.innerText || '').trim().toLowerCase();
-                    if (!txt || txt.length > 140) continue;
-                    if (txt.includes('confirm you are human') || txt.includes('verify you are human')) {
-                        const r = el.getBoundingClientRect();
-                        if (r.width < 120 || r.height < 28) continue;
-                        const lastHuman = parseInt(el.dataset.pilotHumanTs || '0', 10);
-                        if (now - lastHuman < 5500) continue;
-                        el.dataset.pilotHumanTs = String(now);
-                        el.scrollIntoView({ block: 'center' });
-                        const updated = el.getBoundingClientRect();
-                        const boxX = updated.left + Math.min(28, updated.width * 0.12);
-                        const boxY = updated.top + (updated.height * 0.55);
-                        return 'VERIFY_BOX:' + boxX.toFixed(1) + ',' + boxY.toFixed(1) + ',Confirm Human';
+                    if (txt.includes('complete the quick check below')) {
+                        const subRect = el.getBoundingClientRect();
+                        if (subRect.width > 80 && subRect.height > 8 && subRect.top >= 0) {
+                            const btns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+                            for (const b of btns) {
+                                if (!isUsable(b)) continue;
+                                const bt = (b.innerText || '').trim().toLowerCase();
+                                if (bt === 'continue' || bt === 'done' || bt === 'verify') {
+                                    const lastB = parseInt(b.dataset.pilotBtnTs || '0', 10);
+                                    if (now - lastB >= 3000) {
+                                        b.dataset.pilotBtnTs = String(now);
+                                        fireClick(b);
+                                        return 'CLICKED:' + bt;
+                                    }
+                                }
+                            }
+                            if (now - window.__pilotLastTurnstileTap >= 5500) {
+                                window.__pilotLastTurnstileTap = now;
+                                el.scrollIntoView({ block: 'center' });
+                                const updatedSub = el.getBoundingClientRect();
+                                const centerX = updatedSub.left + (updatedSub.width * 0.50);
+                                const boxX = Math.max(updatedSub.left + 16, centerX - 124);
+                                const boxY = updatedSub.bottom + 38;
+                                return 'VERIFY_BOX:' + boxX.toFixed(1) + ',' + boxY.toFixed(1) + ',Turnstile Checkbox';
+                            }
+                            return 'WAIT_TASK:HUMAN CHECK:VERIFYING CLOUDFLARE';
+                        }
                     }
                 }
 
-                // 3. Done / Claim / Unlock / Continue / Copy buttons
+                // 3. Check standalone Turnstile iframe if present
+                const turnstileIframes = Array.from(document.querySelectorAll(
+                    'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="hcaptcha"]'
+                ));
+                for (const ifr of turnstileIframes) {
+                    if (ifr.offsetParent === null) continue;
+                    const r = ifr.getBoundingClientRect();
+                    if (r.width >= 140 && r.height >= 45) {
+                        if (now - window.__pilotLastTurnstileTap >= 5500) {
+                            window.__pilotLastTurnstileTap = now;
+                            ifr.scrollIntoView({ block: 'center' });
+                            const updated = ifr.getBoundingClientRect();
+                            const boxX = updated.left + 26;
+                            const boxY = updated.top + (updated.height * 0.50);
+                            return 'VERIFY_BOX:' + boxX.toFixed(1) + ',' + boxY.toFixed(1) + ',Turnstile Checkbox';
+                        }
+                        return 'WAIT_TASK:HUMAN CHECK:CLOUDFLARE';
+                    }
+                }
+
+                // 4. Primary unlock / Claim Reward / Continue / Copy buttons (when unlocked)
                 const unlockTargets = [
-                    'copy key', 'copy', 'done', 'claim reward', 'unlock content', 'unlock', 'get key', 'receive key',
+                    'copy key', 'copy', 'claim reward', 'unlock content', 'unlock', 'get key', 'receive key',
                     'create key', 'generate key', 'continue', 'go to destination',
-                    'proceed to target', 'free access', 'authorize', 'allow', 'next', 'claim', 'verify'
+                    'proceed to target', 'free access', 'authorize', 'allow', 'next', 'claim', 'done'
                 ];
                 const clickables = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'));
                 for (const el of clickables) {
@@ -1121,57 +1059,96 @@ object KeyAutomator {
                     }
                 }
 
-                // 4. Parallel LootLabs tasks
+                // 5. Strict sequential LootLabs task runner (Task 1 -> wait until checked -> Task 2 -> ...)
                 const taskKeywords = [
-                    'confirm you are human', 'confirm', 'human', 'verification',
-                    'complete', 'read', 'article', 'discover', 'explore', 'visit', 'website',
-                    'search results', 'click', 'view', 'open', 'offer', 'task', 'step',
-                    'start', 'search', 'browse', 'rewarded'
+                    'be up to date', 'subscribe', 'watch a video', 'watch', 'video',
+                    'complete and get rewarded', 'confirm you are human',
+                    'explore content', 'quick survey', 'quick verification',
+                    'read', 'article', 'discover', 'explore', 'visit', 'website',
+                    'search results', 'offer', 'task', 'step', 'search', 'browse', 'rewarded'
                 ];
-                const taskCandidates = Array.from(document.querySelectorAll(
+                const rawCandidates = Array.from(document.querySelectorAll(
                     'a, button, [role="button"], [class*="task"], [class*="step"], [class*="item"], [class*="card"], [class*="offer"], div'
                 ));
-                let runningTimers = 0;
-                for (const el of taskCandidates) {
+                const tasks = [];
+                for (const el of rawCandidates) {
                     const rawTxt = (el.innerText || el.getAttribute('aria-label') || '').trim();
                     const low = rawTxt.toLowerCase();
-                    if (!low || low.length < 4 || low.length > 130) continue;
-                    if (low.includes('complete tasks to continue') || low.includes('claim reward')) continue;
+                    if (!low || low.length < 6 || low.length > 140) continue;
+                    if (low.includes('complete tasks to continue') || low.includes('claim reward') || low.includes('complete the quick check below')) continue;
 
                     const r = el.getBoundingClientRect();
-                    if (r.width < 120 || r.height < 28 || r.height > 140) continue;
+                    if (r.width < 150 || r.height < 38 || r.height > 120) continue;
 
-                    if (low.includes('completed') || low.includes('verified') || low.includes('done') ||
-                        low.includes('✓') || low.includes('✔')) {
-                        continue;
-                    }
+                    const hasSecTag = /\b\d+\s*sec\b/.test(low);
+                    const matchesKw = taskKeywords.some(k => low.includes(k));
+                    if (!hasSecTag && !matchesKw) continue;
 
-                    if (/\b\d+\s*s\b/.test(low) || /\b0:\d{2}\b/.test(low) || low.includes('checking') || low.includes('in progress')) {
-                        runningTimers++;
-                        continue;
-                    }
+                    const firstLine = low.split('\n')[0].trim().slice(0, 48);
+                    if (!firstLine) continue;
 
-                    if (!isUsable(el)) continue;
-                    const lastTry = parseInt(el.dataset.pilotTaskTs || '0', 10);
-                    if (now - lastTry < 15000) {
-                        runningTimers++;
-                        continue;
-                    }
+                    // Deduplicate nested elements sharing the same row or title
+                    if (tasks.some(t => t.key === firstLine || Math.abs(t.top - r.top) < 20)) continue;
 
-                    const href = (el.getAttribute('href') || '').toLowerCase();
-                    const isExternalTaskLink = href.startsWith('http') && !href.includes(location.hostname);
-                    const matchesTaskText = taskKeywords.some(k => low.includes(k));
+                    // Detect checked/completed state
+                    const svgHtml = (el.innerHTML || '').toLowerCase();
+                    const isChecked = low.includes('completed') || low.includes('verified') || low.includes('done') ||
+                        low.includes('✓') || low.includes('✔') ||
+                        svgHtml.includes('#22c55e') || svgHtml.includes('#10b981') ||
+                        svgHtml.includes('#16a34a') || svgHtml.includes('#4ade80') ||
+                        svgHtml.includes('34, 197, 94') || svgHtml.includes('16, 185, 129');
 
-                    if (isExternalTaskLink || matchesTaskText) {
-                        el.dataset.pilotTaskTs = String(now);
-                        fireClick(el);
-                        const shortLabel = rawTxt.replace(/\s+/g, ' ').slice(0, 26);
-                        return 'TASK_TAP:' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height) + ',' + shortLabel;
-                    }
+                    // Detect active spinning ring / countdown timer (exclude static '~180 sec' label)
+                    const noEstLow = low.replace(/~\s*\d+\s*sec/g, '');
+                    const hasCountdown = /\b\d+\s*s\b/.test(noEstLow) || /\b0:\d{2}\b/.test(noEstLow) ||
+                        noEstLow.includes('checking') || noEstLow.includes('in progress');
+                    const hasRingSpinner = el.querySelector('circle, [class*="spin"], [class*="loader"], [aria-busy="true"]') !== null;
+
+                    tasks.push({
+                        el,
+                        key: firstLine,
+                        shortTitle: firstLine.toUpperCase().slice(0, 24),
+                        top: r.top,
+                        rect: r,
+                        isChecked,
+                        isRunning: !isChecked && (hasCountdown || hasRingSpinner)
+                    });
                 }
 
-                if (runningTimers > 0) {
-                    return 'TIMERS:' + runningTimers + ' TASK TIMER(S) RUNNING';
+                tasks.sort((a, b) => a.top - b.top);
+
+                for (let i = 0; i < tasks.length; i++) {
+                    const t = tasks[i];
+                    if (t.isChecked) {
+                        if (window.__pilotActiveTask && window.__pilotActiveTask.key === t.key) {
+                            window.__pilotActiveTask = null;
+                        }
+                        continue;
+                    }
+
+                    // If this task is currently spinning OR was already clicked within the last 210s, WAIT for its checkmark!
+                    const isLockedActive = window.__pilotActiveTask &&
+                        window.__pilotActiveTask.key === t.key &&
+                        (now - window.__pilotActiveTask.ts < 210000);
+
+                    if (t.isRunning || isLockedActive) {
+                        if (!window.__pilotActiveTask || window.__pilotActiveTask.key !== t.key) {
+                            window.__pilotActiveTask = { key: t.key, ts: now };
+                        }
+                        return 'WAIT_TASK:' + (i + 1) + '/' + tasks.length + ':' + t.shortTitle;
+                    }
+
+                    // Otherwise, this is the next unstarted task in sequence — click it ONCE and wait!
+                    if (!isUsable(t.el)) continue;
+                    window.__pilotActiveTask = { key: t.key, ts: now };
+                    const href = t.el.getAttribute('href') || (t.el.closest('a') ? t.el.closest('a').getAttribute('href') : '') || '';
+                    if (href.startsWith('http') && !href.includes(location.hostname)) {
+                        try { fetch(href, { mode: 'no-cors', credentials: 'omit' }).catch(() => {}); } catch (e) {}
+                    }
+                    fireClick(t.el);
+                    return 'TASK_TAP:' + Math.round(t.rect.left) + ',' + Math.round(t.rect.top) + ',' +
+                        Math.round(t.rect.width) + ',' + Math.round(t.rect.height) + ',' +
+                        '[' + (i + 1) + '/' + tasks.length + '] ' + t.shortTitle;
                 }
 
                 return 'WAIT:' + (document.title || location.hostname);
@@ -1179,7 +1156,7 @@ object KeyAutomator {
         """.trimIndent()
 
         while (System.currentTimeMillis() < deadline) {
-            if (!sleepSafe(1900L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
+            if (!sleepSafe(2000L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
 
             val clip = readClipboard(ctx)
             if (looksLikeValidKey(clip) && clip !in collectedKeys) {
@@ -1210,7 +1187,7 @@ object KeyAutomator {
                         val y = parts[1].toFloatOrNull() ?: 0f
                         val label = parts.getOrNull(2).orEmpty().uppercase().take(20)
                         updateBanner("🛡️ TAP CHECKBOX: $label")
-                        PilotCore.log("[VERIFY] Tapping human checkbox at CSS ($x, $y)")
+                        PilotCore.log("[VERIFY] Tapping Turnstile checkbox at CSS ($x, $y)")
                         tapWebViewCssPoint(x, y)
                     }
                 }
@@ -1222,14 +1199,16 @@ object KeyAutomator {
                         val w = parts[2].toFloatOrNull() ?: 0f
                         val h = parts[3].toFloatOrNull() ?: 0f
                         val taskLabel = parts[4].trim()
-                        updateBanner("🎯 STARTED TASK: ${taskLabel.uppercase()}")
-                        PilotCore.log("[TASK] Clicking LootLabs task '$taskLabel'")
+                        updateBanner("🎯 STARTED TASK $taskLabel")
+                        PilotCore.log("[TASK] Clicked $taskLabel — waiting for checkmark before next task")
                         tapWebViewCssRect(l, t, w, h)
                     }
                 }
-                domRes.startsWith("TIMERS:") -> {
-                    val info = domRes.removePrefix("TIMERS:")
-                    updateBanner("⏳ $info...")
+                domRes.startsWith("WAIT_TASK:") -> {
+                    val parts = domRes.removePrefix("WAIT_TASK:").split(":", limit = 2)
+                    val progress = parts.getOrNull(0).orEmpty()
+                    val title = parts.getOrNull(1).orEmpty()
+                    updateBanner("⏳ WAITING TASK $progress: $title")
                 }
                 domRes.startsWith("CLICKED:") -> {
                     val btnLabel = domRes.removePrefix("CLICKED:").uppercase().take(24)
