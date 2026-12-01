@@ -1,6 +1,7 @@
 package com.pilot.bot
 
 import android.annotation.SuppressLint
+import android.annotation.TargetApi
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -19,6 +20,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -28,8 +32,10 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -45,26 +51,38 @@ data class KeyInspectReport(
     val isHealthy: Boolean
 )
 
+data class KeyCheckpoint(
+    val url: String,
+    val isNousigiPool: Boolean,
+    val completedTasks: List<String>,
+    val collectedKeys: List<String>,
+    val updatedAtMs: Long
+)
+
 /**
- * Single-WebView Sequential Key Automator & Live Clipboard Detector:
- * - Zero background WebViews (eliminates dual-Chromium lag).
- * - Executes LootLabs tasks strictly ONE BY ONE in top-to-bottom order:
- *   clicks Task 1 -> waits until its checkmark appears -> moves to Task 2 -> Task 3 ->
- *   Task 4 ('CONFIRM YOU ARE HUMAN' + Turnstile checkbox + Continue) -> 'CLAIM REWARD'.
+ * Crash-Proof Single-WebView Sequential Key Automator with Persistent Backup Checkpoints:
+ * - Protects against Chromium renderer OOM/kills on video tasks via onRenderProcessGone() + auto-reload.
+ * - Blocks heavy video streams (.mp4/.m3u8/.webm/googlevideo) and JS dialogs during Task 2.
+ * - Saves progress checkpoints + cookies to disk so any crash/restart resumes from the exact step.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
+    private const val CHECKPOINT_FILE = "/sdcard/pilot_key_checkpoint.json"
+    private const val CHECKPOINT_TTL_MS = 45 * 60_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
     private val cancelFlag = AtomicBoolean(false)
     private val runGeneration = AtomicLong(0L)
     private val clipListenerAttached = AtomicBoolean(false)
+    private val rendererRecovering = AtomicBoolean(false)
 
     @Volatile private var liveStatus = "IDLE"
     @Volatile private var appInForeground = false
     @Volatile private var cachedDisplayDims: Pair<Int, Int>? = null
     @Volatile private var detectedPortalUrl: String = ""
+    @Volatile private var currentPortalUrl: String = ""
+    @Volatile private var currentIsNousigiPool: Boolean = false
     @Volatile private var lastHandledClipUrl: String = ""
     @Volatile private var lastHandledClipTs: Long = 0L
 
@@ -74,12 +92,14 @@ object KeyAutomator {
     @Volatile private var activeTitleTv: TextView? = null
     @Volatile private var activeStatusTv: TextView? = null
 
-    private val AD_BLOCK_KEYWORDS = listOf(
+    private val AD_AND_HEAVY_MEDIA_KEYWORDS = listOf(
         "doubleclick", "googlesyndication", "googleadservices", "adservice.google",
         "popads", "popcash", "propellerads", "adsterra", "exoclick", "clickadu",
         "hilltopads", "monetag", "trafficjunky", "admaven", "juicyads", "richpush",
         "onclickalgo", "acscdn", "bet365", "1xbet", "taboola", "outbrain", "mgid",
-        "adnxs", "rubiconproject", "pubmatic", "criteo", "zedo", "revcontent"
+        "adnxs", "rubiconproject", "pubmatic", "criteo", "zedo", "revcontent",
+        "googlevideo.com", "youtube.com/embed", "youtube-nocookie.com",
+        ".mp4", ".m3u8", ".webm", ".ts?"
     )
 
     private val KEY_PORTAL_HOSTS = listOf(
@@ -105,6 +125,68 @@ object KeyAutomator {
         val host = runCatching { Uri.parse(clean).host?.lowercase().orEmpty() }.getOrDefault("")
         if (host.isEmpty()) return false
         return KEY_PORTAL_HOSTS.any { host == it || host.endsWith(".$it") }
+    }
+
+    // --- Backup Progress Checkpoint Persistence ---
+
+    @Synchronized
+    fun saveCheckpoint(
+        ctx: Context,
+        url: String,
+        isNousigiPool: Boolean,
+        completedTasks: List<String> = emptyList(),
+        collectedKeys: List<String> = emptyList()
+    ) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return
+        val obj = JSONObject()
+            .put("url", cleanUrl)
+            .put("nousigi", isNousigiPool)
+            .put("tasks", JSONArray(completedTasks.distinct()))
+            .put("keys", JSONArray(collectedKeys.distinct()))
+            .put("ts", System.currentTimeMillis())
+        val raw = obj.toString()
+        PilotCore.prefs(ctx).edit().putString("key_checkpoint_json", raw).apply()
+        runCatching { File(CHECKPOINT_FILE).writeText(raw) }
+        runCatching { CookieManager.getInstance().flush() }
+    }
+
+    @Synchronized
+    fun loadCheckpoint(ctx: Context): KeyCheckpoint? {
+        val raw = PilotCore.prefs(ctx).getString("key_checkpoint_json", "").orEmpty().ifBlank {
+            runCatching {
+                val f = File(CHECKPOINT_FILE)
+                if (f.exists()) f.readText() else ""
+            }.getOrDefault("")
+        }
+        if (raw.isBlank()) return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val url = obj.optString("url", "").trim()
+            val ts = obj.optLong("ts", 0L)
+            if (url.isEmpty() || (System.currentTimeMillis() - ts) > CHECKPOINT_TTL_MS) {
+                clearCheckpoint(ctx)
+                return null
+            }
+            val tasksArr = obj.optJSONArray("tasks") ?: JSONArray()
+            val keysArr = obj.optJSONArray("keys") ?: JSONArray()
+            val tasks = (0 until tasksArr.length()).mapNotNull { tasksArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            val keys = (0 until keysArr.length()).mapNotNull { keysArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            KeyCheckpoint(
+                url = url,
+                isNousigiPool = obj.optBoolean("nousigi", false),
+                completedTasks = tasks,
+                collectedKeys = keys,
+                updatedAtMs = ts
+            )
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun clearCheckpoint(ctx: Context) {
+        PilotCore.prefs(ctx).edit().remove("key_checkpoint_json").apply()
+        runCatching { File(CHECKPOINT_FILE).delete() }
+        SuShell.exec("rm -f '$CHECKPOINT_FILE' >/dev/null 2>&1")
     }
 
     fun attachClipboardDetector(ctx: Context) {
@@ -214,12 +296,16 @@ object KeyAutomator {
             builtInZoomControls = false
             displayZoomControls = false
             mediaPlaybackRequiresUserGesture = true
+            blockNetworkImage = false
             setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             userAgentString = userAgentString
                 .replace("; wv", "")
                 .replace(Regex("""Version/\d+\.\d+\s*"""), "")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
         }
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
@@ -230,6 +316,137 @@ object KeyAutomator {
         val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
         if (host.isEmpty()) return true
         return LOCKER_AND_PORTAL_HOSTS.any { host == it || host.endsWith(".$it") }
+    }
+
+    private fun buildConsoleWebChromeClient(interactiveLogin: Boolean): WebChromeClient {
+        return object : WebChromeClient() {
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean = false
+
+            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsPrompt(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                defaultValue: String?,
+                result: JsPromptResult?
+            ): Boolean {
+                result?.cancel()
+                return true
+            }
+        }
+    }
+
+    private fun buildConsoleWebViewClient(appCtx: Context, interactiveLogin: Boolean): WebViewClient {
+        return object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val reqUrl = request?.url?.toString()?.lowercase().orEmpty()
+                if (reqUrl.isNotEmpty() && AD_AND_HEAVY_MEDIA_KEYWORDS.any { reqUrl.contains(it) }) {
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val nextUrl = request?.url?.toString().orEmpty()
+                val low = nextUrl.lowercase()
+                if (!low.startsWith("http://") && !low.startsWith("https://")) {
+                    return true
+                }
+                if (AD_AND_HEAVY_MEDIA_KEYWORDS.any { low.contains(it) }) {
+                    return true
+                }
+                if (!interactiveLogin && request?.isForMainFrame == true && !isLockerOrPortalUrl(nextUrl)) {
+                    return true
+                }
+                return false
+            }
+
+            override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                super.onPageFinished(view, loadedUrl)
+                runCatching { CookieManager.getInstance().flush() }
+                val clean = loadedUrl.orEmpty()
+                if (!interactiveLogin && clean.startsWith("http", true) && isLockerOrPortalUrl(clean)) {
+                    currentPortalUrl = clean
+                    val existing = loadCheckpoint(appCtx)
+                    saveCheckpoint(
+                        appCtx,
+                        url = clean,
+                        isNousigiPool = currentIsNousigiPool,
+                        completedTasks = existing?.completedTasks ?: emptyList(),
+                        collectedKeys = existing?.collectedKeys ?: emptyList()
+                    )
+                }
+                val host = runCatching { Uri.parse(clean).host.orEmpty() }.getOrDefault("")
+                if (host.isNotEmpty()) {
+                    activeTitleTv?.text = "CONSOLE • $host"
+                }
+            }
+
+            @TargetApi(Build.VERSION_CODES.O)
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                PilotCore.log("[WEBVIEW-RECOVER] Renderer killed (didCrash=${detail?.didCrash()}) — hot-reloading saved checkpoint...")
+                if (!rendererRecovering.compareAndSet(false, true)) return true
+                mainHandler.post {
+                    try {
+                        val root = activeOverlayRoot
+                        val oldWv = activeWebView
+                        if (oldWv != null) {
+                            runCatching {
+                                root?.removeView(oldWv)
+                                oldWv.destroy()
+                            }
+                            activeWebView = null
+                        }
+                        if (root != null && !cancelFlag.get()) {
+                            val resumeUrl = loadCheckpoint(appCtx)?.url
+                                ?.ifBlank { currentPortalUrl }
+                                ?: currentPortalUrl
+                            val freshWv = WebView(appCtx).apply {
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    0,
+                                    1f
+                                )
+                                configureStandardWebView(this)
+                                webChromeClient = buildConsoleWebChromeClient(interactiveLogin)
+                                webViewClient = buildConsoleWebViewClient(appCtx, interactiveLogin)
+                            }
+                            root.addView(freshWv)
+                            activeWebView = freshWv
+                            if (resumeUrl.isNotBlank()) {
+                                activeStatusTv?.text = "♻️ RECOVERED SESSION — RESUMING..."
+                                freshWv.loadUrl(resumeUrl)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        PilotCore.log("[WEBVIEW-RECOVER-ERR] ${t.message}")
+                    } finally {
+                        rendererRecovering.set(false)
+                    }
+                }
+                return true // Prevent Android from crashing the whole Pilot app!
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -324,6 +541,7 @@ object KeyAutomator {
                         if (interactiveLogin) {
                             destroyWebViewConsole()
                         } else {
+                            clearCheckpoint(appCtx)
                             cancel()
                         }
                     }
@@ -340,55 +558,8 @@ object KeyAutomator {
                         1f
                     )
                     configureStandardWebView(this)
-
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onCreateWindow(
-                            view: WebView?,
-                            isDialog: Boolean,
-                            isUserGesture: Boolean,
-                            resultMsg: Message?
-                        ): Boolean = false
-                    }
-
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): WebResourceResponse? {
-                            val reqUrl = request?.url?.toString()?.lowercase().orEmpty()
-                            if (reqUrl.isNotEmpty() && AD_BLOCK_KEYWORDS.any { reqUrl.contains(it) }) {
-                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                            }
-                            return super.shouldInterceptRequest(view, request)
-                        }
-
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): Boolean {
-                            val nextUrl = request?.url?.toString().orEmpty()
-                            val low = nextUrl.lowercase()
-                            if (!low.startsWith("http://") && !low.startsWith("https://")) {
-                                return true
-                            }
-                            if (AD_BLOCK_KEYWORDS.any { low.contains(it) }) {
-                                return true
-                            }
-                            if (!interactiveLogin && request?.isForMainFrame == true && !isLockerOrPortalUrl(nextUrl)) {
-                                return true
-                            }
-                            return false
-                        }
-
-                        override fun onPageFinished(view: WebView?, loadedUrl: String?) {
-                            super.onPageFinished(view, loadedUrl)
-                            runCatching { CookieManager.getInstance().flush() }
-                            val host = runCatching { Uri.parse(loadedUrl).host.orEmpty() }.getOrDefault("")
-                            if (host.isNotEmpty()) {
-                                titleTv.text = "CONSOLE • $host"
-                            }
-                        }
-                    }
+                    webChromeClient = buildConsoleWebChromeClient(interactiveLogin)
+                    webViewClient = buildConsoleWebViewClient(appCtx, interactiveLogin)
                 }
 
                 root.addView(wv)
@@ -401,6 +572,7 @@ object KeyAutomator {
                 activeStatusTv = statusTv
 
                 if (initialUrl.isNotBlank()) {
+                    currentPortalUrl = initialUrl
                     wv.loadUrl(initialUrl)
                 }
             } catch (t: Throwable) {
@@ -436,6 +608,7 @@ object KeyAutomator {
     }
 
     private fun evalJsInWebView(jsCode: String): String {
+        if (rendererRecovering.get()) return ""
         val wv = activeWebView ?: return ""
         var resultStr = ""
         val latch = CountDownLatch(1)
@@ -453,11 +626,8 @@ object KeyAutomator {
         return resultStr
     }
 
-    /**
-     * Taps a normalized [0.0..1.0] viewport point inside Pilot's WebView overlay.
-     * Immune to DPI / useWideViewPort / WebView.scale mismatches.
-     */
     private fun tapWebViewNormalizedPoint(normX: Float, normY: Float) {
+        if (rendererRecovering.get()) return
         val wv = activeWebView ?: return
         var screenX = -1
         var screenY = -1
@@ -845,6 +1015,7 @@ object KeyAutomator {
         cancelFlag.set(false)
         val gen = runGeneration.incrementAndGet()
         running.set(true)
+        currentIsNousigiPool = false
         updateBanner("DELTA KEY: PREPARING CLONE")
 
         Thread {
@@ -852,10 +1023,16 @@ object KeyAutomator {
                 PilotCore.enableSystemAdBlocker()
                 Rejoiner.deployBridgeLua(ctx, Rejoiner.loadConfig(ctx))
 
+                val savedCheckpoint = loadCheckpoint(ctx)?.takeIf { !it.isNousigiPool }
                 val liveClipUrl = readClipboard(ctx).takeIf { isKeyPortalUrl(it) }.orEmpty()
                 var targetUrl = explicitUrl.trim()
+                    .ifEmpty { savedCheckpoint?.url.orEmpty() }
                     .ifEmpty { liveClipUrl }
                     .ifEmpty { Rejoiner.loadConfig(ctx).deltaPlatoUrl }
+
+                if (savedCheckpoint != null && explicitUrl.trim().isEmpty()) {
+                    PilotCore.log("[CHECKPOINT] Resuming saved Delta key progress (${savedCheckpoint.completedTasks.size} task(s) done)")
+                }
 
                 if (targetUrl.isEmpty()) {
                     targetUrl = fetchFreshDeltaUrlFromAvailableClone(ctx, gen)
@@ -867,11 +1044,19 @@ object KeyAutomator {
                     return@Thread
                 }
 
+                saveCheckpoint(
+                    ctx,
+                    url = targetUrl,
+                    isNousigiPool = false,
+                    completedTasks = savedCheckpoint?.completedTasks ?: emptyList(),
+                    collectedKeys = savedCheckpoint?.collectedKeys ?: emptyList()
+                )
                 openInAppWebConsole(ctx, targetUrl, interactiveLogin = false)
-                val outcome = solvePortalInsideWebView(ctx, gen, isNousigiPool = false)
+                val outcome = solvePortalInsideWebView(ctx, gen, isNousigiPool = false, initialCheckpoint = savedCheckpoint)
 
                 if (outcome == PortalOutcome.EXPIRED_LINK && !cancelFlag.get() && runGeneration.get() == gen) {
                     destroyWebViewConsole()
+                    clearCheckpoint(ctx)
                     PilotCore.log("[DELTA-KEY] PlatoRelay link is EXPIRED/INVALID — clearing saved URL & fetching fresh link...")
                     updateBanner("EXPIRED LINK -> RE-FETCHING FROM CLONE")
                     val cfg = Rejoiner.loadConfig(ctx)
@@ -879,6 +1064,7 @@ object KeyAutomator {
 
                     val freshUrl = fetchFreshDeltaUrlFromAvailableClone(ctx, gen)
                     if (freshUrl.isNotEmpty() && !cancelFlag.get() && runGeneration.get() == gen) {
+                        saveCheckpoint(ctx, url = freshUrl, isNousigiPool = false)
                         openInAppWebConsole(ctx, freshUrl, interactiveLogin = false)
                         solvePortalInsideWebView(ctx, gen, isNousigiPool = false)
                     } else if (!cancelFlag.get()) {
@@ -900,13 +1086,25 @@ object KeyAutomator {
         cancelFlag.set(false)
         val gen = runGeneration.incrementAndGet()
         running.set(true)
+        currentIsNousigiPool = true
         updateBanner("NOUSIGI 5-KEY: IN-APP CONSOLE")
 
         Thread {
             try {
                 PilotCore.enableSystemAdBlocker()
-                openInAppWebConsole(ctx, portalUrl, interactiveLogin = false)
-                solvePortalInsideWebView(ctx, gen, isNousigiPool = true)
+                val savedCheckpoint = loadCheckpoint(ctx)?.takeIf { it.isNousigiPool }
+                val effectiveUrl = portalUrl.trim().ifEmpty { savedCheckpoint?.url.orEmpty() }
+                if (effectiveUrl.isEmpty()) return@Thread
+
+                saveCheckpoint(
+                    ctx,
+                    url = effectiveUrl,
+                    isNousigiPool = true,
+                    completedTasks = savedCheckpoint?.completedTasks ?: emptyList(),
+                    collectedKeys = savedCheckpoint?.collectedKeys ?: emptyList()
+                )
+                openInAppWebConsole(ctx, effectiveUrl, interactiveLogin = false)
+                solvePortalInsideWebView(ctx, gen, isNousigiPool = true, initialCheckpoint = savedCheckpoint)
             } finally {
                 destroyWebViewConsole()
                 if (runGeneration.get() == gen) {
@@ -923,17 +1121,14 @@ object KeyAutomator {
         CANCELLED_OR_TIMEOUT
     }
 
-    /**
-     * Strict sequential LootLabs solver:
-     * 1. Collects all task rows in top-to-bottom order (Task 1 -> Task 2 -> Task 3 -> Task 4).
-     * 2. Taps Task 1 ONCE via normalized screen touch + DOM click, then waits quietly until its checkmark appears.
-     *    (If no timer/spinner starts within 10s because the page was still hydrating, re-taps once.)
-     * 3. Moves to Task 2, waits until checked, then Task 3, then Task 4 ('CONFIRM YOU ARE HUMAN').
-     * 4. When 'Complete the quick check below' opens, taps the Turnstile checkbox below it and clicks 'Continue'.
-     * 5. Once all tasks are checked, clicks 'CLAIM REWARD'.
-     */
-    private fun solvePortalInsideWebView(ctx: Context, gen: Long, isNousigiPool: Boolean): PortalOutcome {
-        val collectedKeys = LinkedHashSet<String>()
+    private fun solvePortalInsideWebView(
+        ctx: Context,
+        gen: Long,
+        isNousigiPool: Boolean,
+        initialCheckpoint: KeyCheckpoint? = null
+    ): PortalOutcome {
+        val collectedKeys = LinkedHashSet<String>(initialCheckpoint?.collectedKeys ?: emptyList())
+        val completedTasks = LinkedHashSet<String>(initialCheckpoint?.completedTasks ?: emptyList())
         val targetCount = if (isNousigiPool) 5 else 1
         val deadline = System.currentTimeMillis() + (if (isNousigiPool) 360_000L else 300_000L)
 
@@ -1087,10 +1282,8 @@ object KeyAutomator {
                     const firstLine = low.split('\n')[0].trim().slice(0, 48);
                     if (!firstLine) continue;
 
-                    // Deduplicate nested elements sharing the same row or title
                     if (tasks.some(t => t.key === firstLine || Math.abs(t.top - r.top) < 20)) continue;
 
-                    // Detect checked/completed state
                     const svgHtml = (el.innerHTML || '').toLowerCase();
                     const isChecked = low.includes('completed') || low.includes('verified') || low.includes('done') ||
                         low.includes('✓') || low.includes('✔') ||
@@ -1098,7 +1291,6 @@ object KeyAutomator {
                         svgHtml.includes('#16a34a') || svgHtml.includes('#4ade80') ||
                         svgHtml.includes('34, 197, 94') || svgHtml.includes('16, 185, 129');
 
-                    // Only count REAL running timers/spinners (never static <circle> inside unstarted arrow icons!)
                     const noEstLow = low.replace(/~\s*\d+\s*sec/g, '');
                     const hasCountdown = /\b\d+\s*s\b/.test(noEstLow) || /\b0:\d{2}\b/.test(noEstLow) ||
                         noEstLow.includes('checking') || noEstLow.includes('in progress');
@@ -1122,6 +1314,7 @@ object KeyAutomator {
                     if (t.isChecked) {
                         if (window.__pilotActiveTask && window.__pilotActiveTask.key === t.key) {
                             window.__pilotActiveTask = null;
+                            return 'TASK_DONE:' + t.shortTitle;
                         }
                         continue;
                     }
@@ -1130,7 +1323,6 @@ object KeyAutomator {
                     const isSameActive = active && active.key === t.key;
                     const elapsedMs = isSameActive ? (now - active.ts) : 999999;
 
-                    // Wait quietly if it is actively spinning OR within 10s of our click OR locked within 210s while spinning
                     if (t.isActivelySpinning || (isSameActive && elapsedMs < 10000)) {
                         if (!isSameActive) {
                             window.__pilotActiveTask = { key: t.key, ts: now, retries: 0 };
@@ -1138,7 +1330,6 @@ object KeyAutomator {
                         return 'WAIT_TASK:' + (i + 1) + '/' + tasks.length + ':' + t.shortTitle;
                     }
 
-                    // If we clicked it >10s ago and NO timer/spinner started (e.g. page was still hydrating), allow 1 clean re-tap; otherwise keep waiting up to 210s
                     if (isSameActive && elapsedMs < 210000 && (active.retries || 0) >= 1) {
                         return 'WAIT_TASK:' + (i + 1) + '/' + tasks.length + ':' + t.shortTitle;
                     }
@@ -1153,10 +1344,7 @@ object KeyAutomator {
                     const cx = freshRect.left + (freshRect.width * 0.50);
                     const cy = freshRect.top + (freshRect.height * 0.50);
 
-                    const href = t.el.getAttribute('href') || (t.el.closest('a') ? t.el.closest('a').getAttribute('href') : '') || '';
-                    if (href.startsWith('http') && !href.includes(location.hostname)) {
-                        try { fetch(href, { mode: 'no-cors', credentials: 'omit' }).catch(() => {}); } catch (e) {}
-                    }
+                    // Intentionally skip background fetch() on video/task URLs to avoid Chromium memory spikes
                     fireClick(t.el);
 
                     return 'TASK_NORM:' + (cx / vw).toFixed(4) + ',' + (cy / vh).toFixed(4) + ',' +
@@ -1172,7 +1360,7 @@ object KeyAutomator {
 
             val clip = readClipboard(ctx)
             if (looksLikeValidKey(clip) && clip !in collectedKeys) {
-                if (onCapturedKey(ctx, clip, collectedKeys, targetCount, isNousigiPool)) {
+                if (onCapturedKey(ctx, clip, collectedKeys, completedTasks, targetCount, isNousigiPool)) {
                     return PortalOutcome.SUCCESS
                 }
             }
@@ -1181,15 +1369,31 @@ object KeyAutomator {
             when {
                 domRes == "EXPIRED" -> {
                     updateBanner("EXPIRED LINK DETECTED")
+                    clearCheckpoint(ctx)
                     return PortalOutcome.EXPIRED_LINK
                 }
                 domRes.startsWith("KEY:") -> {
                     val extractedKey = domRes.removePrefix("KEY:").trim()
                     if (looksLikeValidKey(extractedKey) && extractedKey !in collectedKeys) {
                         setClipboard(ctx, extractedKey)
-                        if (onCapturedKey(ctx, extractedKey, collectedKeys, targetCount, isNousigiPool)) {
+                        if (onCapturedKey(ctx, extractedKey, collectedKeys, completedTasks, targetCount, isNousigiPool)) {
                             return PortalOutcome.SUCCESS
                         }
+                    }
+                }
+                domRes.startsWith("TASK_DONE:") -> {
+                    val doneLabel = domRes.removePrefix("TASK_DONE:").trim()
+                    if (doneLabel.isNotEmpty()) {
+                        completedTasks.add(doneLabel)
+                        saveCheckpoint(
+                            ctx,
+                            url = currentPortalUrl,
+                            isNousigiPool = isNousigiPool,
+                            completedTasks = completedTasks.toList(),
+                            collectedKeys = collectedKeys.toList()
+                        )
+                        updateBanner("✅ TASK DONE: $doneLabel")
+                        PilotCore.log("[CHECKPOINT] Saved completed task '$doneLabel' (${completedTasks.size} done)")
                     }
                 }
                 domRes.startsWith("VERIFY_NORM:") -> {
@@ -1209,6 +1413,13 @@ object KeyAutomator {
                         val nx = parts[0].toFloatOrNull() ?: 0.5f
                         val ny = parts[1].toFloatOrNull() ?: 0.5f
                         val taskLabel = parts[2].trim()
+                        saveCheckpoint(
+                            ctx,
+                            url = currentPortalUrl,
+                            isNousigiPool = isNousigiPool,
+                            completedTasks = completedTasks.toList(),
+                            collectedKeys = collectedKeys.toList()
+                        )
                         updateBanner("🎯 STARTED TASK $taskLabel")
                         PilotCore.log("[TASK] Tapped $taskLabel at norm ($nx, $ny) — waiting for checkmark")
                         tapWebViewNormalizedPoint(nx, ny)
@@ -1243,12 +1454,14 @@ object KeyAutomator {
         ctx: Context,
         key: String,
         collectedKeys: LinkedHashSet<String>,
+        completedTasks: LinkedHashSet<String>,
         targetCount: Int,
         isNousigiPool: Boolean
     ): Boolean {
         collectedKeys.add(key)
         PilotCore.log("[KEY] Captured key (${collectedKeys.size}/$targetCount)")
         if (!isNousigiPool) {
+            clearCheckpoint(ctx)
             updateBanner("🔑 DELTA KEY CAPTURED!")
             PilotCore.onAlert?.invoke("🔑 Delta Key Ready", "Captured & copied Delta key to clipboard via Pilot Web Console.")
             return true
@@ -1259,9 +1472,18 @@ object KeyAutomator {
                 updateNousigiKeyEverywhere(ctx, pool[0].key)
             }
             if (collectedKeys.size >= targetCount) {
+                clearCheckpoint(ctx)
                 updateBanner("👑 NOUSIGI 5/5 KEYS READY")
                 PilotCore.onAlert?.invoke("👑 5-Key Pool Complete", "Collected all 5 Nousigi keys on **$hostCloud**. Run `!distributekeys`.")
                 return true
+            } else {
+                saveCheckpoint(
+                    ctx,
+                    url = currentPortalUrl,
+                    isNousigiPool = true,
+                    completedTasks = completedTasks.toList(),
+                    collectedKeys = collectedKeys.toList()
+                )
             }
             return false
         }
