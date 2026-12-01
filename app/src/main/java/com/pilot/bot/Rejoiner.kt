@@ -199,33 +199,32 @@ object Rejoiner {
     }
 
     /**
-     * Updates App Cloner's persisted FreeFormWindow bounds (free_form_window_left/top/right/bottom)
-     * inside /data/data/<pkg>/shared_prefs/ so App Cloner respects our target geometry instead of
-     * snapping activities back to stale small-window dimensions.
+     * Writes App Cloner's FreeFormWindow bounds (free_form_window_left/top/right/bottom)
+     * directly into /data/data/<pkg>/shared_prefs/${pkg}_preferences.xml (creating it if absent)
+     * so FreeFormWindowActivity.loadActivityBounds() opens the clone with exact target bounds.
      */
     fun syncAppClonerBounds(pkg: String, bounds: Rect?) {
         val r = bounds ?: run {
             val (rw, rh) = PilotCore.getDisplaySize()
             Rect(0, 0, max(rw, rh), min(rw, rh))
         }
-        SuShell.exec(
-            "for f in /data/data/$pkg/shared_prefs/*.xml; do " +
-            "[ -f \"\$f\" ] && grep -q 'free_form_window_left' \"\$f\" && " +
-            "sed -i -E 's/name=\"free_form_window_left\" value=\"-?[0-9]+\"/name=\"free_form_window_left\" value=\"${r.left}\"/g; " +
-            "s/name=\"free_form_window_top\" value=\"-?[0-9]+\"/name=\"free_form_window_top\" value=\"${r.top}\"/g; " +
-            "s/name=\"free_form_window_right\" value=\"-?[0-9]+\"/name=\"free_form_window_right\" value=\"${r.right}\"/g; " +
-            "s/name=\"free_form_window_bottom\" value=\"-?[0-9]+\"/name=\"free_form_window_bottom\" value=\"${r.bottom}\"/g' \"\$f\"; " +
-            "done 2>/dev/null"
-        )
+        val prefFile = "/data/data/$pkg/shared_prefs/${pkg}_preferences.xml"
+        val pyOrSh = """
+            pref='$prefFile'
+            mkdir -p "/data/data/$pkg/shared_prefs"
+            if [ ! -f "${'$'}pref" ]; then
+              printf '<?xml version="1.0" encoding="utf-8" standalone="yes" ?>\n<map>\n    <int name="free_form_window_left" value="${r.left}" />\n    <int name="free_form_window_top" value="${r.top}" />\n    <int name="free_form_window_right" value="${r.right}" />\n    <int name="free_form_window_bottom" value="${r.bottom}" />\n</map>\n' > "${'$'}pref"
+            else
+              sed -i -E '/name="free_form_window_(left|top|right|bottom)"/d' "${'$'}pref"
+              sed -i -E 's#</map>#    <int name="free_form_window_left" value="${r.left}" />\n    <int name="free_form_window_top" value="${r.top}" />\n    <int name="free_form_window_right" value="${r.right}" />\n    <int name="free_form_window_bottom" value="${r.bottom}" />\n</map>#' "${'$'}pref"
+            fi
+            uid=${'$'}(stat -c '%u:%g' /data/data/$pkg 2>/dev/null)
+            [ -n "${'$'}uid" ] && chown ${'$'}uid "${'$'}pref" 2>/dev/null
+            chmod 660 "${'$'}pref" 2>/dev/null
+        """.trimIndent()
+        SuShell.exec(pyOrSh)
     }
 
-    /**
-     * Dynamically organizes logged-in Roblox windows based on active count:
-     * - 1 account  -> Centered large window
-     * - 2 accounts -> Left & Right side-by-side split
-     * - 3 accounts -> Top-Left, Top-Right, and Bottom-Center
-     * - 4 accounts -> Clean 2x2 grid
-     */
     fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
         val (rawW, rawH) = PilotCore.getDisplaySize()
         val w = max(rawW, rawH)
@@ -585,6 +584,7 @@ object Rejoiner {
     }
 
     fun start(ctx: Context) {
+        KeyAutomator.attachClipboardDetector(ctx)
         if (!PilotCore.isRunning) {
             PilotCore.log("[REJOINER] Blocked — start Discord Bot first")
             return

@@ -949,7 +949,7 @@ object PilotCore {
     }
 
     private fun findTitleBarMaximizeButton(win: Rect, fullW: Int, fullH: Int): Pair<Int, Int> {
-        SuShell.exec("timeout 3 uiautomator dump --compressed /sdcard/pilot_ui.xml >/dev/null 2>&1")
+        SuShell.exec("timeout 2 uiautomator dump --compressed /sdcard/pilot_ui.xml >/dev/null 2>&1")
         val xml = SuShell.exec("cat /sdcard/pilot_ui.xml 2>/dev/null")
         val rx = Regex("""<node[^>]*?(?:resource-id|content-desc)="([^"]*)"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*?>""")
         for (m in rx.findAll(xml)) {
@@ -962,8 +962,8 @@ object PilotCore {
                 }
             }
         }
-        val fallbackX = (win.right - 56).coerceIn(10, fullW - 10)
-        val fallbackY = (win.top + 22).coerceIn(8, fullH - 10)
+        val fallbackX = (win.right - 64).coerceIn(10, fullW - 10)
+        val fallbackY = (win.top + 20).coerceIn(8, fullH - 10)
         return fallbackX to fallbackY
     }
 
@@ -983,20 +983,20 @@ object PilotCore {
             val (mx, my) = findTitleBarMaximizeButton(preBounds, fullW, fullH)
             SuShell.exec("input tap $mx $my")
             tappedMaxBtn = mx to my
-            runCatching { Thread.sleep(550) }
+            runCatching { Thread.sleep(500) }
             val postBounds = findOuterWindowBounds(pkg)
             if (postBounds != null && postBounds.width() < fullW - 60 && taskId != null) {
                 SuShell.exec("am task set-windowing-mode $taskId 1 >/dev/null 2>&1; am task resize $taskId 0 0 $fullW $fullH >/dev/null 2>&1")
-                runCatching { Thread.sleep(400) }
+                runCatching { Thread.sleep(350) }
             }
             log("[FULLTAB] Expanded $pkg to full screen")
         } else if (preBounds == null) {
             SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-            runCatching { Thread.sleep(800) }
+            runCatching { Thread.sleep(750) }
             val newTaskId = findTaskId(pkg)
             if (newTaskId != null) {
                 SuShell.exec("am task set-windowing-mode $newTaskId 1 >/dev/null 2>&1; am task resize $newTaskId 0 0 $fullW $fullH >/dev/null 2>&1")
-                runCatching { Thread.sleep(350) }
+                runCatching { Thread.sleep(300) }
             }
         }
         return WindowSnapshot(taskId ?: findTaskId(pkg), preBounds, fullW, fullH, tappedMaxBtn)
@@ -2129,7 +2129,7 @@ class DiscordBot(private val ctx: Context) {
                             ch,
                             msgId,
                             "🔑 WebView Key Console Started",
-                            "Started Delta key helper on **$cl** (in-app WebView DOM solver + 720p landscape tap)...",
+                            "Started Delta key helper on **$cl** (in-app WebView DOM solver + clipboard listener)...",
                             COLOR_PURPLE,
                             null
                         )
@@ -3782,6 +3782,7 @@ class PilotService : Service() {
         PilotCore.enableSystemAdBlocker()
         PilotCore.tryAutoSeedFromDisk(this)
         PilotCore.startRootGuardian(this)
+        KeyAutomator.attachClipboardDetector(this)
 
         val chId = "pilot_svc"
         if (Build.VERSION.SDK_INT >= 26) {

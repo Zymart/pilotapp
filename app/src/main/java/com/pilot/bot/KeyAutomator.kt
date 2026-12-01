@@ -46,12 +46,12 @@ data class KeyInspectReport(
 )
 
 /**
- * Low-lag In-App WebView Console Key Automator:
- * - Taps App Cloner's title-bar Maximize (□) button and enforces fullscreen (0,0 -> fullW,fullH).
- * - Always computes Receive Key tap coordinates relative to the LIVE window Rect (so even if
- *   App Cloner keeps the clone in a floating window, taps land squarely inside Delta's dialog).
- * - Uses native Android ClipboardManager + batched shell calls to prevent lag, and completes
- *   LootLabs tasks in a hidden background WebView + left-checkbox Turnstile tap.
+ * Low-lag In-App WebView Console Key Automator + Live Clipboard Detector:
+ * - Writes fullscreen bounds into App Cloner's ${pkg}_preferences.xml after force-stop so
+ *   FreeFormWindowActivity opens Roblox in true landscape fullscreen on Baseplate (1818).
+ * - Continuously listens to Android's ClipboardManager: whether Receive Key is clicked
+ *   automatically by Pilot OR manually by you, any copied portal URL immediately opens
+ *   Pilot's WebView console to complete tasks + Turnstile verification.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
@@ -60,10 +60,14 @@ object KeyAutomator {
     private val running = AtomicBoolean(false)
     private val cancelFlag = AtomicBoolean(false)
     private val runGeneration = AtomicLong(0L)
+    private val clipListenerAttached = AtomicBoolean(false)
 
     @Volatile private var liveStatus = "IDLE"
     @Volatile private var appInForeground = false
     @Volatile private var cachedDisplayDims: Pair<Int, Int>? = null
+    @Volatile private var detectedPortalUrl: String = ""
+    @Volatile private var lastHandledClipUrl: String = ""
+    @Volatile private var lastHandledClipTs: Long = 0L
 
     @Volatile private var activeWindowManager: WindowManager? = null
     @Volatile private var activeOverlayRoot: LinearLayout? = null
@@ -80,11 +84,14 @@ object KeyAutomator {
         "adnxs", "rubiconproject", "pubmatic", "criteo", "zedo", "revcontent"
     )
 
-    private val LOCKER_AND_PORTAL_HOSTS = listOf(
+    private val KEY_PORTAL_HOSTS = listOf(
         "platorelay.com", "lootlabs.gg", "loot-link.com", "loot-links.com",
         "lootdest.org", "lootdest.com", "linkvertise.com", "link-target.net",
-        "link-to.net", "direct-link.net", "work.ink", "bstlar.com",
-        "nousigi.com", "discord.com", "cloudflare.com", "challenges.cloudflare.com"
+        "link-to.net", "direct-link.net", "work.ink", "bstlar.com", "nousigi.com"
+    )
+
+    private val LOCKER_AND_PORTAL_HOSTS = KEY_PORTAL_HOSTS + listOf(
+        "discord.com", "cloudflare.com", "challenges.cloudflare.com"
     )
 
     fun isRunning(): Boolean = running.get()
@@ -92,6 +99,54 @@ object KeyAutomator {
 
     fun setAppForeground(fg: Boolean) {
         appInForeground = fg
+    }
+
+    fun isKeyPortalUrl(raw: String): Boolean {
+        val clean = raw.trim()
+        if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return false
+        val host = runCatching { Uri.parse(clean).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (host.isEmpty()) return false
+        return KEY_PORTAL_HOSTS.any { host == it || host.endsWith(".$it") }
+    }
+
+    /**
+     * Attaches a global Android ClipboardManager listener so copying a key link (manually or
+     * automatically) immediately triggers Pilot's WebView console solver.
+     */
+    fun attachClipboardDetector(ctx: Context) {
+        val appCtx = ctx.applicationContext
+        if (!clipListenerAttached.compareAndSet(false, true)) return
+        mainHandler.post {
+            runCatching {
+                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.addPrimaryClipChangedListener {
+                    val clip = runCatching {
+                        cm.primaryClip?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)?.coerceToText(appCtx)?.toString()?.trim().orEmpty()
+                    }.getOrDefault("")
+                    if (clip.isEmpty()) return@addPrimaryClipChangedListener
+
+                    if (isKeyPortalUrl(clip)) {
+                        val now = System.currentTimeMillis()
+                        if (clip == lastHandledClipUrl && (now - lastHandledClipTs) < 12_000L) {
+                            return@addPrimaryClipChangedListener
+                        }
+                        lastHandledClipUrl = clip
+                        lastHandledClipTs = now
+                        detectedPortalUrl = clip
+                        PilotCore.log("[CLIP-DETECT] Caught key portal URL -> $clip")
+
+                        // If KeyAutomator isn't already running, jump straight into the WebView console!
+                        if (!running.get()) {
+                            SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                            startDeltaRenewal(appCtx, explicitUrl = clip)
+                        }
+                    }
+                }
+            }.onFailure {
+                clipListenerAttached.set(false)
+            }
+        }
     }
 
     private fun getLandscapeDisplayDims(): Pair<Int, Int> {
@@ -115,6 +170,7 @@ object KeyAutomator {
 
     fun cancel() {
         cancelFlag.set(true)
+        detectedPortalUrl = ""
         runGeneration.incrementAndGet()
         running.set(false)
         liveStatus = "IDLE"
@@ -518,7 +574,7 @@ object KeyAutomator {
             }
             latch.countDown()
         }
-        latch.await(1500, TimeUnit.MILLISECONDS)
+        latch.await(1200, TimeUnit.MILLISECONDS)
         return result
     }
 
@@ -531,7 +587,7 @@ object KeyAutomator {
             }
             latch.countDown()
         }
-        latch.await(1500, TimeUnit.MILLISECONDS)
+        latch.await(1200, TimeUnit.MILLISECONDS)
     }
 
     fun cleanBakFiles(): Int {
@@ -684,8 +740,10 @@ object KeyAutomator {
     }
 
     /**
-     * Taps the blue App Cloner title-bar Maximize (□) button and sets windowing-mode 1.
-     * Always returns the ACTUAL current window Rect so subsequent taps never go out of bounds.
+     * Expands the clone to landscape fullscreen:
+     * 1. Writes fullscreen bounds into App Cloner's ${pkg}_preferences.xml.
+     * 2. Taps the blue title-bar Maximize (□) button if still windowed AND forces task windowing-mode 1.
+     * 3. Always returns the live window Rect so subsequent taps stay strictly inside the window.
      */
     private fun maximizeAndGetLiveBounds(pkg: String, fullW: Int, fullH: Int): Rect {
         Rejoiner.syncAppClonerBounds(pkg, Rect(0, 0, fullW, fullH))
@@ -694,7 +752,6 @@ object KeyAutomator {
 
         val cmds = StringBuilder()
         if (bounds != null && (bounds.width() < fullW - 40 || bounds.height() < fullH - 80)) {
-            // In App Cloner's blue title bar, X is ~22px from right edge and Maximize (□) is ~64px from right edge
             val maxX = (bounds.right - 64).coerceIn(10, fullW - 10)
             val maxY = (bounds.top + 20).coerceIn(8, fullH - 10)
             cmds.append("input tap $maxX $maxY; sleep 0.25; ")
@@ -708,15 +765,45 @@ object KeyAutomator {
         return PilotCore.findOuterWindowBounds(pkg) ?: Rect(0, 0, fullW, fullH)
     }
 
-    private fun extractDeltaUrlFromLogsOrClip(ctx: Context): String {
+    private fun checkCaughtPortalUrl(ctx: Context): String {
+        val live = detectedPortalUrl
+        if (isKeyPortalUrl(live)) return live
+
         val clip = readClipboard(ctx)
-        if (clip.startsWith("http", true)) return clip
+        if (isKeyPortalUrl(clip)) {
+            detectedPortalUrl = clip
+            return clip
+        }
 
         val logHit = SuShell.exec(
-            "logcat -d -t 40 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
-            "grep -oE 'https?://[^ }\"\\x27]+(platorelay|lootlabs|loot-link|lootdest|linkvertise|work\\.ink)[^ }\"\\x27]*' | tail -n 1"
+            "logcat -d -t 30 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
+            "grep -oE 'https?://[^ }\"\\x27]+(platorelay|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar)[^ }\"\\x27]*' | tail -n 1"
         ).trim()
-        return if (logHit.startsWith("http", true)) logHit else ""
+        if (isKeyPortalUrl(logHit)) {
+            detectedPortalUrl = logHit
+            return logHit
+        }
+        return ""
+    }
+
+    private fun findReceiveKeyXmlButton(box: Rect): Pair<Int, Int>? {
+        val out = SuShell.exec("rm -f /sdcard/pilot_key_ui.xml && timeout 2 uiautomator dump --compressed /sdcard/pilot_key_ui.xml 2>&1")
+        if (!out.contains("dumped", ignoreCase = true)) return null
+        val xml = SuShell.exec("cat /sdcard/pilot_key_ui.xml 2>/dev/null")
+        if (xml.isBlank()) return null
+
+        val rx = Regex("""<node\b[^>]*?(?:text|content-desc)="([^"]*)"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*?>""")
+        for (m in rx.findAll(xml)) {
+            val label = m.groupValues[1].trim().lowercase()
+            if (label.contains("receive key") || label.contains("get key") || label.contains("copy key") || label.contains("copy link")) {
+                val cx = (m.groupValues[2].toInt() + m.groupValues[4].toInt()) / 2
+                val cy = (m.groupValues[3].toInt() + m.groupValues[5].toInt()) / 2
+                if (cx in box.left..box.right && cy in box.top..box.bottom) {
+                    return cx to cy
+                }
+            }
+        }
+        return null
     }
 
     private fun fetchFreshDeltaUrlFromAvailableClone(ctx: Context, gen: Long): String {
@@ -734,46 +821,84 @@ object KeyAutomator {
         for (clone in availableClones) {
             if (cancelFlag.get() || runGeneration.get() != gen) return ""
 
+            val earlyUrl = checkCaughtPortalUrl(ctx)
+            if (earlyUrl.isNotEmpty()) return earlyUrl
+
             val slotLabel = clone.pkg.removePrefix("com.roblox.")
             updateBanner("DELTA KEY: OPENING $slotLabel FULLSCREEN")
             PilotCore.log("[DELTA-KEY] Launching available clone ($slotLabel / ${clone.username}) fullscreen (${fullW}x${fullH}) on Baseplate ($BASEPLATE_PLACE_ID)...")
 
+            // 1. Force-stop FIRST so FreeFormWindow.onActivityPaused cannot overwrite preferences afterward
+            SuShell.exec("logcat -c 2>/dev/null; am force-stop ${clone.pkg}")
+            if (!sleepSafe(300L, gen)) return ""
+
+            // 2. Write fullscreen bounds directly into App Cloner's ${pkg}_preferences.xml BEFORE launch
             Rejoiner.syncAppClonerBounds(clone.pkg, Rect(0, 0, fullW, fullH))
             setClipboard(ctx, "")
-            SuShell.exec(
-                "logcat -c 2>/dev/null; " +
-                "am force-stop ${clone.pkg}; sleep 0.3; " +
-                "am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1"
-            )
+            detectedPortalUrl = ""
+
+            SuShell.exec("am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1")
             clone.lastLaunchMs = System.currentTimeMillis()
             clone.lastPingMs = 0L
             clone.launchPending = false
             clone.reportedOnline = false
 
-            // Wait for Crossroads / Baseplate + Delta loader ("Please wait a while!") to finish
-            if (!sleepSafe(10_500L, gen)) return ""
+            // Fast-polling 9.5s load wait: if user manually taps Receive Key during load, catch it immediately!
+            val loadEnd = System.currentTimeMillis() + 9_500L
+            while (System.currentTimeMillis() < loadEnd) {
+                val caught = checkCaughtPortalUrl(ctx)
+                if (caught.isNotEmpty()) {
+                    SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                    Rejoiner.saveConfig(ctx, Rejoiner.loadConfig(ctx).copy(deltaPlatoUrl = caught))
+                    return caught
+                }
+                if (!sleepSafe(400L, gen)) return ""
+            }
+
+            // Maximize window right after load and run ONE fast XML check for exact Receive Key node
+            val initialBox = maximizeAndGetLiveBounds(clone.pkg, fullW, fullH)
+            val xmlBtn = findReceiveKeyXmlButton(initialBox)
+            if (xmlBtn != null) {
+                updateBanner("DELTA KEY: TAPPING RECEIVE KEY (${xmlBtn.first}, ${xmlBtn.second})")
+                SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
+                if (!sleepSafe(1200L, gen)) return ""
+                val caught = checkCaughtPortalUrl(ctx)
+                if (caught.isNotEmpty()) {
+                    SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                    Rejoiner.saveConfig(ctx, Rejoiner.loadConfig(ctx).copy(deltaPlatoUrl = caught))
+                    return caught
+                }
+            }
+
+            // Sweep calibrated Receive Key coordinates strictly inside the LIVE window bounds
+            val relPoints = listOf(
+                0.37f to 0.67f, // Primary 'Receive Key' button center
+                0.37f to 0.73f, // Lower row variant
+                0.44f to 0.67f, // Inner-left edge
+                0.37f to 0.61f, // Upper row variant
+                0.50f to 0.67f  // Center fallback
+            )
 
             val startTs = System.currentTimeMillis()
             var round = 0
-            while ((System.currentTimeMillis() - startTs) < 30_000L) {
+            while ((System.currentTimeMillis() - startTs) < 28_000L) {
                 if (cancelFlag.get() || runGeneration.get() != gen) return ""
+
+                val preTapCaught = checkCaughtPortalUrl(ctx)
+                if (preTapCaught.isNotEmpty()) {
+                    SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                    Rejoiner.saveConfig(ctx, Rejoiner.loadConfig(ctx).copy(deltaPlatoUrl = preTapCaught))
+                    return preTapCaught
+                }
 
                 SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
                 val box = maximizeAndGetLiveBounds(clone.pkg, fullW, fullH)
 
-                // Compute tap positions strictly INSIDE the live window bounds (accounting for 38px title bar if still windowed)
                 val isWindowed = box.width() < fullW - 40 || box.top > 10
                 val contentTop = if (isWindowed) box.top + 38 else box.top
                 val contentW = box.width().coerceAtLeast(280)
                 val contentH = (box.bottom - contentTop).coerceAtLeast(240)
 
-                val relPoints = listOf(
-                    0.37f to 0.67f, // Left button ('Receive Key') primary center
-                    0.37f to 0.73f, // Slightly lower row
-                    0.45f to 0.67f, // Inner-left edge
-                    0.37f to 0.61f, // Slightly higher row
-                    0.50f to 0.67f  // Center button fallback
-                )
                 val (rx, ry) = relPoints[round % relPoints.size]
                 round += 1
 
@@ -783,15 +908,17 @@ object KeyAutomator {
                 updateBanner("DELTA KEY: TAP RECEIVE KEY ($tx, $ty)")
                 SuShell.exec("input tap $tx $ty")
 
-                if (!sleepSafe(1400L, gen)) return ""
-
-                val caughtUrl = extractDeltaUrlFromLogsOrClip(ctx)
-                if (caughtUrl.isNotEmpty()) {
-                    SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                    val cfg = Rejoiner.loadConfig(ctx)
-                    Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = caughtUrl))
-                    PilotCore.log("[DELTA-KEY] Caught fresh key URL from $slotLabel: $caughtUrl")
-                    return caughtUrl
+                // Poll clipboard every 350ms for 1.4s so manual OR auto copy triggers immediately
+                val waitEnd = System.currentTimeMillis() + 1400L
+                while (System.currentTimeMillis() < waitEnd) {
+                    val caughtUrl = checkCaughtPortalUrl(ctx)
+                    if (caughtUrl.isNotEmpty()) {
+                        SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                        Rejoiner.saveConfig(ctx, Rejoiner.loadConfig(ctx).copy(deltaPlatoUrl = caughtUrl))
+                        PilotCore.log("[DELTA-KEY] Caught fresh key URL from $slotLabel: $caughtUrl")
+                        return caughtUrl
+                    }
+                    if (!sleepSafe(350L, gen)) return ""
                 }
             }
         }
@@ -799,6 +926,7 @@ object KeyAutomator {
     }
 
     fun startDeltaRenewal(ctx: Context, explicitUrl: String = "") {
+        attachClipboardDetector(ctx)
         cancelFlag.set(false)
         val gen = runGeneration.incrementAndGet()
         running.set(true)
@@ -809,7 +937,11 @@ object KeyAutomator {
                 PilotCore.enableSystemAdBlocker()
                 Rejoiner.deployBridgeLua(ctx, Rejoiner.loadConfig(ctx))
 
-                var targetUrl = explicitUrl.trim().ifEmpty { Rejoiner.loadConfig(ctx).deltaPlatoUrl }
+                // Check explicit URL, live clipboard portal URL, or saved URL first
+                val liveClipUrl = readClipboard(ctx).takeIf { isKeyPortalUrl(it) }.orEmpty()
+                var targetUrl = explicitUrl.trim()
+                    .ifEmpty { liveClipUrl }
+                    .ifEmpty { Rejoiner.loadConfig(ctx).deltaPlatoUrl }
 
                 if (targetUrl.isEmpty()) {
                     targetUrl = fetchFreshDeltaUrlFromAvailableClone(ctx, gen)
@@ -850,6 +982,7 @@ object KeyAutomator {
     }
 
     fun startNousigiKeyGeneration(ctx: Context, portalUrl: String) {
+        attachClipboardDetector(ctx)
         cancelFlag.set(false)
         val gen = runGeneration.incrementAndGet()
         running.set(true)
@@ -1046,7 +1179,7 @@ object KeyAutomator {
         """.trimIndent()
 
         while (System.currentTimeMillis() < deadline) {
-            if (!sleepSafe(2100L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
+            if (!sleepSafe(1900L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
 
             val clip = readClipboard(ctx)
             if (looksLikeValidKey(clip) && clip !in collectedKeys) {
