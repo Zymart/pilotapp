@@ -47,12 +47,11 @@ data class KeyInspectReport(
 
 /**
  * Low-lag In-App WebView Console Key Automator:
- * - Syncs App Cloner FreeFormWindow bounds to fullscreen (0,0 -> fullW,fullH) and maximizes
- *   any available logged-in Roblox clone on Baseplate (1818) for reliable Receive Key taps.
- * - Uses native Android ClipboardManager + batched shell calls (no uiautomator/dumpsys spam)
- *   to eliminate device lag, and immediately closes Chrome if Delta's Loader.openWebsite() fires.
- * - Runs LootLabs tasks in parallel in a hidden background WebView so the main page never resets,
- *   taps the left checkbox on 'Confirm you are human' / Cloudflare widgets, and clicks 'Done'.
+ * - Taps App Cloner's title-bar Maximize (□) button and enforces fullscreen (0,0 -> fullW,fullH).
+ * - Always computes Receive Key tap coordinates relative to the LIVE window Rect (so even if
+ *   App Cloner keeps the clone in a floating window, taps land squarely inside Delta's dialog).
+ * - Uses native Android ClipboardManager + batched shell calls to prevent lag, and completes
+ *   LootLabs tasks in a hidden background WebView + left-checkbox Turnstile tap.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
@@ -506,7 +505,6 @@ object KeyAutomator {
         }
     }
 
-    /** Zero-shell clipboard read using Android's ClipboardManager directly so polling never lags. */
     fun readClipboard(ctx: Context): String {
         var result = ""
         val latch = CountDownLatch(1)
@@ -686,18 +684,19 @@ object KeyAutomator {
     }
 
     /**
-     * Updates App Cloner's FreeFormWindow bounds (free_form_window_*) + Android task bounds
-     * in a single shell call so the clone opens in true landscape fullscreen without fighting App Cloner.
+     * Taps the blue App Cloner title-bar Maximize (□) button and sets windowing-mode 1.
+     * Always returns the ACTUAL current window Rect so subsequent taps never go out of bounds.
      */
-    private fun ensureCloneLandscapeFullscreen(pkg: String, fullW: Int, fullH: Int): Rect {
+    private fun maximizeAndGetLiveBounds(pkg: String, fullW: Int, fullH: Int): Rect {
         Rejoiner.syncAppClonerBounds(pkg, Rect(0, 0, fullW, fullH))
         val bounds = PilotCore.findOuterWindowBounds(pkg)
         val taskId = PilotCore.findTaskId(pkg)
 
         val cmds = StringBuilder()
         if (bounds != null && (bounds.width() < fullW - 40 || bounds.height() < fullH - 80)) {
-            val maxX = (bounds.right - 56).coerceIn(10, fullW - 10)
-            val maxY = (bounds.top + 22).coerceIn(8, fullH - 10)
+            // In App Cloner's blue title bar, X is ~22px from right edge and Maximize (□) is ~64px from right edge
+            val maxX = (bounds.right - 64).coerceIn(10, fullW - 10)
+            val maxY = (bounds.top + 20).coerceIn(8, fullH - 10)
             cmds.append("input tap $maxX $maxY; sleep 0.25; ")
         }
         if (taskId != null) {
@@ -706,15 +705,13 @@ object KeyAutomator {
         if (cmds.isNotEmpty()) {
             SuShell.exec(cmds.toString())
         }
-        val after = PilotCore.findOuterWindowBounds(pkg)
-        return if (after != null && after.width() > 300) after else Rect(0, 0, fullW, fullH)
+        return PilotCore.findOuterWindowBounds(pkg) ?: Rect(0, 0, fullW, fullH)
     }
 
     private fun extractDeltaUrlFromLogsOrClip(ctx: Context): String {
         val clip = readClipboard(ctx)
         if (clip.startsWith("http", true)) return clip
 
-        // Delta's Loader.openWebsite(url) fires Intent(ACTION_VIEW, url) — check recent ActivityTaskManager log
         val logHit = SuShell.exec(
             "logcat -d -t 40 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
             "grep -oE 'https?://[^ }\"\\x27]+(platorelay|lootlabs|loot-link|lootdest|linkvertise|work\\.ink)[^ }\"\\x27]*' | tail -n 1"
@@ -741,7 +738,6 @@ object KeyAutomator {
             updateBanner("DELTA KEY: OPENING $slotLabel FULLSCREEN")
             PilotCore.log("[DELTA-KEY] Launching available clone ($slotLabel / ${clone.username}) fullscreen (${fullW}x${fullH}) on Baseplate ($BASEPLATE_PLACE_ID)...")
 
-            // Pre-write fullscreen bounds into App Cloner's shared_prefs BEFORE launching
             Rejoiner.syncAppClonerBounds(clone.pkg, Rect(0, 0, fullW, fullH))
             setClipboard(ctx, "")
             SuShell.exec(
@@ -754,38 +750,43 @@ object KeyAutomator {
             clone.launchPending = false
             clone.reportedOnline = false
 
-            if (!sleepSafe(8_500L, gen)) return ""
-
-            val box = ensureCloneLandscapeFullscreen(clone.pkg, fullW, fullH)
-            val w = box.width().coerceAtLeast(fullW)
-            val h = box.height().coerceAtLeast(fullH)
-
-            // Calibrated Receive Key targets for Delta's centered landscape prompt
-            val tapGrid = listOf(
-                (box.left + (w * 0.37f).toInt()) to (box.top + (h * 0.66f).toInt()),
-                (box.left + (w * 0.37f).toInt()) to (box.top + (h * 0.72f).toInt()),
-                (box.left + (w * 0.45f).toInt()) to (box.top + (h * 0.66f).toInt()),
-                (box.left + (w * 0.37f).toInt()) to (box.top + (h * 0.60f).toInt()),
-                (box.left + (w * 0.56f).toInt()) to (box.top + (h * 0.66f).toInt())
-            )
+            // Wait for Crossroads / Baseplate + Delta loader ("Please wait a while!") to finish
+            if (!sleepSafe(10_500L, gen)) return ""
 
             val startTs = System.currentTimeMillis()
             var round = 0
-            while ((System.currentTimeMillis() - startTs) < 28_000L) {
+            while ((System.currentTimeMillis() - startTs) < 30_000L) {
                 if (cancelFlag.get() || runGeneration.get() != gen) return ""
 
-                val (tx, ty) = tapGrid[round % tapGrid.size]
+                SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+                val box = maximizeAndGetLiveBounds(clone.pkg, fullW, fullH)
+
+                // Compute tap positions strictly INSIDE the live window bounds (accounting for 38px title bar if still windowed)
+                val isWindowed = box.width() < fullW - 40 || box.top > 10
+                val contentTop = if (isWindowed) box.top + 38 else box.top
+                val contentW = box.width().coerceAtLeast(280)
+                val contentH = (box.bottom - contentTop).coerceAtLeast(240)
+
+                val relPoints = listOf(
+                    0.37f to 0.67f, // Left button ('Receive Key') primary center
+                    0.37f to 0.73f, // Slightly lower row
+                    0.45f to 0.67f, // Inner-left edge
+                    0.37f to 0.61f, // Slightly higher row
+                    0.50f to 0.67f  // Center button fallback
+                )
+                val (rx, ry) = relPoints[round % relPoints.size]
                 round += 1
 
-                updateBanner("DELTA KEY: TAP RECEIVE KEY ($tx, $ty)")
-                // Bring clone to front + tap Receive Key in a single shell call (zero lag)
-                SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; input tap $tx $ty")
+                val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 12, box.right - 12)
+                val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 12, box.bottom - 12)
 
-                if (!sleepSafe(1300L, gen)) return ""
+                updateBanner("DELTA KEY: TAP RECEIVE KEY ($tx, $ty)")
+                SuShell.exec("input tap $tx $ty")
+
+                if (!sleepSafe(1400L, gen)) return ""
 
                 val caughtUrl = extractDeltaUrlFromLogsOrClip(ctx)
                 if (caughtUrl.isNotEmpty()) {
-                    // Stop Chrome immediately if Delta's Loader.openWebsite() launched it
                     SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
                     val cfg = Rejoiner.loadConfig(ctx)
                     Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = caughtUrl))
