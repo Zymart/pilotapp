@@ -50,7 +50,8 @@ data class KeyInspectReport(
  * - Works on ANY available logged-in Roblox clone.
  * - Maximizes the clone to landscape fullscreen and sweeps candidate Receive Key coordinates
  *   without hammering su/uiautomator every tick.
- * - Runs LootLabs tasks in parallel in a hidden background WebView so the main page never resets.
+ * - Runs LootLabs tasks in parallel in a hidden background WebView so the main page never resets,
+ *   and targets the left checkbox on 'Confirm you are human' / Cloudflare widgets before 'Done'.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
@@ -464,7 +465,7 @@ object KeyAutomator {
         return resultStr
     }
 
-    private fun tapWebViewCssRect(cssLeft: Float, cssTop: Float, cssWidth: Float, cssHeight: Float) {
+    private fun tapWebViewCssPoint(cssX: Float, cssY: Float) {
         val wv = activeWebView ?: return
         var screenX = -1
         var screenY = -1
@@ -475,10 +476,8 @@ object KeyAutomator {
                 wv.getLocationOnScreen(loc)
                 @Suppress("DEPRECATION")
                 val scale = wv.scale.takeIf { it > 0f } ?: wv.resources.displayMetrics.density
-                val cx = cssLeft + (cssWidth.coerceAtLeast(16f) / 2f)
-                val cy = cssTop + (cssHeight.coerceAtLeast(16f) / 2f)
-                screenX = loc[0] + (cx * scale).toInt()
-                screenY = loc[1] + (cy * scale).toInt()
+                screenX = loc[0] + (cssX * scale).toInt()
+                screenY = loc[1] + (cssY * scale).toInt()
             }
             latch.countDown()
         }
@@ -486,6 +485,12 @@ object KeyAutomator {
         if (screenX > 0 && screenY > 0) {
             SuShell.exec("input tap $screenX $screenY")
         }
+    }
+
+    private fun tapWebViewCssRect(cssLeft: Float, cssTop: Float, cssWidth: Float, cssHeight: Float) {
+        val cx = cssLeft + (cssWidth.coerceAtLeast(16f) / 2f)
+        val cy = cssTop + (cssHeight.coerceAtLeast(16f) / 2f)
+        tapWebViewCssPoint(cx, cy)
     }
 
     private fun decodeJsEvalResult(raw: String?): String {
@@ -889,34 +894,55 @@ object KeyAutomator {
 
                 const now = Date.now();
 
+                // 1. Human verification / Cloudflare Turnstile checkbox (left square inside widget)
                 const verifySelectors = [
                     'iframe[src*="challenges.cloudflare.com"]',
                     'iframe[src*="turnstile"]',
                     'iframe[src*="hcaptcha"]',
-                    'input[type="checkbox"]',
+                    '[class*="cf-turnstile"]',
+                    '[id*="cf-turnstile"]',
                     '[class*="turnstile"]',
-                    '[id*="turnstile"]',
-                    '[class*="captcha"]'
+                    '[id*="turnstile"]'
                 ];
                 for (const sel of verifySelectors) {
                     const el = document.querySelector(sel);
                     if (!el || el.offsetParent === null) continue;
                     const lastVerify = parseInt(el.dataset.pilotVerifyTs || '0', 10);
-                    if (now - lastVerify < 5000) continue;
+                    if (now - lastVerify < 4500) continue;
                     el.dataset.pilotVerifyTs = String(now);
                     el.scrollIntoView({ block: 'center' });
                     const r = el.getBoundingClientRect();
-                    if (r.width > 8 && r.height > 8) {
-                        fireClick(el);
-                        return 'VERIFY:' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height) + ',Human Verification';
+                    if (r.width > 20 && r.height > 16) {
+                        const boxX = r.left + Math.min(24, r.width * 0.10);
+                        const boxY = r.top + (r.height * 0.50);
+                        return 'VERIFY_BOX:' + boxX.toFixed(1) + ',' + boxY.toFixed(1) + ',Verify Human';
                     }
                 }
 
+                // 2. 'Confirm you are human' card/widget -> target left checkbox
+                const allEls = Array.from(document.querySelectorAll('div, section, button, a, label, span'));
+                for (const el of allEls) {
+                    const txt = (el.innerText || '').trim().toLowerCase();
+                    if (!txt || txt.length > 140) continue;
+                    if (txt.includes('confirm you are human') || txt.includes('verify you are human')) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 120 || r.height < 28) continue;
+                        const lastHuman = parseInt(el.dataset.pilotHumanTs || '0', 10);
+                        if (now - lastHuman < 4500) continue;
+                        el.dataset.pilotHumanTs = String(now);
+                        el.scrollIntoView({ block: 'center' });
+                        const updated = el.getBoundingClientRect();
+                        const boxX = updated.left + Math.min(28, updated.width * 0.12);
+                        const boxY = updated.top + (updated.height * 0.55);
+                        return 'VERIFY_BOX:' + boxX.toFixed(1) + ',' + boxY.toFixed(1) + ',Confirm Human';
+                    }
+                }
+
+                // 3. Done / Claim / Unlock / Continue / Copy buttons (after tasks & human check)
                 const unlockTargets = [
-                    'copy key', 'copy', 'claim reward', 'unlock content', 'unlock', 'get key', 'receive key',
+                    'copy key', 'copy', 'done', 'claim reward', 'unlock content', 'unlock', 'get key', 'receive key',
                     'create key', 'generate key', 'continue', 'go to destination',
-                    'proceed to target', 'free access', 'authorize', 'allow', 'next', 'claim',
-                    'i am human', 'verify you are human', 'human verification', 'click to verify', 'verify'
+                    'proceed to target', 'free access', 'authorize', 'allow', 'next', 'claim', 'verify'
                 ];
                 const clickables = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'));
                 for (const el of clickables) {
@@ -926,15 +952,16 @@ object KeyAutomator {
                     if (txt.includes('sponsored') || txt.includes('download') || txt.includes('install')) continue;
                     if (unlockTargets.some(t => txt === t || txt.startsWith(t))) {
                         const lastBtn = parseInt(el.dataset.pilotBtnTs || '0', 10);
-                        if (now - lastBtn < 3500) continue;
+                        if (now - lastBtn < 3000) continue;
                         el.dataset.pilotBtnTs = String(now);
                         fireClick(el);
                         return 'CLICKED:' + txt;
                     }
                 }
 
+                // 4. Parallel LootLabs tasks
                 const taskKeywords = [
-                    'confirm you are human', 'confirm', 'human', 'verification', 'verify',
+                    'confirm you are human', 'confirm', 'human', 'verification',
                     'complete', 'read', 'article', 'discover', 'explore', 'visit', 'website',
                     'search results', 'click', 'view', 'open', 'offer', 'task', 'step',
                     'start', 'search', 'browse', 'rewarded'
@@ -990,7 +1017,7 @@ object KeyAutomator {
         """.trimIndent()
 
         while (System.currentTimeMillis() < deadline) {
-            if (!sleepSafe(1600L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
+            if (!sleepSafe(1500L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
 
             val clip = readClipboard(ctx)
             if (looksLikeValidKey(clip) && clip !in collectedKeys) {
@@ -1014,17 +1041,15 @@ object KeyAutomator {
                         }
                     }
                 }
-                domRes.startsWith("VERIFY:") -> {
-                    val parts = domRes.removePrefix("VERIFY:").split(",", limit = 5)
-                    if (parts.size >= 4) {
-                        val l = parts[0].toFloatOrNull() ?: 0f
-                        val t = parts[1].toFloatOrNull() ?: 0f
-                        val w = parts[2].toFloatOrNull() ?: 0f
-                        val h = parts[3].toFloatOrNull() ?: 0f
-                        val label = parts.getOrNull(4).orEmpty().uppercase().take(22)
-                        updateBanner("🛡️ HUMAN VERIFY: $label")
-                        PilotCore.log("[VERIFY] Tapping Human Verification '$label'")
-                        tapWebViewCssRect(l, t, w, h)
+                domRes.startsWith("VERIFY_BOX:") -> {
+                    val parts = domRes.removePrefix("VERIFY_BOX:").split(",", limit = 3)
+                    if (parts.size >= 2) {
+                        val x = parts[0].toFloatOrNull() ?: 0f
+                        val y = parts[1].toFloatOrNull() ?: 0f
+                        val label = parts.getOrNull(2).orEmpty().uppercase().take(20)
+                        updateBanner("🛡️ TAP CHECKBOX: $label")
+                        PilotCore.log("[VERIFY] Tapping human checkbox at CSS ($x, $y)")
+                        tapWebViewCssPoint(x, y)
                     }
                 }
                 domRes.startsWith("TASK_TAP:") -> {
