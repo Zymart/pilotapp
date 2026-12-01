@@ -46,12 +46,13 @@ data class KeyInspectReport(
 )
 
 /**
- * Low-lag In-App WebView Console Key Automator calibrated for 720-px landscape displays:
- * - Works on ANY available logged-in Roblox clone.
- * - Maximizes the clone to landscape fullscreen and sweeps candidate Receive Key coordinates
- *   without hammering su/uiautomator every tick.
+ * Low-lag In-App WebView Console Key Automator:
+ * - Syncs App Cloner FreeFormWindow bounds to fullscreen (0,0 -> fullW,fullH) and maximizes
+ *   any available logged-in Roblox clone on Baseplate (1818) for reliable Receive Key taps.
+ * - Uses native Android ClipboardManager + batched shell calls (no uiautomator/dumpsys spam)
+ *   to eliminate device lag, and immediately closes Chrome if Delta's Loader.openWebsite() fires.
  * - Runs LootLabs tasks in parallel in a hidden background WebView so the main page never resets,
- *   and targets the left checkbox on 'Confirm you are human' / Cloudflare widgets before 'Done'.
+ *   taps the left checkbox on 'Confirm you are human' / Cloudflare widgets, and clicks 'Done'.
  */
 object KeyAutomator {
     const val BASEPLATE_PLACE_ID = "1818"
@@ -63,6 +64,7 @@ object KeyAutomator {
 
     @Volatile private var liveStatus = "IDLE"
     @Volatile private var appInForeground = false
+    @Volatile private var cachedDisplayDims: Pair<Int, Int>? = null
 
     @Volatile private var activeWindowManager: WindowManager? = null
     @Volatile private var activeOverlayRoot: LinearLayout? = null
@@ -86,17 +88,19 @@ object KeyAutomator {
         "nousigi.com", "discord.com", "cloudflare.com", "challenges.cloudflare.com"
     )
 
-    private val EXPIRED_LINK_KEYWORDS = listOf(
-        "link expired", "has expired", "token expired", "session expired",
-        "invalid link", "invalid token", "invalid session", "session not found",
-        "no longer valid", "request a new", "generate a new", "link is invalid"
-    )
-
     fun isRunning(): Boolean = running.get()
     fun getLiveStatusText(): String = liveStatus
 
     fun setAppForeground(fg: Boolean) {
         appInForeground = fg
+    }
+
+    private fun getLandscapeDisplayDims(): Pair<Int, Int> {
+        cachedDisplayDims?.let { return it }
+        val (rawW, rawH) = PilotCore.getDisplaySize()
+        val dims = max(rawW, rawH) to min(rawW, rawH)
+        cachedDisplayDims = dims
+        return dims
     }
 
     private fun updateBanner(status: String, hostHeader: String? = null) {
@@ -461,7 +465,7 @@ object KeyAutomator {
                 latch.countDown()
             }
         }
-        latch.await(3, TimeUnit.SECONDS)
+        latch.await(2, TimeUnit.SECONDS)
         return resultStr
     }
 
@@ -481,7 +485,7 @@ object KeyAutomator {
             }
             latch.countDown()
         }
-        latch.await(2, TimeUnit.SECONDS)
+        latch.await(1500, TimeUnit.MILLISECONDS)
         if (screenX > 0 && screenY > 0) {
             SuShell.exec("input tap $screenX $screenY")
         }
@@ -502,6 +506,7 @@ object KeyAutomator {
         }
     }
 
+    /** Zero-shell clipboard read using Android's ClipboardManager directly so polling never lags. */
     fun readClipboard(ctx: Context): String {
         var result = ""
         val latch = CountDownLatch(1)
@@ -515,9 +520,8 @@ object KeyAutomator {
             }
             latch.countDown()
         }
-        latch.await(2, TimeUnit.SECONDS)
-        if (result.isNotEmpty()) return result
-        return SuShell.exec("cmd clipboard get-primary-clip 2>/dev/null | tail -n 1").trim()
+        latch.await(1500, TimeUnit.MILLISECONDS)
+        return result
     }
 
     private fun setClipboard(ctx: Context, text: String) {
@@ -529,7 +533,7 @@ object KeyAutomator {
             }
             latch.countDown()
         }
-        latch.await(2, TimeUnit.SECONDS)
+        latch.await(1500, TimeUnit.MILLISECONDS)
     }
 
     fun cleanBakFiles(): Int {
@@ -681,11 +685,12 @@ object KeyAutomator {
         return updateNousigiKeyEverywhere(ctx, clean)
     }
 
-    private fun forceMaximizeCloneFullscreen(pkg: String): Rect {
-        val (rawW, rawH) = PilotCore.getDisplaySize()
-        val fullW = max(rawW, rawH)
-        val fullH = min(rawW, rawH)
-
+    /**
+     * Updates App Cloner's FreeFormWindow bounds (free_form_window_*) + Android task bounds
+     * in a single shell call so the clone opens in true landscape fullscreen without fighting App Cloner.
+     */
+    private fun ensureCloneLandscapeFullscreen(pkg: String, fullW: Int, fullH: Int): Rect {
+        Rejoiner.syncAppClonerBounds(pkg, Rect(0, 0, fullW, fullH))
         val bounds = PilotCore.findOuterWindowBounds(pkg)
         val taskId = PilotCore.findTaskId(pkg)
 
@@ -693,18 +698,28 @@ object KeyAutomator {
         if (bounds != null && (bounds.width() < fullW - 40 || bounds.height() < fullH - 80)) {
             val maxX = (bounds.right - 56).coerceIn(10, fullW - 10)
             val maxY = (bounds.top + 22).coerceIn(8, fullH - 10)
-            cmds.append("input tap $maxX $maxY; sleep 0.35; ")
+            cmds.append("input tap $maxX $maxY; sleep 0.25; ")
         }
         if (taskId != null) {
             cmds.append("am task set-windowing-mode $taskId 1 >/dev/null 2>&1; am task resize $taskId 0 0 $fullW $fullH >/dev/null 2>&1")
         }
         if (cmds.isNotEmpty()) {
             SuShell.exec(cmds.toString())
-            runCatching { Thread.sleep(350L) }
         }
+        val after = PilotCore.findOuterWindowBounds(pkg)
+        return if (after != null && after.width() > 300) after else Rect(0, 0, fullW, fullH)
+    }
 
-        val finalBounds = PilotCore.findOuterWindowBounds(pkg)
-        return if (finalBounds != null && finalBounds.width() > 300) finalBounds else Rect(0, 0, fullW, fullH)
+    private fun extractDeltaUrlFromLogsOrClip(ctx: Context): String {
+        val clip = readClipboard(ctx)
+        if (clip.startsWith("http", true)) return clip
+
+        // Delta's Loader.openWebsite(url) fires Intent(ACTION_VIEW, url) — check recent ActivityTaskManager log
+        val logHit = SuShell.exec(
+            "logcat -d -t 40 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
+            "grep -oE 'https?://[^ }\"\\x27]+(platorelay|lootlabs|loot-link|lootdest|linkvertise|work\\.ink)[^ }\"\\x27]*' | tail -n 1"
+        ).trim()
+        return if (logHit.startsWith("http", true)) logHit else ""
     }
 
     private fun fetchFreshDeltaUrlFromAvailableClone(ctx: Context, gen: Long): String {
@@ -717,53 +732,66 @@ object KeyAutomator {
             return ""
         }
 
+        val (fullW, fullH) = getLandscapeDisplayDims()
+
         for (clone in availableClones) {
             if (cancelFlag.get() || runGeneration.get() != gen) return ""
 
             val slotLabel = clone.pkg.removePrefix("com.roblox.")
             updateBanner("DELTA KEY: OPENING $slotLabel FULLSCREEN")
-            PilotCore.log("[DELTA-KEY] Launching available clone ($slotLabel / ${clone.username}) fullscreen on Baseplate ($BASEPLATE_PLACE_ID)...")
+            PilotCore.log("[DELTA-KEY] Launching available clone ($slotLabel / ${clone.username}) fullscreen (${fullW}x${fullH}) on Baseplate ($BASEPLATE_PLACE_ID)...")
 
-            SuShell.exec("am force-stop ${clone.pkg}; sleep 0.35; am start -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1")
+            // Pre-write fullscreen bounds into App Cloner's shared_prefs BEFORE launching
+            Rejoiner.syncAppClonerBounds(clone.pkg, Rect(0, 0, fullW, fullH))
+            setClipboard(ctx, "")
+            SuShell.exec(
+                "logcat -c 2>/dev/null; " +
+                "am force-stop ${clone.pkg}; sleep 0.3; " +
+                "am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1"
+            )
             clone.lastLaunchMs = System.currentTimeMillis()
             clone.lastPingMs = 0L
             clone.launchPending = false
             clone.reportedOnline = false
 
-            if (!sleepSafe(9_000L, gen)) return ""
+            if (!sleepSafe(8_500L, gen)) return ""
+
+            val box = ensureCloneLandscapeFullscreen(clone.pkg, fullW, fullH)
+            val w = box.width().coerceAtLeast(fullW)
+            val h = box.height().coerceAtLeast(fullH)
+
+            // Calibrated Receive Key targets for Delta's centered landscape prompt
+            val tapGrid = listOf(
+                (box.left + (w * 0.37f).toInt()) to (box.top + (h * 0.66f).toInt()),
+                (box.left + (w * 0.37f).toInt()) to (box.top + (h * 0.72f).toInt()),
+                (box.left + (w * 0.45f).toInt()) to (box.top + (h * 0.66f).toInt()),
+                (box.left + (w * 0.37f).toInt()) to (box.top + (h * 0.60f).toInt()),
+                (box.left + (w * 0.56f).toInt()) to (box.top + (h * 0.66f).toInt())
+            )
 
             val startTs = System.currentTimeMillis()
-            var tapRound = 0
-            while ((System.currentTimeMillis() - startTs) < 32_000L) {
+            var round = 0
+            while ((System.currentTimeMillis() - startTs) < 28_000L) {
                 if (cancelFlag.get() || runGeneration.get() != gen) return ""
 
-                SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-                val box = forceMaximizeCloneFullscreen(clone.pkg)
-                val fullW = box.width().coerceAtLeast(1280)
-                val fullH = box.height().coerceAtLeast(720)
-
-                val candidates = listOf(
-                    (box.left + (fullW * 0.36f).toInt()) to (box.top + (fullH * 0.66f).toInt()),
-                    (box.left + (fullW * 0.36f).toInt()) to (box.top + (fullH * 0.72f).toInt()),
-                    (box.left + (fullW * 0.48f).toInt()) to (box.top + (fullH * 0.66f).toInt()),
-                    (box.left + (fullW * 0.62f).toInt()) to (box.top + (fullH * 0.66f).toInt()),
-                    (box.left + (fullW * 0.44f).toInt()) to (box.top + (fullH * 0.58f).toInt())
-                )
-                val (tx, ty) = candidates[tapRound % candidates.size]
-                tapRound += 1
+                val (tx, ty) = tapGrid[round % tapGrid.size]
+                round += 1
 
                 updateBanner("DELTA KEY: TAP RECEIVE KEY ($tx, $ty)")
-                SuShell.exec("input tap $tx $ty")
-                if (!sleepSafe(1200L, gen)) return ""
+                // Bring clone to front + tap Receive Key in a single shell call (zero lag)
+                SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; input tap $tx $ty")
 
-                val clip = readClipboard(ctx)
-                if (clip.startsWith("http", true)) {
+                if (!sleepSafe(1300L, gen)) return ""
+
+                val caughtUrl = extractDeltaUrlFromLogsOrClip(ctx)
+                if (caughtUrl.isNotEmpty()) {
+                    // Stop Chrome immediately if Delta's Loader.openWebsite() launched it
+                    SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
                     val cfg = Rejoiner.loadConfig(ctx)
-                    Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clip))
-                    PilotCore.log("[DELTA-KEY] Caught fresh key URL from $slotLabel: $clip")
-                    return clip
+                    Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = caughtUrl))
+                    PilotCore.log("[DELTA-KEY] Caught fresh key URL from $slotLabel: $caughtUrl")
+                    return caughtUrl
                 }
-                if (!sleepSafe(1600L, gen)) return ""
             }
         }
         return ""
@@ -894,7 +922,7 @@ object KeyAutomator {
 
                 const now = Date.now();
 
-                // 1. Human verification / Cloudflare Turnstile checkbox (left square inside widget)
+                // 1. Cloudflare Turnstile / Human verification left checkbox
                 const verifySelectors = [
                     'iframe[src*="challenges.cloudflare.com"]',
                     'iframe[src*="turnstile"]',
@@ -908,7 +936,7 @@ object KeyAutomator {
                     const el = document.querySelector(sel);
                     if (!el || el.offsetParent === null) continue;
                     const lastVerify = parseInt(el.dataset.pilotVerifyTs || '0', 10);
-                    if (now - lastVerify < 4500) continue;
+                    if (now - lastVerify < 5500) continue;
                     el.dataset.pilotVerifyTs = String(now);
                     el.scrollIntoView({ block: 'center' });
                     const r = el.getBoundingClientRect();
@@ -928,7 +956,7 @@ object KeyAutomator {
                         const r = el.getBoundingClientRect();
                         if (r.width < 120 || r.height < 28) continue;
                         const lastHuman = parseInt(el.dataset.pilotHumanTs || '0', 10);
-                        if (now - lastHuman < 4500) continue;
+                        if (now - lastHuman < 5500) continue;
                         el.dataset.pilotHumanTs = String(now);
                         el.scrollIntoView({ block: 'center' });
                         const updated = el.getBoundingClientRect();
@@ -938,7 +966,7 @@ object KeyAutomator {
                     }
                 }
 
-                // 3. Done / Claim / Unlock / Continue / Copy buttons (after tasks & human check)
+                // 3. Done / Claim / Unlock / Continue / Copy buttons
                 const unlockTargets = [
                     'copy key', 'copy', 'done', 'claim reward', 'unlock content', 'unlock', 'get key', 'receive key',
                     'create key', 'generate key', 'continue', 'go to destination',
@@ -952,7 +980,7 @@ object KeyAutomator {
                     if (txt.includes('sponsored') || txt.includes('download') || txt.includes('install')) continue;
                     if (unlockTargets.some(t => txt === t || txt.startsWith(t))) {
                         const lastBtn = parseInt(el.dataset.pilotBtnTs || '0', 10);
-                        if (now - lastBtn < 3000) continue;
+                        if (now - lastBtn < 3500) continue;
                         el.dataset.pilotBtnTs = String(now);
                         fireClick(el);
                         return 'CLICKED:' + txt;
@@ -991,7 +1019,7 @@ object KeyAutomator {
 
                     if (!isUsable(el)) continue;
                     const lastTry = parseInt(el.dataset.pilotTaskTs || '0', 10);
-                    if (now - lastTry < 14000) {
+                    if (now - lastTry < 15000) {
                         runningTimers++;
                         continue;
                     }
@@ -1017,7 +1045,7 @@ object KeyAutomator {
         """.trimIndent()
 
         while (System.currentTimeMillis() < deadline) {
-            if (!sleepSafe(1500L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
+            if (!sleepSafe(2100L, gen)) return PortalOutcome.CANCELLED_OR_TIMEOUT
 
             val clip = readClipboard(ctx)
             if (looksLikeValidKey(clip) && clip !in collectedKeys) {

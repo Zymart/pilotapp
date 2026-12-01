@@ -970,44 +970,58 @@ object PilotCore {
     @Synchronized
     fun expandRobloxFullTab(pkg: String): WindowSnapshot {
         Rejoiner.hold3dRenderForScreenshot(6000L)
-        val (fullW, fullH) = getDisplaySize()
+        val (rawW, rawH) = getDisplaySize()
+        val fullW = max(rawW, rawH)
+        val fullH = min(rawW, rawH)
         val preBounds = findOuterWindowBounds(pkg)
         val taskId = findTaskId(pkg)
         var tappedMaxBtn: Pair<Int, Int>? = null
+
+        Rejoiner.syncAppClonerBounds(pkg, Rect(0, 0, fullW, fullH))
 
         if (preBounds != null && (preBounds.width() < fullW - 60 || preBounds.height() < fullH - 120)) {
             val (mx, my) = findTitleBarMaximizeButton(preBounds, fullW, fullH)
             SuShell.exec("input tap $mx $my")
             tappedMaxBtn = mx to my
-            runCatching { Thread.sleep(750) }
+            runCatching { Thread.sleep(550) }
             val postBounds = findOuterWindowBounds(pkg)
             if (postBounds != null && postBounds.width() < fullW - 60 && taskId != null) {
-                SuShell.exec("am task set-windowing-mode $taskId 1 >/dev/null 2>&1")
-                runCatching { Thread.sleep(500) }
+                SuShell.exec("am task set-windowing-mode $taskId 1 >/dev/null 2>&1; am task resize $taskId 0 0 $fullW $fullH >/dev/null 2>&1")
+                runCatching { Thread.sleep(400) }
             }
             log("[FULLTAB] Expanded $pkg to full screen")
         } else if (preBounds == null) {
             SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-            runCatching { Thread.sleep(1000) }
+            runCatching { Thread.sleep(800) }
+            val newTaskId = findTaskId(pkg)
+            if (newTaskId != null) {
+                SuShell.exec("am task set-windowing-mode $newTaskId 1 >/dev/null 2>&1; am task resize $newTaskId 0 0 $fullW $fullH >/dev/null 2>&1")
+                runCatching { Thread.sleep(350) }
+            }
         }
-        return WindowSnapshot(taskId, preBounds, fullW, fullH, tappedMaxBtn)
+        return WindowSnapshot(taskId ?: findTaskId(pkg), preBounds, fullW, fullH, tappedMaxBtn)
     }
 
     @Synchronized
     fun restoreRobloxWindow(pkg: String, snap: WindowSnapshot) {
+        if (snap.preBounds != null) {
+            Rejoiner.syncAppClonerBounds(pkg, snap.preBounds)
+        }
         if (snap.tappedMaxBtn != null) {
             val fullWin = findOuterWindowBounds(pkg) ?: Rect(0, 0, snap.fullW, snap.fullH)
             val (rx, ry) = findTitleBarMaximizeButton(fullWin, snap.fullW, snap.fullH)
             SuShell.exec("input tap $rx $ry")
-            runCatching { Thread.sleep(300) }
-            if (snap.taskId != null && snap.preBounds != null) {
-                val b = snap.preBounds
-                SuShell.exec(
-                    "am task set-windowing-mode ${snap.taskId} 5 >/dev/null 2>&1; " +
-                    "am task resize ${snap.taskId} ${b.left} ${b.top} ${b.right} ${b.bottom} >/dev/null 2>&1"
-                )
-            }
-            log("[FULLTAB] Restored $pkg back to 2x2")
+            runCatching { Thread.sleep(250) }
+        }
+        if (snap.taskId != null && snap.preBounds != null) {
+            val b = snap.preBounds
+            SuShell.exec(
+                "am task set-windowing-mode ${snap.taskId} 5 >/dev/null 2>&1; " +
+                "am task resize ${snap.taskId} ${b.left} ${b.top} ${b.right} ${b.bottom} >/dev/null 2>&1"
+            )
+        }
+        if (snap.tappedMaxBtn != null || snap.preBounds != null) {
+            log("[FULLTAB] Restored $pkg back to previous layout")
         }
     }
 
@@ -1053,15 +1067,19 @@ object PilotCore {
 
     @Synchronized
     fun captureFullTabScreen(c: Context, pkg: String): File? {
-        Rejoiner.hold3dRenderForScreenshot(6000L)
-        SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-        runCatching { Thread.sleep(550L) }
+        val snap = expandRobloxFullTab(pkg)
+        try {
+            SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+            runCatching { Thread.sleep(500L) }
 
-        val rawPath = File(c.cacheDir, "fulltab_${System.nanoTime()}.png").absolutePath
-        SuShell.exec("screencap -p '$rawPath' && chmod 666 '$rawPath'")
-        val rawFile = File(rawPath)
-        if (!rawFile.exists() || rawFile.length() == 0L) return null
-        return cropToCloneWindow(c, rawFile, pkg)
+            val rawPath = File(c.cacheDir, "fulltab_${System.nanoTime()}.png").absolutePath
+            SuShell.exec("screencap -p '$rawPath' && chmod 666 '$rawPath'")
+            val rawFile = File(rawPath)
+            if (!rawFile.exists() || rawFile.length() == 0L) return null
+            return cropToCloneWindow(c, rawFile, pkg)
+        } finally {
+            restoreRobloxWindow(pkg, snap)
+        }
     }
 
     fun findRecentNativeRobloxCapture(): File? {

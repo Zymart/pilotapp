@@ -80,6 +80,9 @@ object Rejoiner {
     private val launchExec = Executors.newSingleThreadExecutor()
     private var watchdogThread: Thread? = null
 
+    @Volatile private var cachedPackageList: List<String> = emptyList()
+    @Volatile private var lastPkgScanMs: Long = 0L
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(4, TimeUnit.SECONDS)
@@ -173,20 +176,56 @@ object Rejoiner {
         return !forceStopped.get() && launchGeneration.get() == expectedLaunchGen
     }
 
-    fun discoverClones(): List<CloneSlot> {
-        val pkgs = SuShell.execLines("pm list packages | grep 'com.roblox.clien' | sed 's/package://' | sort")
-            .filter { it.startsWith("com.roblox.clien") }
+    fun discoverClones(forceRefresh: Boolean = false): List<CloneSlot> {
+        val now = System.currentTimeMillis()
+        val pkgs = if (!forceRefresh && cachedPackageList.isNotEmpty() && (now - lastPkgScanMs) < 45_000L) {
+            cachedPackageList
+        } else {
+            val fresh = SuShell.execLines("pm list packages | grep 'com.roblox.clien' | sed 's/package://' | sort")
+                .filter { it.startsWith("com.roblox.clien") }
+            cachedPackageList = fresh
+            lastPkgScanMs = now
+            fresh
+        }
         pkgs.forEach { pkg -> slots.putIfAbsent(pkg, CloneSlot(pkg)) }
         return pkgs.mapNotNull { slots[it] }
     }
 
     fun killAllRobloxInstances(): Int {
-        val all = discoverClones()
+        val all = discoverClones(forceRefresh = true)
         if (all.isEmpty()) return 0
         SuShell.exec(all.joinToString("; ") { "am force-stop ${it.pkg}" })
         return all.size
     }
 
+    /**
+     * Updates App Cloner's persisted FreeFormWindow bounds (free_form_window_left/top/right/bottom)
+     * inside /data/data/<pkg>/shared_prefs/ so App Cloner respects our target geometry instead of
+     * snapping activities back to stale small-window dimensions.
+     */
+    fun syncAppClonerBounds(pkg: String, bounds: Rect?) {
+        val r = bounds ?: run {
+            val (rw, rh) = PilotCore.getDisplaySize()
+            Rect(0, 0, max(rw, rh), min(rw, rh))
+        }
+        SuShell.exec(
+            "for f in /data/data/$pkg/shared_prefs/*.xml; do " +
+            "[ -f \"\$f\" ] && grep -q 'free_form_window_left' \"\$f\" && " +
+            "sed -i -E 's/name=\"free_form_window_left\" value=\"-?[0-9]+\"/name=\"free_form_window_left\" value=\"${r.left}\"/g; " +
+            "s/name=\"free_form_window_top\" value=\"-?[0-9]+\"/name=\"free_form_window_top\" value=\"${r.top}\"/g; " +
+            "s/name=\"free_form_window_right\" value=\"-?[0-9]+\"/name=\"free_form_window_right\" value=\"${r.right}\"/g; " +
+            "s/name=\"free_form_window_bottom\" value=\"-?[0-9]+\"/name=\"free_form_window_bottom\" value=\"${r.bottom}\"/g' \"\$f\"; " +
+            "done 2>/dev/null"
+        )
+    }
+
+    /**
+     * Dynamically organizes logged-in Roblox windows based on active count:
+     * - 1 account  -> Centered large window
+     * - 2 accounts -> Left & Right side-by-side split
+     * - 3 accounts -> Top-Left, Top-Right, and Bottom-Center
+     * - 4 accounts -> Clean 2x2 grid
+     */
     fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
         val (rawW, rawH) = PilotCore.getDisplaySize()
         val w = max(rawW, rawH)
@@ -239,19 +278,23 @@ object Rejoiner {
             }
         }
 
+        val batchCmd = StringBuilder()
         activeClones.forEachIndexed { idx, slot ->
+            val r = rects[idx]
+            syncAppClonerBounds(slot.pkg, r)
             if (ensureLaunched) {
-                SuShell.exec("monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-                runCatching { Thread.sleep(450L) }
+                batchCmd.append("monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 0.35; ")
             }
             val taskId = PilotCore.findTaskId(slot.pkg)
             if (taskId != null) {
-                val r = rects[idx]
-                SuShell.exec(
+                batchCmd.append(
                     "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
-                    "am task resize $taskId ${r.left} ${r.top} ${r.right} ${r.bottom} >/dev/null 2>&1"
+                    "am task resize $taskId ${r.left} ${r.top} ${r.right} ${r.bottom} >/dev/null 2>&1; "
                 )
             }
+        }
+        if (batchCmd.isNotEmpty()) {
+            SuShell.exec(batchCmd.toString())
         }
         return activeClones.size
     }
@@ -419,10 +462,8 @@ object Rejoiner {
             return false
         }
         deployBridgeLua(ctx, loadConfig(ctx))
-        SuShell.exec("am force-stop $pkg")
-        runCatching { Thread.sleep(300) }
         val uri = "roblox://placeId=$placeId"
-        SuShell.exec("am start -p $pkg -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1")
+        SuShell.exec("am force-stop $pkg; sleep 0.3; am start -p $pkg -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1")
         slots[pkg]?.apply {
             lastLaunchMs = System.currentTimeMillis()
             lastPingMs = 0L
@@ -569,7 +610,7 @@ object Rejoiner {
 
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
-                if (!sleepWhileActive(3_500L, gen)) break
+                if (!sleepWhileActive(4_000L, gen)) break
                 if (!pausedGlobal.get() && !KeyAutomator.isRunning()) {
                     runCatching { tickWatchdog(ctx, gen, tickCount++) }
                 }
@@ -602,7 +643,7 @@ object Rejoiner {
 
         val cfg = loadConfig(ctx)
         if (!cfg.enabled) return
-        val list = discoverClones()
+        val list = discoverClones(forceRefresh = (tickCount % 12 == 0))
         val now = System.currentTimeMillis()
 
         val procDump = SuShell.exec(
@@ -728,17 +769,17 @@ object Rejoiner {
                 val cfg = loadConfig(ctx)
                 PilotCore.log("[REJOINER] Launching ${slot.username} (${slot.pkg.removePrefix("com.roblox.")}) — $reason")
 
-                if (!alreadyKilled) {
-                    SuShell.exec("am force-stop ${slot.pkg}")
-                    if (!sleepWhileLaunchActive(300L, expectedLaunchGen)) return@execute
-                }
-
                 val deepLink = buildLaunchUri(cfg, slot)
-                if (deepLink.isNotBlank()) {
-                    SuShell.exec("am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1")
-                } else {
-                    SuShell.exec("monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+                val launchCmd = StringBuilder()
+                if (!alreadyKilled) {
+                    launchCmd.append("am force-stop ${slot.pkg}; sleep 0.3; ")
                 }
+                if (deepLink.isNotBlank()) {
+                    launchCmd.append("am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1")
+                } else {
+                    launchCmd.append("monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+                }
+                SuShell.exec(launchCmd.toString())
 
                 val launchedNow = System.currentTimeMillis()
                 slot.lastLaunchMs = launchedNow
