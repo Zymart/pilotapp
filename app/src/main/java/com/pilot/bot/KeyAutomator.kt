@@ -92,6 +92,7 @@ object KeyAutomator {
     @Volatile private var activeWebView: WebView? = null
     @Volatile private var activeTitleTv: TextView? = null
     @Volatile private var activeStatusTv: TextView? = null
+    @Volatile private var lastHumanNotifyTs: Long = 0L
 
     private val AD_AND_HEAVY_MEDIA_KEYWORDS = listOf(
         "doubleclick", "googlesyndication", "googleadservices", "adservice.google",
@@ -105,7 +106,7 @@ object KeyAutomator {
     )
 
     private val KEY_PORTAL_HOSTS = listOf(
-        "platorelay.com", "lootlabs.gg", "loot-link.com", "loot-links.com",
+        "platorelay.com", "platoboost.com", "lootlabs.gg", "loot-link.com", "loot-links.com",
         "lootdest.org", "lootdest.com", "linkvertise.com", "link-target.net",
         "link-to.net", "direct-link.net", "work.ink", "bstlar.com", "nousigi.com"
     )
@@ -189,8 +190,16 @@ object KeyAutomator {
         SuShell.exec("rm -f '$CHECKPOINT_FILE' >/dev/null 2>&1")
     }
 
+    private fun ensureClipboardAccess(ctx: Context) {
+        SuShell.exec(
+            "cmd appops set ${ctx.packageName} READ_CLIPBOARD allow >/dev/null 2>&1; " +
+            "cmd appops set ${ctx.packageName} SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1"
+        )
+    }
+
     fun attachClipboardDetector(ctx: Context) {
         val appCtx = ctx.applicationContext
+        ensureClipboardAccess(appCtx)
         if (clipListenerAttached.compareAndSet(false, true)) {
             mainHandler.post {
                 runCatching {
@@ -344,6 +353,48 @@ object KeyAutomator {
                 }
             }
         }
+    }
+
+    private fun setConsoleInteractive(interactive: Boolean) {
+        mainHandler.post {
+            runCatching {
+                val root = activeOverlayRoot ?: return@runCatching
+                val wm = activeWindowManager ?: return@runCatching
+                val lp = root.layoutParams as? WindowManager.LayoutParams ?: return@runCatching
+                val targetFlags = if (interactive) {
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                } else {
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                }
+                if (lp.flags != targetFlags) {
+                    lp.flags = targetFlags
+                    wm.updateViewLayout(root, lp)
+                }
+            }
+        }
+    }
+
+    private fun notifyHumanVerificationNeeded(ctx: Context, isNousigiPool: Boolean) {
+        setConsoleInteractive(true)
+        setWebViewImagesEnabled(true)
+        updateBanner("⚠️ HUMAN VERIFICATION NEEDED — TAP TO SOLVE")
+        val now = System.currentTimeMillis()
+        if ((now - lastHumanNotifyTs) < 45_000L) return
+        lastHumanNotifyTs = now
+
+        val deviceName = PilotCore.getCloud(ctx)
+        val keyKind = if (isNousigiPool) "Nousigi Key Pool" else "Delta Key"
+        val portal = currentPortalUrl.ifBlank { "Key Portal" }
+        PilotCore.log("[VERIFY] Human verification required on $deviceName ($portal)")
+        PilotCore.onAlert?.invoke(
+            "⚠️ Human Verification Needed",
+            "**Device Name:** `$deviceName`\n" +
+                "**Need:** Complete the human verification on this device to continue getting the $keyKind.\n" +
+                "**Portal:** `$portal`"
+        )
     }
 
     private fun isLockerOrPortalUrl(url: String): Boolean {
@@ -895,24 +946,20 @@ object KeyAutomator {
         return updateNousigiKeyEverywhere(ctx, clean)
     }
 
-    private fun maximizeAndGetLiveBounds(pkg: String, fullW: Int, fullH: Int): Rect {
+    private fun maximizeAndGetLiveBounds(pkg: String, fullW: Int, fullH: Int, allowHeaderTap: Boolean = false): Rect {
         Rejoiner.syncAppClonerBounds(pkg, Rect(0, 0, fullW, fullH))
-        val bounds = PilotCore.findOuterWindowBounds(pkg)
         val taskId = PilotCore.findTaskId(pkg)
-
-        val cmds = StringBuilder()
-        if (bounds != null && (bounds.width() < fullW - 40 || bounds.height() < fullH - 80)) {
+        if (taskId != null) {
+            SuShell.exec("am task set-windowing-mode $taskId 1 >/dev/null 2>&1; am task resize $taskId 0 0 $fullW $fullH >/dev/null 2>&1")
+        }
+        var bounds = PilotCore.findOuterWindowBounds(pkg)
+        if (allowHeaderTap && bounds != null && bounds.top > 10 && (bounds.width() < fullW - 40 || bounds.height() < fullH - 80)) {
             val maxX = (bounds.right - 64).coerceIn(10, fullW - 10)
             val maxY = (bounds.top + 20).coerceIn(8, fullH - 10)
-            cmds.append("input tap $maxX $maxY; sleep 0.25; ")
+            SuShell.exec("input tap $maxX $maxY; sleep 0.25")
+            bounds = PilotCore.findOuterWindowBounds(pkg)
         }
-        if (taskId != null) {
-            cmds.append("am task set-windowing-mode $taskId 1 >/dev/null 2>&1; am task resize $taskId 0 0 $fullW $fullH >/dev/null 2>&1")
-        }
-        if (cmds.isNotEmpty()) {
-            SuShell.exec(cmds.toString())
-        }
-        return PilotCore.findOuterWindowBounds(pkg) ?: Rect(0, 0, fullW, fullH)
+        return bounds ?: Rect(0, 0, fullW, fullH)
     }
 
     private fun checkCaughtPortalUrl(ctx: Context): String {
@@ -926,8 +973,8 @@ object KeyAutomator {
         }
 
         val logHit = SuShell.exec(
-            "logcat -d -t 30 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
-            "grep -oE 'https?://[^ }\"\\x27]+(platorelay|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar)[^ }\"\\x27]*' | tail -n 1"
+            "logcat -d -t 40 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
+            "grep -oE 'https?://[^ }\"\\x27]+(platorelay|platoboost|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar)[^ }\"\\x27]*' | tail -n 1"
         ).trim()
         if (isKeyPortalUrl(logHit)) {
             detectedPortalUrl = logHit
@@ -937,26 +984,40 @@ object KeyAutomator {
     }
 
     private fun findReceiveKeyXmlButton(box: Rect): Pair<Int, Int>? {
-        val out = SuShell.exec("rm -f /sdcard/pilot_key_ui.xml && timeout 2 uiautomator dump --compressed /sdcard/pilot_key_ui.xml 2>&1")
+        val out = SuShell.exec("rm -f /sdcard/pilot_key_ui.xml && timeout 4 uiautomator dump --compressed /sdcard/pilot_key_ui.xml 2>&1")
         if (!out.contains("dumped", ignoreCase = true)) return null
         val xml = SuShell.exec("cat /sdcard/pilot_key_ui.xml 2>/dev/null")
         if (xml.isBlank()) return null
 
-        val rx = Regex("""<node\b[^>]*?(?:text|content-desc)="([^"]*)"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*?>""")
-        for (m in rx.findAll(xml)) {
-            val label = m.groupValues[1].trim().lowercase()
-            if (label.contains("receive key") || label.contains("get key") || label.contains("copy key") || label.contains("copy link")) {
-                val cx = (m.groupValues[2].toInt() + m.groupValues[4].toInt()) / 2
-                val cy = (m.groupValues[3].toInt() + m.groupValues[5].toInt()) / 2
-                if (cx in box.left..box.right && cy in box.top..box.bottom) {
-                    return cx to cy
-                }
+        val nodeRx = Regex("""<node\b([^>]+)>""")
+        val textRx = Regex("""\btext="([^"]*)"""")
+        val descRx = Regex("""\bcontent-desc="([^"]*)"""")
+        val boundsRx = Regex("""\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"""")
+
+        for (m in nodeRx.findAll(xml)) {
+            val attrs = m.groupValues[1]
+            val textVal = textRx.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
+            val descVal = descRx.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
+            val matched = listOf(textVal, descVal).any { label ->
+                label.contains("receive key") ||
+                    label.contains("get key") ||
+                    label.contains("copy key") ||
+                    label.contains("copy link")
+            }
+            if (!matched) continue
+
+            val bm = boundsRx.find(attrs) ?: continue
+            val cx = (bm.groupValues[1].toInt() + bm.groupValues[3].toInt()) / 2
+            val cy = (bm.groupValues[2].toInt() + bm.groupValues[4].toInt()) / 2
+            if (cx in box.left..box.right && cy in box.top..box.bottom) {
+                return cx to cy
             }
         }
         return null
     }
 
     private fun fetchFreshDeltaUrlFromAvailableClone(ctx: Context, gen: Long): String {
+        ensureClipboardAccess(ctx)
         val allClones = Rejoiner.discoverClones().sortedBy { it.pkg }
         val availableClones = allClones.filter { !it.paused && Rejoiner.hasLoggedInAccount(ctx, it.pkg) }
 
@@ -979,19 +1040,21 @@ object KeyAutomator {
             PilotCore.log("[DELTA-KEY] Launching available clone ($slotLabel / ${clone.username}) fullscreen (${fullW}x${fullH}) on Baseplate ($BASEPLATE_PLACE_ID)...")
 
             SuShell.exec("logcat -c 2>/dev/null; am force-stop ${clone.pkg}")
-            if (!sleepSafe(300L, gen)) return ""
+            if (!sleepSafe(350L, gen)) return ""
 
             Rejoiner.syncAppClonerBounds(clone.pkg, Rect(0, 0, fullW, fullH))
             setClipboard(ctx, "")
             detectedPortalUrl = ""
 
+            val launchTs = System.currentTimeMillis()
             SuShell.exec("am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1")
-            clone.lastLaunchMs = System.currentTimeMillis()
+            clone.lastLaunchMs = launchTs
             clone.lastPingMs = 0L
             clone.launchPending = false
             clone.reportedOnline = false
 
-            val loadEnd = System.currentTimeMillis() + 9_500L
+            // Wait up to 16s for Baseplate + Delta overlay to finish loading (exit early if bridge pings or URL appears)
+            val loadEnd = System.currentTimeMillis() + 16_000L
             while (System.currentTimeMillis() < loadEnd) {
                 val caught = checkCaughtPortalUrl(ctx)
                 if (caught.isNotEmpty()) {
@@ -999,34 +1062,30 @@ object KeyAutomator {
                     Rejoiner.saveConfig(ctx, Rejoiner.loadConfig(ctx).copy(deltaPlatoUrl = caught))
                     return caught
                 }
-                if (!sleepSafe(450L, gen)) return ""
-            }
-
-            val initialBox = maximizeAndGetLiveBounds(clone.pkg, fullW, fullH)
-            val xmlBtn = findReceiveKeyXmlButton(initialBox)
-            if (xmlBtn != null) {
-                updateBanner("DELTA KEY: TAPPING RECEIVE KEY (${xmlBtn.first}, ${xmlBtn.second})")
-                SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
-                if (!sleepSafe(1200L, gen)) return ""
-                val caught = checkCaughtPortalUrl(ctx)
-                if (caught.isNotEmpty()) {
-                    SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                    Rejoiner.saveConfig(ctx, Rejoiner.loadConfig(ctx).copy(deltaPlatoUrl = caught))
-                    return caught
+                if (clone.lastPingMs > launchTs && (System.currentTimeMillis() - launchTs) >= 5_000L) {
+                    if (!sleepSafe(1_500L, gen)) return ""
+                    break
                 }
+                if (!sleepSafe(500L, gen)) return ""
             }
 
+            // Calibrated sweep across Delta's Receive Key button area (landscape modal)
             val relPoints = listOf(
                 0.37f to 0.67f,
-                0.37f to 0.73f,
-                0.44f to 0.67f,
-                0.37f to 0.61f,
-                0.50f to 0.67f
+                0.35f to 0.72f,
+                0.42f to 0.67f,
+                0.42f to 0.72f,
+                0.33f to 0.63f,
+                0.48f to 0.67f,
+                0.48f to 0.73f,
+                0.38f to 0.77f,
+                0.50f to 0.62f
             )
 
+            var box = maximizeAndGetLiveBounds(clone.pkg, fullW, fullH, allowHeaderTap = true)
             val startTs = System.currentTimeMillis()
             var round = 0
-            while ((System.currentTimeMillis() - startTs) < 28_000L) {
+            while ((System.currentTimeMillis() - startTs) < 30_000L) {
                 if (cancelFlag.get() || runGeneration.get() != gen) return ""
 
                 val preTapCaught = checkCaughtPortalUrl(ctx)
@@ -1036,8 +1095,23 @@ object KeyAutomator {
                     return preTapCaught
                 }
 
-                SuShell.exec("monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-                val box = maximizeAndGetLiveBounds(clone.pkg, fullW, fullH)
+                // Only check XML periodically (Delta renders in SurfaceView, though some dialogs expose Android Views)
+                if (round % 3 == 0) {
+                    box = maximizeAndGetLiveBounds(clone.pkg, fullW, fullH, allowHeaderTap = false)
+                    val xmlBtn = findReceiveKeyXmlButton(box)
+                    if (xmlBtn != null) {
+                        updateBanner("DELTA KEY: TAPPING RECEIVE KEY (${xmlBtn.first}, ${xmlBtn.second})")
+                        SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
+                        if (!sleepSafe(1_400L, gen)) return ""
+                        val caught = checkCaughtPortalUrl(ctx)
+                        if (caught.isNotEmpty()) {
+                            SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                            Rejoiner.saveConfig(ctx, Rejoiner.loadConfig(ctx).copy(deltaPlatoUrl = caught))
+                            PilotCore.log("[DELTA-KEY] Caught fresh key URL from $slotLabel (XML): $caught")
+                            return caught
+                        }
+                    }
+                }
 
                 val isWindowed = box.width() < fullW - 40 || box.top > 10
                 val contentTop = if (isWindowed) box.top + 38 else box.top
@@ -1053,7 +1127,7 @@ object KeyAutomator {
                 updateBanner("DELTA KEY: TAP RECEIVE KEY ($tx, $ty)")
                 SuShell.exec("input tap $tx $ty")
 
-                val waitEnd = System.currentTimeMillis() + 1400L
+                val waitEnd = System.currentTimeMillis() + 1_400L
                 while (System.currentTimeMillis() < waitEnd) {
                     val caughtUrl = checkCaughtPortalUrl(ctx)
                     if (caughtUrl.isNotEmpty()) {
@@ -1062,7 +1136,7 @@ object KeyAutomator {
                         PilotCore.log("[DELTA-KEY] Caught fresh key URL from $slotLabel: $caughtUrl")
                         return caughtUrl
                     }
-                    if (!sleepSafe(400L, gen)) return ""
+                    if (!sleepSafe(350L, gen)) return ""
                 }
             }
         }
@@ -1249,6 +1323,7 @@ object KeyAutomator {
         val targetCount = if (isNousigiPool) 5 else 1
         val cycleDeadline = System.currentTimeMillis() + (if (isNousigiPool) 360_000L else 270_000L)
         var consecutiveEmptyEval = 0
+        lastHumanNotifyTs = 0L
 
         val domAutomationJs = """
             (function() {
@@ -1303,14 +1378,14 @@ object KeyAutomator {
                 const subHeaders = Array.from(document.querySelectorAll('p, span, div, h2, h3'));
                 for (const el of subHeaders) {
                     const txt = (el.innerText || '').trim().toLowerCase();
-                    if (txt.includes('complete the quick check below')) {
+                    if (txt.includes('complete the quick check below') || txt.includes('verify you are human')) {
                         const subRect = el.getBoundingClientRect();
                         if (subRect.width > 80 && subRect.height > 8 && subRect.top >= 0) {
                             const btns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
                             for (const b of btns) {
                                 if (!isUsable(b)) continue;
                                 const bt = (b.innerText || '').trim().toLowerCase();
-                                if (bt === 'continue' || bt === 'done' || bt === 'verify') {
+                                if (bt === 'continue' || bt === 'done') {
                                     const lastB = parseInt(b.dataset.pilotBtnTs || '0', 10);
                                     if (now - lastB >= 3000) {
                                         b.dataset.pilotBtnTs = String(now);
@@ -1319,16 +1394,8 @@ object KeyAutomator {
                                     }
                                 }
                             }
-                            if (now - window.__pilotLastTurnstileTap >= 5500) {
-                                window.__pilotLastTurnstileTap = now;
-                                el.scrollIntoView({ block: 'center' });
-                                const updatedSub = el.getBoundingClientRect();
-                                const centerX = updatedSub.left + (updatedSub.width * 0.50);
-                                const boxX = Math.max(updatedSub.left + 16, centerX - 124);
-                                const boxY = updatedSub.bottom + 38;
-                                return 'VERIFY_NORM:' + (boxX / vw).toFixed(4) + ',' + (boxY / vh).toFixed(4) + ',Turnstile Checkbox';
-                            }
-                            return 'WAIT_TASK:HUMAN CHECK:VERIFYING CLOUDFLARE';
+                            el.scrollIntoView({ block: 'center' });
+                            return 'HUMAN_VERIFY_NEEDED';
                         }
                     }
                 }
@@ -1340,15 +1407,8 @@ object KeyAutomator {
                     if (ifr.offsetParent === null) continue;
                     const r = ifr.getBoundingClientRect();
                     if (r.width >= 140 && r.height >= 45) {
-                        if (now - window.__pilotLastTurnstileTap >= 5500) {
-                            window.__pilotLastTurnstileTap = now;
-                            ifr.scrollIntoView({ block: 'center' });
-                            const updated = ifr.getBoundingClientRect();
-                            const boxX = updated.left + 26;
-                            const boxY = updated.top + (updated.height * 0.50);
-                            return 'VERIFY_NORM:' + (boxX / vw).toFixed(4) + ',' + (boxY / vh).toFixed(4) + ',Turnstile Checkbox';
-                        }
-                        return 'WAIT_TASK:HUMAN CHECK:CLOUDFLARE';
+                        ifr.scrollIntoView({ block: 'center' });
+                        return 'HUMAN_VERIFY_NEEDED';
                     }
                 }
 
@@ -1531,17 +1591,8 @@ object KeyAutomator {
                         PilotCore.log("[CHECKPOINT] Saved completed task '$doneLabel' (${completedTasks.size} done)")
                     }
                 }
-                domRes.startsWith("VERIFY_NORM:") -> {
-                    setWebViewImagesEnabled(true)
-                    val parts = domRes.removePrefix("VERIFY_NORM:").split(",", limit = 3)
-                    if (parts.size >= 2) {
-                        val nx = parts[0].toFloatOrNull() ?: 0.5f
-                        val ny = parts[1].toFloatOrNull() ?: 0.5f
-                        val label = parts.getOrNull(2).orEmpty().uppercase().take(20)
-                        updateBanner("🛡️ TAP CHECKBOX: $label")
-                        PilotCore.log("[VERIFY] Tapping Turnstile checkbox at norm ($nx, $ny)")
-                        tapWebViewNormalizedPoint(nx, ny)
-                    }
+                domRes == "HUMAN_VERIFY_NEEDED" -> {
+                    notifyHumanVerificationNeeded(ctx, isNousigiPool)
                 }
                 domRes.startsWith("TASK_NORM:") -> {
                     val parts = domRes.removePrefix("TASK_NORM:").split(",", limit = 3)
@@ -1550,18 +1601,19 @@ object KeyAutomator {
                         val ny = parts[1].toFloatOrNull() ?: 0.5f
                         val taskLabel = parts[2].trim()
                         if (taskLabel.contains("HUMAN")) {
-                            setWebViewImagesEnabled(true)
+                            notifyHumanVerificationNeeded(ctx, isNousigiPool)
+                        } else {
+                            saveCheckpoint(
+                                ctx,
+                                url = currentPortalUrl,
+                                isNousigiPool = isNousigiPool,
+                                completedTasks = completedTasks.toList(),
+                                collectedKeys = collectedKeys.toList()
+                            )
+                            updateBanner("🎯 STARTED TASK $taskLabel")
+                            PilotCore.log("[TASK] Tapped $taskLabel at norm ($nx, $ny) — waiting for checkmark")
+                            tapWebViewNormalizedPoint(nx, ny)
                         }
-                        saveCheckpoint(
-                            ctx,
-                            url = currentPortalUrl,
-                            isNousigiPool = isNousigiPool,
-                            completedTasks = completedTasks.toList(),
-                            collectedKeys = collectedKeys.toList()
-                        )
-                        updateBanner("🎯 STARTED TASK $taskLabel")
-                        PilotCore.log("[TASK] Tapped $taskLabel at norm ($nx, $ny) — waiting for checkmark")
-                        tapWebViewNormalizedPoint(nx, ny)
                     }
                 }
                 domRes.startsWith("WAIT_TASK:") -> {
@@ -1569,9 +1621,10 @@ object KeyAutomator {
                     val progress = parts.getOrNull(0).orEmpty()
                     val title = parts.getOrNull(1).orEmpty()
                     if (title.contains("HUMAN")) {
-                        setWebViewImagesEnabled(true)
+                        notifyHumanVerificationNeeded(ctx, isNousigiPool)
+                    } else {
+                        updateBanner("⏳ WAITING TASK $progress: $title")
                     }
-                    updateBanner("⏳ WAITING TASK $progress: $title")
                 }
                 domRes.startsWith("CLICKED:") -> {
                     val btnLabel = domRes.removePrefix("CLICKED:").uppercase().take(24)
