@@ -11,7 +11,6 @@ import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
-import java.lang.ref.WeakReference
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -21,7 +20,7 @@ import kotlin.math.sin
  * Automatically pauses when the Activity is backgrounded so cloud phones stay lag-free.
  */
 class NeonFlowClock {
-    private val listeners = mutableListOf<WeakReference<() -> Unit>>()
+    private val listeners = ArrayList<() -> Unit>()
     private var animator: ValueAnimator? = null
     private var lastFrameMs = 0L
 
@@ -30,8 +29,7 @@ class NeonFlowClock {
         private set
 
     fun register(onTick: () -> Unit) {
-        listeners.removeAll { it.get() == null }
-        listeners.add(WeakReference(onTick))
+        listeners.add(onTick)
     }
 
     fun clear() {
@@ -50,14 +48,8 @@ class NeonFlowClock {
                 if (now - lastFrameMs < 33L) return@addUpdateListener // ~30 FPS cap
                 lastFrameMs = now
                 phase = anim.animatedValue as Float
-                val it = listeners.iterator()
-                while (it.hasNext()) {
-                    val cb = it.next().get()
-                    if (cb == null) {
-                        it.remove()
-                    } else {
-                        cb.invoke()
-                    }
+                for (i in 0 until listeners.size) {
+                    listeners[i].invoke()
                 }
             }
             start()

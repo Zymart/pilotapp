@@ -128,7 +128,7 @@ object NousigiConfigManager {
             SuShell.exec("mkdir -p '$dstParent' && cp -f '${f.fullPath}' '$dstFile' 2>/dev/null && rm -f '${f.fullPath}' 2>/dev/null")
             count++
         }
-        KeyAutomator.cleanBakFiles()
+        DeltaKeyWatcher.cleanBakFiles()
         return count
     }
 
@@ -139,7 +139,7 @@ object NousigiConfigManager {
         for (f in files) {
             SuShell.exec("rm -f '${f.fullPath}' 2>/dev/null")
         }
-        KeyAutomator.cleanBakFiles()
+        DeltaKeyWatcher.cleanBakFiles()
         return files.size
     }
 
@@ -256,6 +256,6 @@ object NousigiConfigManager {
         tmp.writeText(formattedJson)
         SuShell.exec("mkdir -p '$dir' && cp '${tmp.absolutePath}' '$targetPath' && chmod 666 '$targetPath'")
         tmp.delete()
-        KeyAutomator.cleanBakFiles()
+        DeltaKeyWatcher.cleanBakFiles()
     }
 }
