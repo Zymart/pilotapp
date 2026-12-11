@@ -204,7 +204,6 @@ object AppUpdater {
                 sleep 1
                 date +%s > /data/local/tmp/pilot_heartbeat.ts
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-                am start -n com.pilot.bot/.MainActivity --activity-reorder-to-front >/dev/null 2>&1
             """.trimIndent()
             val localSh = File(c.cacheDir, "pilot_do_install.sh")
             localSh.writeText(swapScript)
@@ -260,6 +259,7 @@ object PilotCore {
     var logs = "Engine $APP_VERSION initialized.\n"
     var onLog: (() -> Unit)? = null
     @Volatile var onAlert: ((title: String, body: String) -> Unit)? = null
+    @Volatile var onDeltaKeyAlert: ((keyUrl: String, source: String) -> Unit)? = null
     @Volatile var onTriggerHostDistribute: (() -> Unit)? = null
     @Volatile var onHandlerIdentityChanged: (() -> Unit)? = null
     @Volatile var cachedScan: List<AccInfo> = emptyList()
@@ -373,13 +373,11 @@ object PilotCore {
               if [ -z "${'$'}pid" ]; then
                 date +%s > '$HEARTBEAT_FILE'
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-                am start -n com.pilot.bot/.MainActivity --activity-reorder-to-front >/dev/null 2>&1
               elif [ "${'$'}diff" -gt 22 ]; then
                 am force-stop com.pilot.bot >/dev/null 2>&1
                 sleep 1
                 date +%s > '$HEARTBEAT_FILE'
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-                am start -n com.pilot.bot/.MainActivity --activity-reorder-to-front >/dev/null 2>&1
               else
                 echo -800 > /proc/${'$'}pid/oom_score_adj 2>/dev/null
               fi
@@ -580,24 +578,41 @@ object PilotCore {
         return ids.firstOrNull()?.toLongOrNull() ?: prefs(c).getLong("user_id", 0L)
     }
 
-    fun isAuthorized(c: Context, userId: String, roles: JSONArray?): Boolean {
-        val allowed = getAllowedIds(c)
-        if (allowed.isEmpty()) return true
-        if (userId.isNotEmpty() && userId in allowed) return true
-        if (roles != null) {
-            for (i in 0 until roles.length()) {
-                val r = roles.optString(i)
-                if (r.isNotEmpty() && r in allowed) return true
-            }
+    fun isAuthorized(c: Context, guildId: String, userId: String, roles: JSONArray?): Boolean {
+        if (guildId.isBlank()) return false // Block all DMs
+        val allowedRoles = getAllowedIds(c)
+        if (allowedRoles.isEmpty()) return false // Require Allowed Role ID(s) in CONFIG
+        if (roles == null) return false
+        for (i in 0 until roles.length()) {
+            val r = roles.optString(i)
+            if (r.isNotEmpty() && r in allowedRoles) return true
         }
         return false
     }
 
+    private val webhookHttp = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .build()
+
     fun getSsChannel(c: Context) = prefs(c).getString("ss_channel", "") ?: ""
     fun getUpdateUrl(c: Context) = prefs(c).getString("upd_url", "") ?: ""
+    fun getWebhookUrl(c: Context) = prefs(c).getString("webhook_url", "") ?: ""
+    fun getAutoSsEnabled(c: Context) = prefs(c).getBoolean("auto_ss_5m", false)
 
     fun saveSsChannel(c: Context, ch: String) {
         prefs(c).edit().putString("ss_channel", ch.trim()).apply()
+        writeSharedBackup(c)
+    }
+
+    fun saveWebhookUrl(c: Context, url: String) {
+        prefs(c).edit().putString("webhook_url", url.trim()).apply()
+        writeSharedBackup(c)
+    }
+
+    fun saveAutoSsEnabled(c: Context, enabled: Boolean) {
+        prefs(c).edit().putBoolean("auto_ss_5m", enabled).apply()
         writeSharedBackup(c)
     }
 
@@ -606,7 +621,97 @@ object PilotCore {
         writeSharedBackup(c)
     }
 
-    fun saveConfig(c: Context, cloud: String, rawToken: String, rawIds: String, ssChan: String = "", updUrl: String = "") {
+    fun sendWebhookEmbed(
+        c: Context,
+        title: String,
+        desc: String,
+        color: Int = 0x38BDF8,
+        imageFile: File? = null
+    ): Boolean {
+        val wh = getWebhookUrl(c).trim()
+        if (!wh.startsWith("https://discord.com/api/webhooks/", true) &&
+            !wh.startsWith("https://discordapp.com/api/webhooks/", true)
+        ) {
+            return false
+        }
+        return runCatching {
+            val embed = JSONObject()
+                .put("title", title.take(256))
+                .put("description", desc.take(4000))
+                .put("color", color)
+                .put("footer", JSONObject().put("text", "Tae ni Tmaryz ${APP_VERSION} • ${getCloud(c)}"))
+
+            val hasImg = imageFile != null && imageFile.exists() && imageFile.length() > 0L
+            val fname = if (imageFile?.name?.endsWith(".png", true) == true) "screen.png" else "screen.jpg"
+            val mime = if (fname.endsWith(".png")) "image/png" else "image/jpeg"
+            if (hasImg) {
+                embed.put("image", JSONObject().put("url", "attachment://$fname"))
+            }
+
+            val root = JSONObject()
+                .put("username", "Tae ni Tmaryz")
+                .put("embeds", JSONArray().put(embed))
+
+            repeat(3) {
+                val req = if (hasImg && imageFile != null) {
+                    val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
+                        .addFormDataPart("payload_json", root.toString())
+                        .addFormDataPart("files[0]", fname, imageFile.asRequestBody(mime.toMediaType()))
+                        .build()
+                    Request.Builder().url(wh).post(mp).build()
+                } else {
+                    Request.Builder()
+                        .url(wh)
+                        .post(root.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                }
+                webhookHttp.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) return@runCatching true
+                    val err = resp.body?.string().orEmpty()
+                    if (resp.code == 429) {
+                        val retrySec = runCatching { JSONObject(err).optDouble("retry_after", 1.2) }.getOrDefault(1.2)
+                        runCatching { Thread.sleep(((retrySec * 1000L).toLong() + 150L).coerceIn(300L, 6000L)) }
+                        return@repeat
+                    }
+                    log("[WEBHOOK-ERR] HTTP ${resp.code}: ${err.take(160)}")
+                    return@runCatching false
+                }
+            }
+            false
+        }.onFailure {
+            log("[WEBHOOK-ERR] ${it.message ?: "send failed"}")
+        }.getOrDefault(false)
+    }
+
+    fun sendDeltaKeyWebhook(c: Context, keyUrl: String, source: String = "") {
+        val cl = getCloud(c)
+        val cleanUrl = keyUrl.trim()
+        if (cleanUrl.isEmpty()) return
+
+        val handler = onDeltaKeyAlert
+        if (handler != null && getSsChannel(c).isNotBlank()) {
+            handler.invoke(cleanUrl, source)
+            return
+        }
+
+        val desc = "**Device Name:** `$cl`\n" +
+            "**Delta Key Link:** $cleanUrl"
+        val sentWh = sendWebhookEmbed(c, "🔑 Delta Key Needed — $cl", desc, 0xF59E0B, null)
+        if (!sentWh) {
+            onAlert?.invoke("🔑 Delta Key Needed", desc)
+        }
+    }
+
+    fun saveConfig(
+        c: Context,
+        cloud: String,
+        rawToken: String,
+        rawIds: String,
+        ssChan: String = "",
+        updUrl: String = "",
+        webhookUrl: String? = null,
+        autoSs5Min: Boolean? = null
+    ) {
         val cl = cloud.trim().ifEmpty { detectDeviceName(c) }
         val cleanTok = cleanBotToken(rawToken)
         val idList = parseAllowedIds(rawIds)
@@ -622,6 +727,8 @@ object PilotCore {
             .putLong("user_id", primaryUid)
             .putString("upd_url", updUrl.trim())
         if (ssChan.trim().isNotEmpty()) edit.putString("ss_channel", ssChan.trim())
+        if (webhookUrl != null) edit.putString("webhook_url", webhookUrl.trim())
+        if (autoSs5Min != null) edit.putBoolean("auto_ss_5m", autoSs5Min)
         edit.apply()
         runCatching { File("/sdcard/cloud_name.txt").writeText(cl) }
         writeSharedBackup(c)
@@ -673,6 +780,8 @@ object PilotCore {
             .put("ids", getAllowedIdsRaw(c))
             .put("c", getSsChannel(c))
             .put("d", getUpdateUrl(c))
+            .put("wh", getWebhookUrl(c))
+            .put("ass", getAutoSsEnabled(c))
             .put("ar", autoRoot)
             .put("rj", rjJson)
             .toString()
@@ -713,11 +822,15 @@ object PilotCore {
         if (ch.isNotEmpty()) edit.putString("ss_channel", ch)
         val upd = parsed.optString("d", "")
         if (upd.isNotEmpty()) edit.putString("upd_url", upd)
+        val wh = parsed.optString("wh", "")
+        if (wh.isNotEmpty()) edit.putString("webhook_url", wh)
+        if (parsed.has("ass")) edit.putBoolean("auto_ss_5m", parsed.optBoolean("ass", false))
         edit.apply()
 
+        // Applying a sync code ONLY loads configuration — never auto-starts Auto-Rejoiner
         val cur = Rejoiner.loadConfig(c)
         val r = parsed.optJSONObject("rj")
-        val nextEnabled = if (forceStartRejoiner) true else (r?.optBoolean("en", cur.enabled) ?: cur.enabled)
+        val nextEnabled = if (forceStartRejoiner) true else false
         setRejoinArmedOnDisk(nextEnabled)
         Rejoiner.saveConfig(
             c,
@@ -743,8 +856,6 @@ object PilotCore {
             if (startSvc && getToken(c).isNotEmpty()) {
                 if (!isRunning) {
                     startService(c)
-                } else if (nextEnabled && !Rejoiner.isRunning()) {
-                    Rejoiner.start(c)
                 }
                 started = true
             }
@@ -887,10 +998,71 @@ object PilotCore {
         return null
     }
 
+    private fun parseWindowRectFromBlock(block: String): Rect? {
+        val namedFrameRx = Regex("""\b(?:mFrame|frame)=\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
+        val namedRectRx = Regex("""\b(?:mBounds|bounds)=Rect\((\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\)""")
+        val namedBracketBoundsRx = Regex("""\b(?:mBounds|bounds)=\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
+
+        var best: Rect? = null
+        var bestArea = 0
+
+        fun consider(l: Int, t: Int, r: Int, b: Int) {
+            val w = r - l
+            val h = b - t
+            if (w < 140 || h < 140) return
+            val area = w * h
+            if (area > bestArea) {
+                bestArea = area
+                best = Rect(l, t, r, b)
+            }
+        }
+
+        for (m in namedFrameRx.findAll(block)) {
+            consider(
+                m.groupValues[1].toIntOrNull() ?: 0,
+                m.groupValues[2].toIntOrNull() ?: 0,
+                m.groupValues[3].toIntOrNull() ?: 0,
+                m.groupValues[4].toIntOrNull() ?: 0
+            )
+        }
+        if (best != null) return best
+
+        for (m in namedRectRx.findAll(block)) {
+            consider(
+                m.groupValues[1].toIntOrNull() ?: 0,
+                m.groupValues[2].toIntOrNull() ?: 0,
+                m.groupValues[3].toIntOrNull() ?: 0,
+                m.groupValues[4].toIntOrNull() ?: 0
+            )
+        }
+        if (best != null) return best
+
+        for (m in namedBracketBoundsRx.findAll(block)) {
+            consider(
+                m.groupValues[1].toIntOrNull() ?: 0,
+                m.groupValues[2].toIntOrNull() ?: 0,
+                m.groupValues[3].toIntOrNull() ?: 0,
+                m.groupValues[4].toIntOrNull() ?: 0
+            )
+        }
+        return best
+    }
+
+    private fun readAppClonerSavedBounds(pkg: String): Rect? {
+        val xml = SuShell.exec("cat '/data/data/$pkg/shared_prefs/${pkg}_preferences.xml' 2>/dev/null")
+        if (xml.isBlank()) return null
+        fun readInt(key: String): Int? =
+            Regex("""name="$key"\s+value="(-?\d+)"""").find(xml)?.groupValues?.get(1)?.toIntOrNull()
+        val l = readInt("free_form_window_left") ?: return null
+        val t = readInt("free_form_window_top") ?: return null
+        val r = readInt("free_form_window_right") ?: return null
+        val b = readInt("free_form_window_bottom") ?: return null
+        return if ((r - l) >= 140 && (b - t) >= 140) Rect(l, t, r, b) else null
+    }
+
     fun findOuterWindowBounds(pkg: String): Rect? {
         val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
-        val bracketRx = Regex("""\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
-        val rectRx = Regex("""mBounds=Rect\((\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\)""")
+        val taskRectRx = Regex("""\b(?:mBounds|bounds|mLastNonFullscreenBounds)=Rect\((\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\)""")
         var bestOuter: Rect? = null
         var bestArea = 0
 
@@ -899,32 +1071,13 @@ object PilotCore {
             for (block in winDump.split("Window #")) {
                 if (!pkgRx.containsMatchIn(block)) continue
                 if (block.contains("SurfaceView")) continue
-                if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8")) continue
+                if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8") || block.contains("isVisible=false")) continue
 
-                for (line in block.lines()) {
-                    val trimmed = line.trim()
-                    if (trimmed.contains("mParentFrame=") || trimmed.contains("mDisplayFrame=") ||
-                        trimmed.contains("parent=[") || trimmed.contains("display=[") ||
-                        trimmed.contains("mStable=") || trimmed.contains("mOverscan=")) {
-                        continue
-                    }
-                    if (!trimmed.contains("mFrame=") && !trimmed.contains("mBounds=") &&
-                        !trimmed.contains("frame=") && !trimmed.contains("bounds=")) continue
-
-                    val bm = bracketRx.find(trimmed) ?: continue
-                    val l = bm.groupValues[1].toIntOrNull() ?: 0
-                    val t = bm.groupValues[2].toIntOrNull() ?: 0
-                    val r = bm.groupValues[3].toIntOrNull() ?: 0
-                    val b = bm.groupValues[4].toIntOrNull() ?: 0
-                    val w = r - l
-                    val h = b - t
-                    if (w < 140 || h < 140) continue
-
-                    val area = w * h
-                    if (area > bestArea) {
-                        bestArea = area
-                        bestOuter = Rect(l, t, r, b)
-                    }
+                val rect = parseWindowRectFromBlock(block) ?: continue
+                val area = rect.width() * rect.height()
+                if (area > bestArea) {
+                    bestArea = area
+                    bestOuter = rect
                 }
             }
         }
@@ -933,19 +1086,140 @@ object PilotCore {
         val actDump = SuShell.exec("dumpsys activity activities 2>/dev/null")
         for (block in actDump.split("Task{")) {
             if (!pkgRx.containsMatchIn(block)) continue
-            val rm = rectRx.find(block) ?: continue
-            val l = rm.groupValues[1].toIntOrNull() ?: 0
-            val t = rm.groupValues[2].toIntOrNull() ?: 0
-            val r = rm.groupValues[3].toIntOrNull() ?: 0
-            val b = rm.groupValues[4].toIntOrNull() ?: 0
-            val w = r - l
-            val h = b - t
-            if (w >= 140 && h >= 140 && (w * h) > bestArea) {
-                bestArea = w * h
-                bestOuter = Rect(l, t, r, b)
+            for (rm in taskRectRx.findAll(block)) {
+                val l = rm.groupValues[1].toIntOrNull() ?: 0
+                val t = rm.groupValues[2].toIntOrNull() ?: 0
+                val r = rm.groupValues[3].toIntOrNull() ?: 0
+                val b = rm.groupValues[4].toIntOrNull() ?: 0
+                val w = r - l
+                val h = b - t
+                if (w >= 140 && h >= 140 && (w * h) > bestArea) {
+                    bestArea = w * h
+                    bestOuter = Rect(l, t, r, b)
+                }
             }
         }
-        return bestOuter
+        if (bestOuter != null) return bestOuter
+
+        return readAppClonerSavedBounds(pkg)
+    }
+
+    private fun findTopActivityForPackage(pkg: String): String? {
+        val dump = SuShell.exec("dumpsys activity activities 2>/dev/null")
+        if (dump.isEmpty()) return null
+        val compRx = Regex("""(${Regex.escape(pkg)}/[A-Za-z0-9._${'$'}]+)""")
+        for (block in dump.split("Task{")) {
+            if (!block.contains(pkg)) continue
+            for (key in listOf("topResumedActivity=", "topActivity=", "realActivity=", "origActivity=")) {
+                val idx = block.indexOf(key)
+                if (idx >= 0) {
+                    val snippet = block.substring(idx, min(block.length, idx + 180))
+                    val m = compRx.find(snippet)
+                    if (m != null) return m.groupValues[1]
+                }
+            }
+            val fallback = compRx.find(block)
+            if (fallback != null) return fallback.groupValues[1]
+        }
+        return null
+    }
+
+    private fun isPackageUnobstructedOnScreen(pkg: String, targetRect: Rect?): Boolean {
+        val winDump = SuShell.exec("dumpsys window windows 2>/dev/null")
+        if (winDump.isEmpty()) return false
+        val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
+        val ignoreTokens = listOf(
+            "StatusBar", "NavigationBar", "ScreenDecor", "InputMethod", "Wallpaper",
+            "Toast", "EdgeBackGesture", "PointerLocation", "com.android.systemui",
+            "SurfaceView"
+        )
+
+        var seenTarget = false
+        val targetArea = if (targetRect != null) max(1, targetRect.width() * targetRect.height()) else 0
+
+        for (block in winDump.split("Window #").drop(1)) {
+            val header = block.lineSequence().firstOrNull().orEmpty()
+            if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8") || block.contains("isVisible=false")) {
+                continue
+            }
+            if (pkgRx.containsMatchIn(header) || (!header.contains("SurfaceView") && pkgRx.containsMatchIn(block))) {
+                seenTarget = true
+                return true
+            }
+            if (ignoreTokens.any { header.contains(it, ignoreCase = true) }) continue
+            if (block.contains("TYPE_APPLICATION_OVERLAY") || block.contains("ty=APPLICATION_OVERLAY")) {
+                val r = parseWindowRectFromBlock(block)
+                if (r != null && targetRect != null && targetArea > 0) {
+                    val inter = Rect()
+                    if (inter.setIntersect(r, targetRect)) {
+                        val overlap = (inter.width() * inter.height()).toFloat() / targetArea.toFloat()
+                        if (overlap < 0.35f) continue
+                    } else {
+                        continue
+                    }
+                } else {
+                    continue
+                }
+            }
+
+            val otherRect = parseWindowRectFromBlock(block) ?: continue
+            if (targetRect != null && targetArea > 0) {
+                val inter = Rect()
+                if (inter.setIntersect(otherRect, targetRect)) {
+                    val overlap = (inter.width() * inter.height()).toFloat() / targetArea.toFloat()
+                    if (overlap >= 0.30f) {
+                        return false
+                    }
+                }
+            } else {
+                return false
+            }
+        }
+        return seenTarget
+    }
+
+    private fun bringPackageToFrontWithoutRestart(pkg: String) {
+        val topAct = findTopActivityForPackage(pkg)
+        if (!topAct.isNullOrBlank()) {
+            SuShell.exec("am start -n '$topAct' --activity-reorder-to-front --activity-single-top >/dev/null 2>&1")
+        } else {
+            SuShell.exec(
+                "am start -p '$pkg' -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
+                    "--activity-reorder-to-front --activity-single-top >/dev/null 2>&1"
+            )
+        }
+    }
+
+    private fun encodeDiscordJpeg(c: Context, src: Bitmap, prefix: String = "shot"): File? {
+        return runCatching {
+            val maxW = 1600
+            val outBmp = if (src.width > maxW) {
+                val scaledH = max(1, (src.height.toLong() * maxW / src.width).toInt())
+                Bitmap.createScaledBitmap(src, maxW, scaledH, true)
+            } else {
+                src
+            }
+            val outFile = File(c.cacheDir, "${prefix}_${System.nanoTime()}.jpg")
+            FileOutputStream(outFile).use { fos ->
+                outBmp.compress(Bitmap.CompressFormat.JPEG, 86, fos)
+            }
+            if (outBmp !== src) outBmp.recycle()
+            if (outFile.exists() && outFile.length() > 0L) outFile else null
+        }.getOrNull()
+    }
+
+    private fun captureFullScreenRaw(c: Context): File? {
+        val ts = System.nanoTime()
+        val tmpPath = "/data/local/tmp/pilot_cap_$ts.png"
+        val destPath = File(c.cacheDir, "raw_$ts.png").absolutePath
+        SuShell.exec(
+            "rm -f '$tmpPath'; " +
+            "(screencap -p '$tmpPath' 2>/dev/null || screencap -p > '$tmpPath' 2>/dev/null); " +
+            "if [ -s '$tmpPath' ]; then cp '$tmpPath' '$destPath' && chmod 666 '$destPath'; fi; " +
+            "rm -f '$tmpPath'"
+        )
+        val rawFile = File(destPath)
+        return if (rawFile.exists() && rawFile.length() > 0L) rawFile else null
     }
 
     private fun findTitleBarMaximizeButton(win: Rect, fullW: Int, fullH: Int): Pair<Int, Int> {
@@ -991,7 +1265,7 @@ object PilotCore {
             }
             log("[FULLTAB] Expanded $pkg to full screen")
         } else if (preBounds == null) {
-            SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+            bringPackageToFrontWithoutRestart(pkg)
             runCatching { Thread.sleep(750) }
             val newTaskId = findTaskId(pkg)
             if (newTaskId != null) {
@@ -1027,68 +1301,157 @@ object PilotCore {
 
     @Synchronized
     fun captureFullScreen(c: Context): File? {
-        Rejoiner.hold3dRenderForScreenshot(5000L)
-        val rawPath = File(c.cacheDir, "screen_${System.nanoTime()}.png").absolutePath
-        SuShell.exec("screencap -p '$rawPath' && chmod 666 '$rawPath'")
-        val rawFile = File(rawPath)
-        return if (rawFile.exists() && rawFile.length() > 0L) rawFile else null
+        Rejoiner.hold3dRenderForScreenshot(6000L)
+        val rawFile = captureFullScreenRaw(c) ?: return null
+        val bmp = BitmapFactory.decodeFile(rawFile.absolutePath) ?: return rawFile
+        val jpg = encodeDiscordJpeg(c, bmp, "screen")
+        bmp.recycle()
+        if (jpg != null) {
+            rawFile.delete()
+            return jpg
+        }
+        return rawFile
     }
 
     @Synchronized
-    fun cropToCloneWindow(c: Context, rawFile: File, pkg: String): File {
-        val win = findOuterWindowBounds(pkg) ?: return rawFile
+    fun cropToCloneWindow(c: Context, rawFile: File, pkg: String, explicitBounds: Rect? = null): File {
+        val win = explicitBounds ?: findOuterWindowBounds(pkg)
         return runCatching {
             val bmp = BitmapFactory.decodeFile(rawFile.absolutePath) ?: return rawFile
-            val titleBarH = if (win.top > 0) 36 else 0
-            val cLeft = win.left.coerceIn(0, bmp.width - 1)
-            val cTop = (win.top + titleBarH).coerceIn(0, bmp.height - 1)
-            val cRight = win.right.coerceIn(cLeft + 1, bmp.width)
-            val cBottom = win.bottom.coerceIn(cTop + 1, bmp.height)
-            val cw = cRight - cLeft
-            val ch = cBottom - cTop
+            var targetBmp: Bitmap = bmp
+            if (win != null && win.left < bmp.width && win.top < bmp.height &&
+                win.right <= bmp.width + 32 && win.bottom <= bmp.height + 32
+            ) {
+                val isFreeform = win.width() < bmp.width - 40 || win.height() < bmp.height - 80
+                val titleBarH = if (isFreeform && win.top > 0 && win.height() > 180) 32 else 0
+                val cLeft = win.left.coerceIn(0, bmp.width - 1)
+                val cTop = (win.top + titleBarH).coerceIn(0, bmp.height - 1)
+                val cRight = win.right.coerceIn(cLeft + 1, bmp.width)
+                val cBottom = win.bottom.coerceIn(cTop + 1, bmp.height)
+                val cw = cRight - cLeft
+                val ch = cBottom - cTop
 
-            if (cw < 120 || ch < 120 || (cw >= bmp.width - 10 && ch >= bmp.height - 10)) {
-                bmp.recycle()
-                return rawFile
+                if (cw >= 120 && ch >= 120 && !(cw >= bmp.width - 10 && ch >= bmp.height - 10)) {
+                    targetBmp = Bitmap.createBitmap(bmp, cLeft, cTop, cw, ch)
+                }
             }
 
-            val cropped = Bitmap.createBitmap(bmp, cLeft, cTop, cw, ch)
+            val jpg = encodeDiscordJpeg(c, targetBmp, "clone")
+            if (targetBmp !== bmp) targetBmp.recycle()
             bmp.recycle()
-
-            val outFile = File(c.cacheDir, "clone_${System.nanoTime()}.png")
-            FileOutputStream(outFile).use { fos ->
-                cropped.compress(Bitmap.CompressFormat.PNG, 95, fos)
+            if (jpg != null) {
+                rawFile.delete()
+                jpg
+            } else {
+                rawFile
             }
-            cropped.recycle()
-            rawFile.delete()
-            outFile
         }.getOrDefault(rawFile)
     }
 
     @Synchronized
-    fun captureFullTabScreen(c: Context, pkg: String): File? {
-        val snap = expandRobloxFullTab(pkg)
-        try {
-            SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-            runCatching { Thread.sleep(500L) }
-
-            val rawPath = File(c.cacheDir, "fulltab_${System.nanoTime()}.png").absolutePath
-            SuShell.exec("screencap -p '$rawPath' && chmod 666 '$rawPath'")
-            val rawFile = File(rawPath)
-            if (!rawFile.exists() || rawFile.length() == 0L) return null
-            return cropToCloneWindow(c, rawFile, pkg)
-        } finally {
-            restoreRobloxWindow(pkg, snap)
+    fun captureCloneWindowScreenshot(c: Context, pkg: String, alreadyWaitedFor3d: Boolean = false): Pair<File?, String> {
+        val isRunning = SuShell.exec("pidof $pkg 2>/dev/null").isNotBlank()
+        if (!isRunning) {
+            return captureFullScreen(c) to "Full Screen (App Closed)"
         }
+
+        Rejoiner.hold3dRenderForScreenshot(8_000L)
+        if (!alreadyWaitedFor3d && Rejoiner.loadConfig(c).render3dOff) {
+            runCatching { Thread.sleep(2_400L) }
+        }
+
+        var win = findOuterWindowBounds(pkg)
+        if (!isPackageUnobstructedOnScreen(pkg, win)) {
+            bringPackageToFrontWithoutRestart(pkg)
+            runCatching { Thread.sleep(700L) }
+            win = findOuterWindowBounds(pkg) ?: win
+        }
+
+        val rawFile = captureFullScreenRaw(c) ?: return null to "Capture Failed"
+        val (fullW, fullH) = getDisplaySize()
+        val isTiled = win != null && (win.width() < max(fullW, fullH) - 40 || win.height() < min(fullW, fullH) - 80)
+        val outFile = cropToCloneWindow(c, rawFile, pkg, explicitBounds = win)
+        val label = if (isTiled) "Window Crop" else "Full Screen"
+        return outFile to label
     }
 
-    fun findRecentNativeRobloxCapture(): File? {
-        val found = SuShell.exec(
-            "find /storage/emulated/0/Pictures /storage/emulated/0/DCIM -maxdepth 3 -type f \\( -iname '*Roblox*' -o -iname '*Capture*' \\) -mmin -1 2>/dev/null | head -n 1"
+    @Synchronized
+    fun captureFullTabScreen(c: Context, pkg: String): File? {
+        return captureCloneWindowScreenshot(c, pkg).first
+    }
+
+    fun findRecentNativeRobloxCapture(
+        c: Context? = null,
+        pkg: String = "",
+        minEpochSec: Long = 0L,
+        cidHint: String = ""
+    ): File? {
+        val searchDirs = mutableListOf(
+            "/storage/emulated/0/Pictures",
+            "/storage/emulated/0/DCIM"
+        )
+        if (pkg.isNotBlank()) {
+            searchDirs.add(0, "/data/data/$pkg/cache")
+            searchDirs.add(1, "/data/data/$pkg/files")
+            searchDirs.add(2, "/storage/emulated/0/Android/data/$pkg/cache")
+            searchDirs.add(3, "/storage/emulated/0/Android/data/$pkg/files")
+        }
+
+        var hitPath = ""
+        val cleanCid = cidHint.trim().removePrefix("file://")
+        if (cleanCid.startsWith("/") && !cleanCid.contains('\'') && !cleanCid.contains('"')) {
+            val check = SuShell.exec("[ -f '$cleanCid' ] && [ -s '$cleanCid' ] && echo OK").trim()
+            if (check == "OK") hitPath = cleanCid
+        }
+
+        if (hitPath.isEmpty()) {
+            val dirsArg = searchDirs.joinToString(" ") { "'$it'" }
+            val cutoff = if (minEpochSec > 0L) minEpochSec else ((System.currentTimeMillis() / 1000L) - 20L)
+            val cmd =
+                "find $dirsArg -maxdepth 4 -type f " +
+                "\\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \\) " +
+                "-not -path '*/http/*' -not -path '*/WebView/*' -not -path '*/.thumbnails/*' " +
+                "-mmin -2 -size +8k 2>/dev/null | " +
+                "while IFS= read -r f; do " +
+                "ts=\$(stat -c '%Y' \"\$f\" 2>/dev/null || echo 0); " +
+                "if [ \"\$ts\" -ge $cutoff ]; then echo \"\$ts|\$f\"; fi; " +
+                "done | sort -rn | head -n 1 | cut -d'|' -f2-"
+            hitPath = SuShell.exec(cmd).trim()
+        }
+        if (hitPath.isEmpty()) return null
+
+        val appCache = c?.cacheDir ?: return null
+        val stagedRaw = File(appCache, "native_raw_${System.nanoTime()}.img")
+        val copied = SuShell.exec(
+            "cp '${hitPath.replace("'", "'\\''")}' '${stagedRaw.absolutePath}' && chmod 666 '${stagedRaw.absolutePath}' && [ -s '${stagedRaw.absolutePath}' ] && echo OK"
         ).trim()
-        if (found.isEmpty()) return null
-        val f = File(found)
-        return if (f.exists() && f.length() > 0L && (System.currentTimeMillis() - f.lastModified()) < 15_000L) f else null
+        if (copied != "OK" || !stagedRaw.exists() || stagedRaw.length() == 0L) {
+            stagedRaw.delete()
+            return null
+        }
+
+        val bmp = runCatching { BitmapFactory.decodeFile(stagedRaw.absolutePath) }.getOrNull()
+        if (bmp == null || bmp.width < 120 || bmp.height < 120) {
+            bmp?.recycle()
+            stagedRaw.delete()
+            return null
+        }
+
+        val jpg = encodeDiscordJpeg(c, bmp, "native")
+        bmp.recycle()
+        stagedRaw.delete()
+        return jpg
+    }
+
+    @Synchronized
+    fun captureNativeRobloxScreenshot(c: Context, pkg: String, user: String): File? {
+        val minEpochSec = (System.currentTimeMillis() / 1000L) - 2L
+        Rejoiner.requestLuaNativeCapture(user)
+        val (luaSignaled, cid) = Rejoiner.awaitLuaCaptureDone(5_500L)
+        if (luaSignaled) {
+            runCatching { Thread.sleep(350L) }
+        }
+        return findRecentNativeRobloxCapture(c, pkg, minEpochSec, cid)
     }
 
     fun scanRbx(c: Context): List<AccInfo> {
@@ -1192,7 +1555,7 @@ object PilotCore {
 
         val out = SuShell.exec(sh)
         bundleFile.delete()
-        KeyAutomator.cleanBakFiles()
+        DeltaKeyWatcher.cleanBakFiles()
         val ok = out.contains("RESTORED:")
         val count = Regex("""RESTORED:(\d+)""").find(out)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         if (ok && username.isNotEmpty() && username != "Empty") {
@@ -1290,6 +1653,28 @@ class DiscordBot(private val ctx: Context) {
                 }
             }
         }
+        PilotCore.onDeltaKeyAlert = { keyUrl, _ ->
+            val targetCh = PilotCore.getSsChannel(ctx).ifEmpty { activeChannelId }
+            val cl = PilotCore.getCloud(ctx)
+            val desc = "**Device Name:** `$cl`\n**Delta Key Link:** $keyUrl"
+            if (targetCh.isNotEmpty()) {
+                ioExec.execute {
+                    val putKeyBtn = JSONObject()
+                        .put("type", 2)
+                        .put("style", 3)
+                        .put("label", "🔑 Put Delta Key")
+                        .put("custom_id", "pilot_delta_key_btn:$cl")
+                    val row = JSONArray().put(
+                        JSONObject().put("type", 1).put("components", JSONArray().put(putKeyBtn))
+                    )
+                    sendEmbed(targetCh, "🔑 Delta Key Needed — $cl", desc, COLOR_AMBER, components = row)
+                }
+            } else {
+                ioExec.execute {
+                    PilotCore.sendWebhookEmbed(ctx, "🔑 Delta Key Needed — $cl", desc, COLOR_AMBER, null)
+                }
+            }
+        }
         PilotCore.onTriggerHostDistribute = {
             val targetCh = activeChannelId.ifEmpty { PilotCore.getSsChannel(ctx) }
             if (targetCh.isNotEmpty()) {
@@ -1314,6 +1699,7 @@ class DiscordBot(private val ctx: Context) {
     fun stop() {
         alive = false
         PilotCore.onAlert = null
+        PilotCore.onDeltaKeyAlert = null
         PilotCore.onTriggerHostDistribute = null
         PilotCore.onHandlerIdentityChanged = null
         hbTask?.cancel(true)
@@ -1580,21 +1966,19 @@ class DiscordBot(private val ctx: Context) {
             val isInGame = acc.status == "ACTIVE" && slot != null && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 35_000L
 
             var img: File? = null
+            var captureMode = "None"
             if (isInGame) {
-                Rejoiner.requestLuaNativeCapture(acc.user)
-                val deadline = System.currentTimeMillis() + 4500L
-                while (System.currentTimeMillis() < deadline) {
-                    Thread.sleep(450L)
-                    val nativeShot = PilotCore.findRecentNativeRobloxCapture()
-                    if (nativeShot != null) {
-                        img = PilotCore.cropToCloneWindow(ctx, nativeShot, acc.pkg)
-                        break
-                    }
+                img = PilotCore.captureNativeRobloxScreenshot(ctx, acc.pkg, acc.user)
+                if (img != null) {
+                    captureMode = "In-Roblox"
                 }
             }
             if (img == null) {
-                img = PilotCore.captureFullTabScreen(ctx, acc.pkg)
+                val (fallbackImg, modeLabel) = PilotCore.captureCloneWindowScreenshot(ctx, acc.pkg, alreadyWaitedFor3d = isInGame)
+                img = fallbackImg
+                captureMode = modeLabel
             }
+            PilotCore.log("[CHECKSTATUS] ${acc.user} (${acc.pkg}) capture=$captureMode ok=${img != null}")
 
             val placeStr = slot?.placeId?.ifBlank { "Auto" } ?: "N/A"
             val jobStr = slot?.jobId?.take(12)?.ifBlank { "—" } ?: "—"
@@ -1608,7 +1992,7 @@ class DiscordBot(private val ctx: Context) {
             val fields = listOf(
                 Triple("🎮 Game & Server", "Place: `$placeStr`\nJob: `$jobStr`", true),
                 Triple("⚡ Performance", "`$fpsStr` • `$pingStr`\nRAM: `$memStr`", true),
-                Triple("📡 State & Config", "State: **$stateStr**\nPing: `$agoStr` • JSONs: `$nousigiFound`", true)
+                Triple("📡 State & Config", "State: **$stateStr**\nPing: `$agoStr` • JSONs: `$nousigiFound`\nShot: `$captureMode`", true)
             )
 
             fun btn(label: String, customId: String, style: Int): JSONObject =
@@ -1631,15 +2015,18 @@ class DiscordBot(private val ctx: Context) {
             }
             val desc = PilotCore.fmtLine(idx, acc)
             if (img != null) {
-                sendImageEmbed(ch, "📊 $cl — Live Account Status (${acc.user})", desc, color, img, fields, row)
+                val uploaded = sendImageEmbed(ch, "📊 $cl — Live Account Status (${acc.user})", desc, color, img, fields, row)
                 if (img.absolutePath.startsWith(ctx.cacheDir.absolutePath)) img.delete()
+                if (!uploaded) {
+                    sendEmbed(ch, "📊 $cl — Live Account Status (${acc.user})", desc, color, fields, row)
+                }
             } else {
                 sendEmbed(ch, "📊 $cl — Live Account Status (${acc.user})", desc, color, fields, row)
             }
         }
     }
 
-    fun sendLuaWindowShot(ch: String, exactUser: String) {
+    fun sendLuaWindowShot(ch: String, exactUser: String, cidHint: String = "") {
         val cl = PilotCore.getCloud(ctx)
         val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
         val q = exactUser.trim().lowercase()
@@ -1648,8 +2035,8 @@ class DiscordBot(private val ctx: Context) {
         }.firstOrNull() ?: return
 
         val (idx, acc) = match
-        val rawImg = PilotCore.findRecentNativeRobloxCapture() ?: PilotCore.captureFullScreen(ctx)
-        val img = if (rawImg != null) PilotCore.cropToCloneWindow(ctx, rawImg, acc.pkg) else null
+        val nativeImg = PilotCore.findRecentNativeRobloxCapture(ctx, acc.pkg, cidHint = cidHint)
+        val img = nativeImg ?: PilotCore.captureCloneWindowScreenshot(ctx, acc.pkg, alreadyWaitedFor3d = true).first
         val desc = PilotCore.fmtLine(idx, acc)
         if (img != null) {
             sendImageEmbed(ch, "📸 $cl — Lua Snapshot (${acc.user})", desc, COLOR_PURPLE, img)
@@ -1858,14 +2245,47 @@ class DiscordBot(private val ctx: Context) {
         }
     }
 
+    private fun ensureChannelWebhook(ch: String, createIfMissing: Boolean): String {
+        return runCatching {
+            val existingRaw = apiGet("https://discord.com/api/v10/channels/$ch/webhooks")
+            if (existingRaw.startsWith("[")) {
+                val arr = JSONArray(existingRaw)
+                for (i in 0 until arr.length()) {
+                    val wh = arr.optJSONObject(i) ?: continue
+                    val id = wh.optString("id", "")
+                    val tok = wh.optString("token", "")
+                    val name = wh.optString("name", "")
+                    if (id.isNotEmpty() && tok.isNotEmpty() && name.equals("Tae ni Tmaryz", ignoreCase = true)) {
+                        return@runCatching "https://discord.com/api/webhooks/$id/$tok"
+                    }
+                }
+            }
+            if (!createIfMissing) return@runCatching ""
+            val createdRaw = apiPost(
+                "https://discord.com/api/v10/channels/$ch/webhooks",
+                JSONObject().put("name", "Tae ni Tmaryz")
+            )
+            val created = runCatching { JSONObject(createdRaw) }.getOrNull()
+            val cid = created?.optString("id", "").orEmpty()
+            val ctok = created?.optString("token", "").orEmpty()
+            if (cid.isNotEmpty() && ctok.isNotEmpty()) {
+                "https://discord.com/api/webhooks/$cid/$ctok"
+            } else ""
+        }.getOrDefault("")
+    }
+
     private fun onMessageCreate(d: JSONObject) {
         val author = d.optJSONObject("author") ?: return
         val authorId = author.optString("id")
+        val guildId = d.optString("guild_id", "")
         val memberRoles = d.optJSONObject("member")?.optJSONArray("roles")
         val content = d.optString("content").trim()
         val ch = d.getString("channel_id")
         val msgId = d.optString("id", "")
         val cl = PilotCore.getCloud(ctx)
+
+        // Strictly ignore all Direct Messages (only allow server channels)
+        if (guildId.isBlank()) return
 
         if (authorId == botId) {
             val atts = d.optJSONArray("attachments")
@@ -1916,7 +2336,7 @@ class DiscordBot(private val ctx: Context) {
                     if (parts.size == 3 && parts[1].equals(cl, ignoreCase = true)) {
                         val incomingKey = parts[2].trim()
                         ioExec.execute {
-                            val (ok, _) = KeyAutomator.updateNousigiKeyEverywhere(ctx, incomingKey)
+                            val (ok, _) = DeltaKeyWatcher.updateNousigiKeyEverywhere(ctx, incomingKey)
                             if (ok) {
                                 reactCheckmark(ch, msgId)
                                 if (Rejoiner.loadConfig(ctx).enabled && Rejoiner.isRunning()) {
@@ -1935,7 +2355,7 @@ class DiscordBot(private val ctx: Context) {
             return
         }
 
-        if (!PilotCore.isAuthorized(ctx, authorId, memberRoles)) return
+        if (!PilotCore.isAuthorized(ctx, guildId, authorId, memberRoles)) return
         activeChannelId = ch
 
         if (!content.startsWith("!")) return
@@ -1945,8 +2365,79 @@ class DiscordBot(private val ctx: Context) {
 
         when (cmd) {
             "!help", "!commands" -> ioExec.execute { sendHelp(ch, msgId) }
+            "!setup" -> ioExec.execute {
+                val cleanArg = arg.trim()
+                if (cleanArg.equals("off", ignoreCase = true) || cleanArg.equals("stop", ignoreCase = true)) {
+                    PilotCore.saveAutoSsEnabled(ctx, false)
+                    val won = postSingleCoordinatorEmbed(
+                        ch, msgId,
+                        "⏸️ Auto 5-Min Screenshots Paused",
+                        "Disabled automatic 5-minute whole-device screenshots across all online phones.\nRun `!setup` again anytime to re-enable.",
+                        COLOR_AMBER, null
+                    )
+                    if (!won) PilotCore.log("[SETUP] Auto 5-min screenshots disabled")
+                    return@execute
+                }
+
+                PilotCore.saveSsChannel(ctx, ch)
+                PilotCore.saveAutoSsEnabled(ctx, true)
+
+                val explicitWh = cleanArg.takeIf {
+                    it.startsWith("https://discord.com/api/webhooks/", true) ||
+                        it.startsWith("https://discordapp.com/api/webhooks/", true)
+                }.orEmpty()
+
+                if (explicitWh.isNotEmpty()) {
+                    PilotCore.saveWebhookUrl(ctx, explicitWh)
+                    val won = postSingleCoordinatorEmbed(
+                        ch, msgId,
+                        "✅ Setup Complete — Webhook Linked",
+                        "• **Channel:** `<#$ch>`\n" +
+                            "• **Webhook:** Connected (Custom URL)\n" +
+                            "• **Auto Device Screenshot:** Enabled (every **5 minutes**)\n" +
+                            "• **Delta Key Alerts:** Auto-sent here with key link\n\n" +
+                            "Use `!setup off` to pause auto screenshots.",
+                        COLOR_GREEN, null
+                    )
+                    if (!won) PilotCore.log("[SETUP] Synced custom webhook & 5-min auto-SS")
+                } else {
+                    val won = postSingleCoordinatorEmbed(
+                        ch, msgId,
+                        "⏳ Setting Up Webhook & 5-Min Auto Screenshots...",
+                        "Configuring `<#$ch>` for all online devices...",
+                        COLOR_BLUE, null
+                    )
+                    if (won) {
+                        val whUrl = ensureChannelWebhook(ch, createIfMissing = true)
+                        if (whUrl.isNotEmpty()) {
+                            PilotCore.saveWebhookUrl(ctx, whUrl)
+                        }
+                        val whStatus = if (whUrl.isNotEmpty()) "Connected (`Tae ni Tmaryz`)" else "Channel Bot Fallback *(grant Manage Webhooks for webhook mode)*"
+                        val canonical = findCanonicalEmbedMessage(ch, msgId, "⏳ Setting Up Webhook")
+                        val targetId = canonical?.optString("id").orEmpty()
+                        val doneDesc = "• **Channel:** `<#$ch>`\n" +
+                            "• **Webhook:** $whStatus\n" +
+                            "• **Auto Device Screenshot:** Enabled (every **5 minutes**)\n" +
+                            "• **Delta Key Alerts:** Auto-sent here with key link\n\n" +
+                            "Use `!setup off` to pause auto screenshots."
+                        if (targetId.isNotEmpty()) {
+                            apiPatch(
+                                "https://discord.com/api/v10/channels/$ch/messages/$targetId",
+                                JSONObject().put("embeds", JSONArray().put(buildEmbed("✅ Setup Complete — Tae ni Tmaryz", doneDesc, COLOR_GREEN)))
+                            )
+                        }
+                    } else {
+                        runCatching { Thread.sleep(2500L) }
+                        val sharedWh = ensureChannelWebhook(ch, createIfMissing = false)
+                        if (sharedWh.isNotEmpty()) {
+                            PilotCore.saveWebhookUrl(ctx, sharedWh)
+                        }
+                        PilotCore.log("[SETUP] Synced channel $ch & webhook=${sharedWh.isNotEmpty()} (5-min auto-SS ON)")
+                    }
+                }
+            }
             "!version", "!ver" -> ioExec.execute {
-                collectAndPostSharedCloudMenu(ch, msgId, "scan_device", "📱 Online Pilot Fleet (${PilotCore.APP_VERSION})")
+                collectAndPostSharedCloudMenu(ch, msgId, "scan_device", "📱 Online Fleet (${PilotCore.APP_VERSION})")
             }
             "!health" -> ioExec.execute {
                 Thread.sleep(cloudJitterMs())
@@ -1954,11 +2445,13 @@ class DiscordBot(private val ctx: Context) {
                 val slots = Rejoiner.discoverClones()
                 val active = slots.count { it.status == "ACTIVE" }
                 val cpuEntry = specs.entries.firstOrNull { it.key.startsWith("CPU") }
+                val whStatus = if (PilotCore.getWebhookUrl(ctx).isNotBlank()) "Linked" else "Not Set"
+                val autoSs = if (PilotCore.getAutoSsEnabled(ctx)) "ON (5m)" else "OFF"
                 val fields = listOf(
                     Triple("Slots", "**$active / ${slots.size}** ACTIVE", true),
                     Triple("RAM", specs["RAM"] ?: "N/A", true),
                     Triple(cpuEntry?.key ?: "CPU", cpuEntry?.value ?: "N/A", true),
-                    Triple("Key Watcher", "`${KeyAutomator.getLiveStatusText()}`", false)
+                    Triple("Webhook & Auto-SS", "Webhook: `$whStatus` • Auto-SS: `$autoSs`", false)
                 )
                 sendEmbed(ch, "🩺 $cl — Fleet Health", specs["Network & Uptime"] ?: "", COLOR_GREEN, fields)
             }
@@ -1983,7 +2476,7 @@ class DiscordBot(private val ctx: Context) {
                     sendEmbed(ch, "❌ No Valid Keys", "Provide up to 5 valid Nousigi keys.", COLOR_RED)
                     return@execute
                 }
-                KeyAutomator.updateNousigiKeyEverywhere(ctx, entries[0].key)
+                DeltaKeyWatcher.updateNousigiKeyEverywhere(ctx, entries[0].key)
                 if (Rejoiner.loadConfig(ctx).enabled && Rejoiner.isRunning()) {
                     Rejoiner.killAllAndStaggeredRejoin(ctx, "Host Key 1/5 applied")
                 }
@@ -2114,41 +2607,33 @@ class DiscordBot(private val ctx: Context) {
                     }
                 }
             }
-            "!getkey" -> {
-                val tokens = arg.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                val url = tokens.firstOrNull { it.startsWith("http", true) }.orEmpty()
-                val targetCloud = tokens.firstOrNull { !it.startsWith("http", true) }.orEmpty()
-                if (url.isEmpty()) {
-                    ioExec.execute { postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing URL", "Usage: `!getkey [cloud] <platorelay_url>`", COLOR_AMBER, null) }
-                    return
-                }
+            "!deltalink" -> {
+                val targetCloud = arg.trim()
                 if (targetCloud.isNotEmpty() && !PilotCore.matchesCloudTarget(ctx, targetCloud)) return
                 ioExec.execute {
                     if (targetCloud.isEmpty()) {
                         val won = postSingleCoordinatorEmbed(
-                            ch,
-                            msgId,
-                            "🔑 WebView Key Console Started",
-                            "Started Delta key helper on **$cl** (in-app WebView DOM solver + clipboard listener)...",
-                            COLOR_PURPLE,
-                            null
+                            ch, msgId,
+                            "🔗 Fetching Delta Key Link",
+                            "Grabbing Delta key link on **$cl** and sending it to your `!setup` webhook...",
+                            COLOR_BLUE, null
                         )
                         if (!won) return@execute
                     }
-                    KeyAutomator.startDeltaRenewal(ctx, explicitUrl = url)
+                    DeltaKeyWatcher.fetchDeltaLinkAndNotify(ctx)
                 }
             }
             "!setkey" -> {
                 val tokens = arg.split(Regex("\\s+")).filter { it.isNotEmpty() }
                 if (tokens.isEmpty()) {
-                    ioExec.execute { postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Key", "Usage: `!setkey [cloud] <nousigi_or_delta_key>`", COLOR_AMBER, null) }
+                    ioExec.execute { postSingleCoordinatorEmbed(ch, msgId, "⚠️ Missing Key", "Usage: `!setkey [cloud] <nousigi_key>`", COLOR_AMBER, null) }
                     return
                 }
                 val targetCloud = if (tokens.size >= 2) tokens[0] else ""
                 val keyVal = if (tokens.size >= 2) tokens[1] else tokens[0]
                 if (targetCloud.isNotEmpty() && !PilotCore.matchesCloudTarget(ctx, targetCloud)) return
                 ioExec.execute {
-                    val (ok, msg) = KeyAutomator.applyManualKey(ctx, keyVal)
+                    val (ok, msg) = DeltaKeyWatcher.applyManualKey(ctx, keyVal)
                     sendEmbed(ch, if (ok) "✅ Key Updated ($cl)" else "❌ Key Update Failed ($cl)", msg, if (ok) COLOR_GREEN else COLOR_RED)
                 }
             }
@@ -2178,7 +2663,7 @@ class DiscordBot(private val ctx: Context) {
                         tmp.writeText(jsonPayload)
                         SuShell.exec("mkdir -p '$dir' && cp '${tmp.absolutePath}' '$dir/$fileName' && chmod 666 '$dir/$fileName'")
                         tmp.delete()
-                        KeyAutomator.cleanBakFiles()
+                        DeltaKeyWatcher.cleanBakFiles()
                         sendEmbed(ch, "✅ Nousigi Config Saved", "Saved `$fileName` on **$cl**.", COLOR_GREEN)
                     }
                 }
@@ -2202,7 +2687,7 @@ class DiscordBot(private val ctx: Context) {
                             "mkdir -p \"\${d}\" && cp '${tmp.absolutePath}' \"\${d}/$name\" && chmod 666 \"\${d}/$name\"; done"
                         )
                         tmp.delete()
-                        KeyAutomator.cleanBakFiles()
+                        DeltaKeyWatcher.cleanBakFiles()
                         sendEmbed(ch, "📜 Script Deployed ($cl)", "Copied `$name` to `Delta/Autoexecute/`.", COLOR_GREEN)
                     }
                 }
@@ -2674,25 +3159,25 @@ class DiscordBot(private val ctx: Context) {
     private fun sendHelp(ch: String, triggerMsgId: String) {
         val fields = listOf(
             Triple(
-                "👑 5-Key Host Pool (1 Key = 1 UGPhone)",
-                "• `!addkeys [host_cloud] <k1> <k2> <k3> <k4> <k5>` — Load up to 5 keys on Key Host UGPhone (applies `1/5` to Host; extra keys stay saved)\n" +
-                "• `!distributekeys` — Transfer Slots `2–5` to online worker UGPhones, clean `.bak` & rejoin active clones\n" +
-                "• `!keypool` — View all 5 key slots and device assignments",
+                "📡 Webhook Setup & Auto Screenshots",
+                "• `!setup [optional_webhook_url]` — Set this channel as the Webhook & **auto 5-minute whole-device screenshot** channel (also receives Delta key links)\n" +
+                "• `!setup off` — Pause automatic 5-minute screenshots\n" +
+                "• `!deltalink [cloud]` — Grab a Delta key link & send it to your `!setup` webhook",
                 false
             ),
             Triple(
                 "📱 Device Dashboard, Keys & Nousigi UI",
-                "• `!scan [cloud]` — Inspect **device specs + slots** (`Check Nousigi/Delta Key`, `Change Key`, `Nousigi Config`, `Pull Key from Host`, `Rejoin All`, `Kill All`, `Arrange Windows`, `Screenshot`, `Reboot`)\n" +
+                "• `!scan [cloud]` — Inspect **device specs + slots** (`Check Nousigi/Delta Key`, `Change Key`, `Nousigi Config`, `Rejoin All`, `Kill All`, `Arrange Windows`, `Screenshot`, `Reboot`)\n" +
                 "• `!nousigi [username]` — Edit Nousigi Auto Joiners, Webhooks & JSON settings in Discord\n" +
-                "• `!health` / `!getkey [cloud] <url>` / `!setkey [cloud] <key>`",
+                "• `!health` / `!setkey [cloud] <key>`",
                 false
             ),
             Triple(
-                "🔐 Accounts, Rejoiner & Live Status",
+                "🔐 Accounts, Rejoiner & Live Status (Server Role-Locked)",
                 "• `!login [cloud]` / `!logout` / `!delete` / `!changeslot [username]`\n" +
                 "• `!autorejoin` (`!ar`) / `!rejoin <user>` / `!pause <user>` / `!resume <user>`\n" +
                 "• `!checkstatus <user>` / `!ss [cloud|all]` / `!sschannel` / `!setconfig <user>` / `!pushscript`\n" +
-                "• `!createconfig` / `!config` / `!rename <name>` / `!update` (single consolidated live embed)",
+                "• `!createconfig` / `!config` / `!rename <name>` / `!update`",
                 false
             )
         )
@@ -2700,18 +3185,18 @@ class DiscordBot(private val ctx: Context) {
         val won = postSingleCoordinatorEmbed(
             ch,
             triggerMsgId,
-            "📖 Pilot Fleet Commands (${PilotCore.APP_VERSION})",
-            "All multi-phone menus, device dashboards, and alerts run cleanly in embeds:",
+            "📖 Tae ni Tmaryz Commands (${PilotCore.APP_VERSION})",
+            "Commands are server-only (DMs blocked) and locked to your configured **Allowed Role ID(s)**:",
             COLOR_BLUE,
             null
         )
         if (won) {
-            val canonical = findCanonicalEmbedMessage(ch, triggerMsgId, "📖 Pilot Fleet Commands")
+            val canonical = findCanonicalEmbedMessage(ch, triggerMsgId, "📖 Tae ni Tmaryz Commands")
             val targetId = canonical?.optString("id").orEmpty()
             if (targetId.isNotEmpty()) {
                 apiPatch(
                     "https://discord.com/api/v10/channels/$ch/messages/$targetId",
-                    JSONObject().put("embeds", JSONArray().put(buildEmbed("📖 Pilot Fleet Commands (${PilotCore.APP_VERSION})", "All multi-phone menus, device dashboards, and alerts run cleanly in embeds:", COLOR_BLUE, fields)))
+                    JSONObject().put("embeds", JSONArray().put(buildEmbed("📖 Tae ni Tmaryz Commands (${PilotCore.APP_VERSION})", "Commands are server-only (DMs blocked) and locked to your configured **Allowed Role ID(s)**:", COLOR_BLUE, fields)))
                 )
             }
         }
@@ -2727,9 +3212,9 @@ class DiscordBot(private val ctx: Context) {
 
         val fIds = JSONObject()
             .put("type", 4).put("custom_id", "ids")
-            .put("label", "User ID(s) or Role ID(s) (comma-separated)")
+            .put("label", "Allowed Role ID(s) (Server Only, comma-sep)")
             .put("style", 1).put("min_length", 15).put("max_length", 300)
-            .put("placeholder", "730629579533844512, 1381256734403854436")
+            .put("placeholder", "1381256734403854436")
             .put("required", true)
 
         val fChan = JSONObject()
@@ -2781,8 +3266,27 @@ class DiscordBot(private val ctx: Context) {
         replyInteraction(id, token, 9, modalData)
     }
 
+    private fun openPutDeltaKeyModal(id: String, token: String, targetCloud: String) {
+        val input = JSONObject()
+            .put("type", 4)
+            .put("custom_id", "delta_key_input")
+            .put("label", "Delta Key")
+            .put("style", 1)
+            .put("min_length", 8)
+            .put("max_length", 120)
+            .put("placeholder", "Paste the Delta key here...")
+            .put("required", true)
+
+        val modalData = JSONObject()
+            .put("custom_id", "pilot_delta_key_modal:$targetCloud")
+            .put("title", "Put Delta Key ($targetCloud)".take(45))
+            .put("components", JSONArray().put(JSONObject().put("type", 1).put("components", JSONArray().put(input))))
+
+        replyInteraction(id, token, 9, modalData)
+    }
+
     private fun openChangeNousigiKeyModal(id: String, token: String, targetCloud: String) {
-        val current = KeyAutomator.inspectNousigiKey(ctx).keyFound.takeIf { it != "None" }.orEmpty()
+        val current = DeltaKeyWatcher.inspectNousigiKey(ctx).keyFound.takeIf { it != "None" }.orEmpty()
         val input = JSONObject()
             .put("type", 4)
             .put("custom_id", "new_nousigi_key")
@@ -2833,6 +3337,9 @@ class DiscordBot(private val ctx: Context) {
         val intType = d.optInt("type")
         if (intType != 3 && intType != 5) return
 
+        val guildId = d.optString("guild_id", "")
+        if (guildId.isBlank()) return // Block all DM interactions
+
         val id = d.getString("id")
         val token = d.getString("token")
         val appId = d.optString("application_id").ifEmpty { botId }
@@ -2846,11 +3353,59 @@ class DiscordBot(private val ctx: Context) {
         val cid = data.optString("custom_id")
         val myCloud = PilotCore.getCloud(ctx)
 
+        if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
+            if (cid.endsWith(":$myCloud", ignoreCase = true) || cid.contains(":$myCloud:", ignoreCase = true)) {
+                replyEmbed(id, token, 4, "⛔ Unauthorized", "You need the configured **Allowed Role ID** to use this bot.", COLOR_RED)
+            }
+            return
+        }
+
         if (intType == 5) {
+            if (cid.startsWith("pilot_delta_key_modal:")) {
+                val targetCloud = cid.removePrefix("pilot_delta_key_modal:")
+                if (!targetCloud.equals(myCloud, ignoreCase = true)) return
+                var deltaKey = ""
+                val rows = data.optJSONArray("components")
+                if (rows != null) {
+                    for (r in 0 until rows.length()) {
+                        val comps = rows.getJSONObject(r).optJSONArray("components") ?: continue
+                        for (c in 0 until comps.length()) {
+                            val item = comps.getJSONObject(c)
+                            if (item.optString("custom_id") == "delta_key_input") {
+                                deltaKey = item.optString("value", "").trim()
+                            }
+                        }
+                    }
+                }
+                if (deltaKey.length < 8) {
+                    replyEmbed(id, token, 4, "❌ Invalid Delta Key", "Please paste a valid Delta key (at least 8 characters).", COLOR_RED)
+                    return
+                }
+                replyEmbed(
+                    id, token, 4,
+                    "⏳ Activating Delta Key ($myCloud)",
+                    "Submitting Delta key on **$myCloud** and restarting all logged-in clones...",
+                    COLOR_BLUE,
+                    ephemeral = false
+                )
+                ioExec.execute {
+                    val (ok, msg) = DeltaKeyWatcher.activateDeltaKeyAndRestartClones(ctx, deltaKey)
+                    if (ch.isNotEmpty()) {
+                        sendEmbed(
+                            ch,
+                            if (ok) "✅ Delta Key Activated ($myCloud)" else "❌ Delta Key Activation Failed ($myCloud)",
+                            msg,
+                            if (ok) COLOR_GREEN else COLOR_RED
+                        )
+                    }
+                }
+                return
+            }
+
             if (cid.startsWith("pilot_ns_val_modal:")) {
                 val p = cid.removePrefix("pilot_ns_val_modal:").split(":", limit = 3)
                 if (p.size < 3 || !p[0].equals(myCloud, ignoreCase = true)) return
-                if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) return
+                if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) return
                 val targetUser = p[1]
                 val settingKey = p[2]
                 var newVal = ""
@@ -2882,7 +3437,7 @@ class DiscordBot(private val ctx: Context) {
             if (cid.startsWith("pilot_nousigi_modal:")) {
                 val targetCloud = cid.removePrefix("pilot_nousigi_modal:")
                 if (!targetCloud.equals(myCloud, ignoreCase = true)) return
-                if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) {
+                if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
                     replyEmbed(id, token, 4, "⛔ Unauthorized", "You are not authorized to control this bot.", COLOR_RED)
                     return
                 }
@@ -2899,7 +3454,7 @@ class DiscordBot(private val ctx: Context) {
                         }
                     }
                 }
-                val (ok, msg) = KeyAutomator.updateNousigiKeyEverywhere(ctx, newKey)
+                val (ok, msg) = DeltaKeyWatcher.updateNousigiKeyEverywhere(ctx, newKey)
                 replyEmbed(
                     id, token, 4,
                     if (ok) "✅ Nousigi Key Updated on $myCloud" else "❌ Failed to Update Nousigi Key",
@@ -2914,7 +3469,7 @@ class DiscordBot(private val ctx: Context) {
                 val p = cid.removePrefix("pilot_login_modal:").split(":", limit = 2)
                 if (p.size < 2 || !p[0].equals(myCloud, ignoreCase = true)) return
                 val pkg = p[1]
-                if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) {
+                if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
                     replyEmbed(id, token, 4, "⛔ Unauthorized", "You are not authorized.", COLOR_RED)
                     return
                 }
@@ -2956,7 +3511,7 @@ class DiscordBot(private val ctx: Context) {
             if (cid.startsWith("pilot_ar_modal:")) {
                 val targetCloud = cid.removePrefix("pilot_ar_modal:")
                 if (targetCloud != "ALL" && !targetCloud.equals(myCloud, ignoreCase = true)) return
-                if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) return
+                if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) return
                 var targetLink = ""
                 val rows = data.optJSONArray("components")
                 if (rows != null) {
@@ -2991,7 +3546,7 @@ class DiscordBot(private val ctx: Context) {
             if (!cid.startsWith("pilot_cfg_modal:")) return
             val targetCloud = cid.removePrefix("pilot_cfg_modal:")
             if (!targetCloud.equals(myCloud, ignoreCase = true)) return
-            if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) {
+            if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
                 replyEmbed(id, token, 4, "⛔ Unauthorized", "You are not authorized.", COLOR_RED)
                 return
             }
@@ -3027,10 +3582,10 @@ class DiscordBot(private val ctx: Context) {
 
             replyEmbed(
                 id, token, 4,
-                "✅ Full Pilot Sync Code Generated",
-                "• **Allowed IDs (${idList.size}):** `${idList.joinToString(", ")}`\n" +
-                "• **Includes:** Bot Identity + Rejoiner Settings + Delta Key Config\n\n" +
-                "**Paste into Pilot → APPLY CODE (auto-connects & starts Auto-Rejoiner):**\n```\n$syncCode\n```",
+                "✅ Full Tae ni Tmaryz Sync Code Generated",
+                "• **Allowed Role IDs (${idList.size}):** `${idList.joinToString(", ")}`\n" +
+                "• **Includes:** Bot Identity + Role Lock + Webhook/Auto-SS + Rejoiner Settings\n\n" +
+                "**Paste into Tae ni Tmaryz → APPLY CODE (loads config only; tap Start Auto-Rejoiner when ready):**\n```\n$syncCode\n```",
                 COLOR_GREEN
             )
 
@@ -3052,7 +3607,7 @@ class DiscordBot(private val ctx: Context) {
             val targetCloud = parts[2]
             val targetRef = parts[3]
             if (!targetCloud.equals(myCloud, ignoreCase = true)) return
-            if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) {
+            if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
                 replyEmbed(id, token, 4, "⛔ Unauthorized", "You are not authorized.", COLOR_RED)
                 return
             }
@@ -3096,7 +3651,7 @@ class DiscordBot(private val ctx: Context) {
             val cat = p[3]
             val page = p[4].toIntOrNull() ?: 0
             if (!targetCloud.equals(myCloud, ignoreCase = true)) return
-            if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) return
+            if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) return
 
             if (act == "rejoin") {
                 val list = PilotCore.scanRbx(ctx)
@@ -3126,7 +3681,7 @@ class DiscordBot(private val ctx: Context) {
 
             if (devAction == "pull_key") {
                 if (targetCloud.equals(myCloud, ignoreCase = true)) {
-                    if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) {
+                    if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
                         replyEmbed(id, token, 4, "⛔ Unauthorized", "You are not authorized.", COLOR_RED)
                         return
                     }
@@ -3134,7 +3689,7 @@ class DiscordBot(private val ctx: Context) {
                         val pool = PilotCore.getKeyPool(ctx)
                         val hostKey = pool.firstOrNull()?.key
                         if (hostKey != null) {
-                            KeyAutomator.updateNousigiKeyEverywhere(ctx, hostKey)
+                            DeltaKeyWatcher.updateNousigiKeyEverywhere(ctx, hostKey)
                             replyEmbed(id, token, 4, "👑 Host Key Applied ($myCloud)", "Re-applied Slot `1/${pool.size}` on Host and cleaned `.bak` files.", COLOR_GREEN)
                         } else {
                             replyEmbed(id, token, 4, "⚠️ Pool Empty", "Load keys first with `!addkeys` or the Host button in `CONFIG`.", COLOR_AMBER)
@@ -3166,7 +3721,7 @@ class DiscordBot(private val ctx: Context) {
 
             if (!targetCloud.equals(myCloud, ignoreCase = true)) return
 
-            if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) {
+            if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
                 replyEmbed(id, token, 4, "⛔ Unauthorized", "You are not authorized to control **$myCloud**.", COLOR_RED)
                 return
             }
@@ -3181,7 +3736,7 @@ class DiscordBot(private val ctx: Context) {
             ioExec.execute {
                 when (devAction) {
                     "check_nousigi" -> {
-                        val rep = KeyAutomator.inspectNousigiKey(ctx)
+                        val rep = DeltaKeyWatcher.inspectNousigiKey(ctx)
                         editDeferredEmbed(
                             appId, token,
                             "${rep.title} ($myCloud)",
@@ -3190,7 +3745,7 @@ class DiscordBot(private val ctx: Context) {
                         )
                     }
                     "check_delta" -> {
-                        val rep = KeyAutomator.inspectDeltaKey(ctx)
+                        val rep = DeltaKeyWatcher.inspectDeltaKey(ctx)
                         editDeferredEmbed(
                             appId, token,
                             "${rep.title} ($myCloud)",
@@ -3244,10 +3799,17 @@ class DiscordBot(private val ctx: Context) {
             return
         }
 
+        if (cid.startsWith("pilot_delta_key_btn:")) {
+            val targetCloud = cid.removePrefix("pilot_delta_key_btn:")
+            if (!targetCloud.equals(myCloud, ignoreCase = true)) return
+            openPutDeltaKeyModal(id, token, myCloud)
+            return
+        }
+
         if (cid.startsWith("pilot_cfg_btn:open:")) {
             val targetCloud = cid.removePrefix("pilot_cfg_btn:open:")
             if (!targetCloud.equals(myCloud, ignoreCase = true)) return
-            if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) {
+            if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
                 replyEmbed(id, token, 4, "⛔ Unauthorized", "You are not authorized.", COLOR_RED)
                 return
             }
@@ -3312,7 +3874,7 @@ class DiscordBot(private val ctx: Context) {
         if (kind == "pilot_cloud") {
             val isAll = sel.equals("ALL", ignoreCase = true)
             if (!isAll && !sel.equals(myCloud, ignoreCase = true)) return
-            if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) {
+            if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
                 if (!isAll) replyEmbed(id, token, 4, "⛔ Unauthorized", "You are not authorized.", COLOR_RED)
                 return
             }
@@ -3541,7 +4103,7 @@ class DiscordBot(private val ctx: Context) {
         val isAllTarget = suffix.equals("ALL", ignoreCase = true)
         if (!isAllTarget && !suffix.equals(myCloud, ignoreCase = true)) return
 
-        if (!PilotCore.isAuthorized(ctx, userId, memberRoles)) {
+        if (!PilotCore.isAuthorized(ctx, guildId, userId, memberRoles)) {
             if (!isAllTarget) replyEmbed(id, token, 4, "⛔ Unauthorized", "You are not authorized.", COLOR_RED)
             return
         }
@@ -3560,7 +4122,7 @@ class DiscordBot(private val ctx: Context) {
                 "TOGGLE_FPS" -> Rejoiner.saveConfig(ctx, cfg.copy(fpsOptimization = !cfg.fpsOptimization))
                 "TOGGLE_3D" -> Rejoiner.saveConfig(ctx, cfg.copy(render3dOff = !cfg.render3dOff))
                 "TOGGLE_DELTA" -> Rejoiner.saveConfig(ctx, cfg.copy(autoGetDeltaKey = !cfg.autoGetDeltaKey))
-                "RUN_DELTA" -> KeyAutomator.startDeltaRenewal(ctx)
+                "RUN_DELTA" -> DeltaKeyWatcher.fetchDeltaLinkAndNotify(ctx)
                 "REJOIN_ALL" -> ioExec.execute { Rejoiner.killAllAndStaggeredRejoin(ctx, "Discord panel") }
                 "ON_LINK" -> {
                     if (!isAllTarget || myCloud.equals(PilotCore.getCloud(ctx), true)) {
@@ -3626,8 +4188,8 @@ class DiscordBot(private val ctx: Context) {
             .put(JSONObject().put("label", "Set Custom Place ID / VIP Link").put("value", "ON_LINK"))
             .put(JSONObject().put("label", "Toggle FPS Optimizer (${if (cfg.fpsOptimization) "ON" else "OFF"})").put("value", "TOGGLE_FPS"))
             .put(JSONObject().put("label", "Toggle 3D Render Off (${if (cfg.render3dOff) "ON" else "OFF"})").put("value", "TOGGLE_3D"))
-            .put(JSONObject().put("label", "Toggle Chrome Delta Key Helper (${if (cfg.autoGetDeltaKey) "ON" else "OFF"})").put("value", "TOGGLE_DELTA"))
-            .put(JSONObject().put("label", "Test Baseplate & Open Delta Key Now").put("value", "RUN_DELTA"))
+            .put(JSONObject().put("label", "Toggle Delta Key Link Alert (${if (cfg.autoGetDeltaKey) "ON" else "OFF"})").put("value", "TOGGLE_DELTA"))
+            .put(JSONObject().put("label", "Grab Delta Key Link & Send Webhook").put("value", "RUN_DELTA"))
             .put(JSONObject().put("label", "Kill All & Staggered Rejoin Now").put("value", "REJOIN_ALL"))
 
         Rejoiner.FAMOUS_GAMES.filter { it.placeId.isNotEmpty() && it.placeId != "CUSTOM" }.forEach { g ->
@@ -3678,26 +4240,42 @@ class DiscordBot(private val ctx: Context) {
         file: File,
         fields: List<Triple<String, String, Boolean>> = emptyList(),
         components: JSONArray? = null
-    ) {
-        runCatching {
-            val isJpg = file.name.endsWith(".jpg", true)
+    ): Boolean {
+        return runCatching {
+            val isJpg = file.name.endsWith(".jpg", true) || file.name.endsWith(".jpeg", true)
             val mime = if (isJpg) "image/jpeg" else "image/png"
             val fname = if (isJpg) "screen.jpg" else "screen.png"
             val rootObj = JSONObject()
                 .put("content", "")
                 .put("embeds", JSONArray().put(buildEmbed(title, desc, color, fields, imageFilename = fname)))
             if (components != null) rootObj.put("components", components)
-            val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
-                .addFormDataPart("payload_json", rootObj.toString())
-                .addFormDataPart("files[0]", fname, file.asRequestBody(mime.toMediaType()))
-                .build()
-            val req = Request.Builder()
-                .url("https://discord.com/api/v10/channels/$ch/messages")
-                .header("Authorization", "Bot ${PilotCore.getToken(ctx)}")
-                .post(mp)
-                .build()
-            restClient.newCall(req).execute().close()
-        }
+
+            repeat(3) {
+                val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
+                    .addFormDataPart("payload_json", rootObj.toString())
+                    .addFormDataPart("files[0]", fname, file.asRequestBody(mime.toMediaType()))
+                    .build()
+                val req = Request.Builder()
+                    .url("https://discord.com/api/v10/channels/$ch/messages")
+                    .header("Authorization", "Bot ${PilotCore.getToken(ctx)}")
+                    .post(mp)
+                    .build()
+                restClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) return@runCatching true
+                    val err = resp.body?.string().orEmpty()
+                    if (resp.code == 429) {
+                        val retrySec = runCatching { JSONObject(err).optDouble("retry_after", 1.2) }.getOrDefault(1.2)
+                        runCatching { Thread.sleep(((retrySec * 1000L).toLong() + 150L).coerceIn(300L, 6000L)) }
+                        return@repeat
+                    }
+                    PilotCore.log("[IMG-ERR] HTTP ${resp.code}: ${err.take(180)}")
+                    return@runCatching false
+                }
+            }
+            false
+        }.onFailure {
+            PilotCore.log("[IMG-ERR] ${it.message ?: "upload failed"}")
+        }.getOrDefault(false)
     }
 
     private fun replyInteraction(id: String, token: String, type: Int, data: JSONObject) {
@@ -3782,16 +4360,16 @@ class PilotService : Service() {
         PilotCore.enableSystemAdBlocker()
         PilotCore.tryAutoSeedFromDisk(this)
         PilotCore.startRootGuardian(this)
-        KeyAutomator.attachClipboardDetector(this)
+        DeltaKeyWatcher.attach(this)
 
         val chId = "pilot_svc"
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = getSystemService(NotificationManager::class.java)
-            nm?.createNotificationChannel(NotificationChannel(chId, "Pilot Bot", NotificationManager.IMPORTANCE_LOW))
+            nm?.createNotificationChannel(NotificationChannel(chId, "Tae ni Tmaryz", NotificationManager.IMPORTANCE_LOW))
         }
         val notif = (if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, chId) else Notification.Builder(this))
-            .setContentTitle("Pilot Active (${PilotCore.getCloud(this)}) • ${PilotCore.APP_VERSION}")
-            .setContentText("Discord Bot, 5-Key Pool & Roblox Bridge Active")
+            .setContentTitle("Tae ni Tmaryz (${PilotCore.getCloud(this)}) • ${PilotCore.APP_VERSION}")
+            .setContentText("Discord Bot, Webhook Auto-SS & Roblox Bridge Active")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .build()
         startForeground(1, notif)
@@ -3831,6 +4409,31 @@ class PilotService : Service() {
         syncExec.scheduleAtFixedRate({
             AppUpdater.checkAndInstall(this, force = false)
         }, 5, 30, TimeUnit.MINUTES)
+
+        // Automatic whole-device screenshot every 5 minutes to !setup webhook/channel
+        val autoSsJitterSec = 300L + (abs(PilotCore.getCloud(this).hashCode()) % 20).toLong()
+        syncExec.scheduleAtFixedRate({
+            runCatching {
+                if (!PilotCore.getAutoSsEnabled(this)) return@runCatching
+                val wh = PilotCore.getWebhookUrl(this)
+                val ssCh = PilotCore.getSsChannel(this)
+                if (wh.isBlank() && ssCh.isBlank()) return@runCatching
+
+                val cl = PilotCore.getCloud(this)
+                val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(this) }
+                val summary = if (list.isNotEmpty()) PilotCore.fmtAll(list) else "No Roblox slots found."
+                val img = PilotCore.captureFullScreen(this)
+                if (img != null) {
+                    val sentWh = if (wh.isNotBlank()) {
+                        PilotCore.sendWebhookEmbed(this, "📸 $cl — 5-Min Device Snapshot", summary, 0x38BDF8, img)
+                    } else false
+                    if (!sentWh && ssCh.isNotBlank()) {
+                        bot?.captureAndSendAll(ssCh)
+                    }
+                    if (img.absolutePath.startsWith(cacheDir.absolutePath)) img.delete()
+                }
+            }
+        }, autoSsJitterSec, 300L, TimeUnit.SECONDS)
 
         Thread {
             runCatching {
@@ -3885,12 +4488,19 @@ class PilotService : Service() {
                 Rejoiner.onBridgeKick(this, params["user"].orEmpty(), params["code"].orEmpty(), params["msg"].orEmpty())
                 """{"ok":true}"""
             }
+            "/capture_done" -> {
+                val user = params["user"].orEmpty().trim()
+                val cid = params["cid"].orEmpty().trim()
+                Rejoiner.onLuaCaptureDone(user, cid)
+                """{"ok":true}"""
+            }
             "/ss" -> {
                 val user = params["user"].orEmpty().trim()
+                val cid = params["cid"].orEmpty().trim()
                 val ch = PilotCore.getSsChannel(this)
                 if (user.isNotEmpty() && ch.isNotEmpty()) {
                     PilotCore.log("[LUA-SS] $user")
-                    bot?.sendLuaWindowShot(ch, user)
+                    bot?.sendLuaWindowShot(ch, user, cid)
                 }
                 """{"ok":true}"""
             }
@@ -3925,7 +4535,7 @@ class BootReceiver : BroadcastReceiver() {
         val appCtx = context.applicationContext
         PilotCore.enableSystemAdBlocker()
         PilotCore.tryAutoSeedFromDisk(appCtx)
-        KeyAutomator.attachClipboardDetector(appCtx)
+        DeltaKeyWatcher.attach(appCtx)
         if (PilotCore.getToken(appCtx).isNotEmpty() && PilotCore.shouldAutoStart(appCtx)) {
             PilotCore.startService(appCtx)
         }

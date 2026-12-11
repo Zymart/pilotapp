@@ -11,6 +11,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,11 +36,16 @@ data class CloneSlot(
     @Volatile var lastLaunchMs: Long = 0L,
     @Volatile var lastPresenceCheckMs: Long = 0L,
     @Volatile var launchPending: Boolean = false,
+    @Volatile var launchPendingSinceMs: Long = 0L,
     @Volatile var reportedOnline: Boolean = false,
     @Volatile var teleportGraceUntilMs: Long = 0L,
     @Volatile var cooldownUntilMs: Long = 0L,
     @Volatile var lastKickReason: String = "",
-    @Volatile var paused: Boolean = false
+    @Volatile var paused: Boolean = false,
+    @Volatile var lastCpuTicks: Long = -1L,
+    @Volatile var frozenTicks: Int = 0,
+    @Volatile var notInGameChecks: Int = 0,
+    @Volatile var zeroFpsPings: Int = 0
 )
 
 data class RejoinConfig(
@@ -91,6 +97,9 @@ object Rejoiner {
     @Volatile private var vipIndex = 0
     @Volatile private var screenshot3dHoldUntilMs = 0L
     @Volatile var pendingLuaCaptureUser: String = ""
+    @Volatile private var luaCaptureLatch: CountDownLatch? = null
+    @Volatile private var luaCaptureTargetUser: String = ""
+    @Volatile private var luaCaptureResultCid: String = ""
 
     @Volatile var lastAnyBridgePingMs: Long = 0L
     @Volatile var lastPingUser: String = ""
@@ -489,11 +498,20 @@ object Rejoiner {
             if (placeId.isNotBlank() && placeId != "0") matched.placeId = placeId
             if (jobId.isNotBlank()) matched.jobId = jobId
             if (state.isNotBlank()) matched.gameState = state
-            if (fps > 0) matched.fps = fps
+            if (fps > 0) {
+                matched.fps = fps
+                matched.zeroFpsPings = 0
+            } else {
+                matched.fps = 0
+                matched.zeroFpsPings++
+            }
             if (pingMs > 0) matched.pingMs = pingMs
             if (memMb > 0) matched.memMb = memMb
             matched.lastPingMs = now
             matched.launchPending = false
+            matched.launchPendingSinceMs = 0L
+            matched.notInGameChecks = 0
+            matched.frozenTicks = 0
             if (!matched.paused) matched.status = "ACTIVE"
             if (!matched.reportedOnline) {
                 matched.reportedOnline = true
@@ -514,13 +532,36 @@ object Rejoiner {
         slot.gameState = "Teleporting"
     }
 
-    fun hold3dRenderForScreenshot(ms: Long = 6000L) {
-        screenshot3dHoldUntilMs = System.currentTimeMillis() + ms
+    fun hold3dRenderForScreenshot(ms: Long = 8000L) {
+        screenshot3dHoldUntilMs = max(screenshot3dHoldUntilMs, System.currentTimeMillis() + ms)
     }
 
     fun requestLuaNativeCapture(username: String) {
-        hold3dRenderForScreenshot(7000L)
-        pendingLuaCaptureUser = username.trim()
+        hold3dRenderForScreenshot(10_000L)
+        val clean = username.trim()
+        luaCaptureTargetUser = clean
+        luaCaptureResultCid = ""
+        luaCaptureLatch = CountDownLatch(1)
+        pendingLuaCaptureUser = clean
+    }
+
+    fun onLuaCaptureDone(username: String, cid: String) {
+        val cleanUser = username.trim()
+        if (luaCaptureTargetUser.isEmpty() || luaCaptureTargetUser.equals(cleanUser, ignoreCase = true)) {
+            luaCaptureResultCid = cid.trim()
+            luaCaptureLatch?.countDown()
+        }
+    }
+
+    fun awaitLuaCaptureDone(timeoutMs: Long = 5500L): Pair<Boolean, String> {
+        val latch = luaCaptureLatch ?: return false to ""
+        val done = runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!done) {
+            pendingLuaCaptureUser = ""
+        }
+        val cid = luaCaptureResultCid
+        luaCaptureLatch = null
+        return done to cid
     }
 
     fun onBridgeKick(ctx: Context, user: String, code: String, msg: String) {
@@ -528,9 +569,12 @@ object Rejoiner {
         slot.lastKickReason = "$code: $msg"
         slot.gameState = "Disconnected ($code)"
         slot.reportedOnline = false
-        PilotCore.log("[REJOINER] $user kicked ($code): $msg")
+        slot.teleportGraceUntilMs = 0L
+        slot.lastPingMs = 0L
+        PilotCore.log("[REJOINER] $user disconnected ($code): $msg")
 
-        if (!isBotActive() || !running.get() || pausedGlobal.get() || KeyAutomator.isRunning()) return
+        if (!isBotActive() || !running.get() || pausedGlobal.get() || DeltaKeyWatcher.isFetching()) return
+        if (slot.launchPending) return
 
         when {
             code == "273" || msg.contains("same account", true) -> {
@@ -546,7 +590,9 @@ object Rejoiner {
                 PilotCore.onAlert?.invoke("🛡️ Error 268 Cooldown", "**$user** paused for 10m.")
             }
             else -> {
-                queueStaggeredLaunch(ctx, slot, "Kick ($code)")
+                slot.status = "OFFLINE"
+                val shouldClearCache = code == "256" || code == "773" || code == "277" || code == "279" || code == "PROMPT"
+                queueStaggeredLaunch(ctx, slot, "Disconnected ($code)", clearCache = shouldClearCache)
             }
         }
     }
@@ -579,7 +625,7 @@ object Rejoiner {
     }
 
     fun start(ctx: Context) {
-        KeyAutomator.attachClipboardDetector(ctx)
+        DeltaKeyWatcher.attach(ctx)
         if (!PilotCore.isRunning) {
             PilotCore.log("[REJOINER] Blocked — start Discord Bot first")
             return
@@ -606,7 +652,7 @@ object Rejoiner {
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
                 if (!sleepWhileActive(4_000L, gen)) break
-                if (!pausedGlobal.get() && !KeyAutomator.isRunning()) {
+                if (!pausedGlobal.get() && !DeltaKeyWatcher.isFetching()) {
                     runCatching { tickWatchdog(ctx, gen, tickCount++) }
                 }
             }
@@ -620,7 +666,7 @@ object Rejoiner {
         sessionGeneration.incrementAndGet()
         launchGeneration.incrementAndGet()
         running.set(false)
-        KeyAutomator.cancel()
+        DeltaKeyWatcher.cancel()
         watchdogThread?.interrupt()
         watchdogThread = null
         slots.values.forEach {
@@ -634,7 +680,10 @@ object Rejoiner {
     }
 
     private fun tickWatchdog(ctx: Context, gen: Long, tickCount: Int) {
-        if (!isBotActive(gen) || pausedGlobal.get() || KeyAutomator.isRunning()) return
+        if (!isBotActive(gen) || pausedGlobal.get() || DeltaKeyWatcher.isFetching()) return
+        if (tickCount % 5 == 0) {
+            runCatching { DeltaKeyWatcher.checkLogcatForDeltaLink(ctx) }
+        }
 
         val cfg = loadConfig(ctx)
         if (!cfg.enabled) return
@@ -645,27 +694,35 @@ object Rejoiner {
             "echo '===PROC==='; for f in /proc/[0-9]*/cmdline; do " +
             "pkg=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
             "case \"\$pkg\" in com.roblox.clien*) " +
-            "dir=\${f%/cmdline}; rss=\$(awk '/VmRSS:/ {print int(\$2/1024)}' \"\$dir/status\" 2>/dev/null); " +
-            "echo \"\$pkg:\${rss:-0}\";; esac; done; echo '===END==='"
+            "dir=\${f%/cmdline}; " +
+            "rss=\$(awk '/VmRSS:/ {print int(\$2/1024)}' \"\$dir/status\" 2>/dev/null); " +
+            "cpu=\$(awk -F')' '{split(\$2,a,\" \"); print int(a[12]+a[13])}' \"\$dir/stat\" 2>/dev/null); " +
+            "echo \"\$pkg:\${rss:-0}:\${cpu:-0}\";; esac; done; echo '===END==='"
         )
         if (!procDump.contains("===PROC===") || !procDump.contains("===END===")) return
 
         val procPart = procDump.substringAfter("===PROC===", "").substringBefore("===END===")
         val liveMemMap = HashMap<String, Int>()
+        val liveCpuMap = HashMap<String, Long>()
         for (line in procPart.lines()) {
-            val idx = line.indexOf(':')
-            if (idx > 0) {
-                val p = line.substring(0, idx).trim()
-                val mb = line.substring(idx + 1).trim().toIntOrNull() ?: 0
+            val parts = line.split(':')
+            if (parts.size >= 2) {
+                val p = parts[0].trim()
+                val mb = parts[1].trim().toIntOrNull() ?: 0
+                val cpu = parts.getOrNull(2)?.trim()?.toLongOrNull() ?: 0L
                 if (p.isNotEmpty()) {
-                    val prev = liveMemMap[p] ?: 0
-                    if (mb > prev) liveMemMap[p] = mb
+                    val prevMem = liveMemMap[p] ?: 0
+                    if (mb > prevMem) liveMemMap[p] = mb
+                    liveCpuMap[p] = (liveCpuMap[p] ?: 0L) + cpu
                 }
             }
         }
 
+        val startupGraceMs = cfg.startupGraceSec.coerceIn(35, 180) * 1000L
+        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(25, 180) * 1000L
+
         for (slot in list) {
-            if (!isBotActive(gen) || pausedGlobal.get() || KeyAutomator.isRunning()) return
+            if (!isBotActive(gen) || pausedGlobal.get() || DeltaKeyWatcher.isFetching()) return
 
             if (slot.paused) {
                 slot.status = "PAUSED"
@@ -688,7 +745,15 @@ object Rejoiner {
                 continue
             }
 
-            if (slot.launchPending) continue
+            if (slot.launchPending) {
+                if (slot.launchPendingSinceMs > 0L && (now - slot.launchPendingSinceMs) > 45_000L) {
+                    PilotCore.log("[REJOINER] Cleared stuck launchPending for ${slot.username}")
+                    slot.launchPending = false
+                    slot.launchPendingSinceMs = 0L
+                } else {
+                    continue
+                }
+            }
 
             val sinceLaunch = now - slot.lastLaunchMs
             val hasProcess = liveMemMap.containsKey(slot.pkg)
@@ -696,8 +761,18 @@ object Rejoiner {
             if (hasProcess) {
                 val rss = liveMemMap[slot.pkg] ?: 0
                 if (rss > 0) slot.memMb = rss
+                val cpu = liveCpuMap[slot.pkg] ?: 0L
+                val cpuDelta = if (slot.lastCpuTicks >= 0L && cpu >= slot.lastCpuTicks) cpu - slot.lastCpuTicks else -1L
+                slot.lastCpuTicks = cpu
+                if (cpuDelta in 0L..2L) {
+                    slot.frozenTicks++
+                } else if (cpuDelta > 2L) {
+                    slot.frozenTicks = 0
+                }
             } else {
                 slot.memMb = 0
+                slot.lastCpuTicks = -1L
+                slot.frozenTicks = 0
             }
 
             if (sinceLaunch < 15_000L) continue
@@ -713,8 +788,35 @@ object Rejoiner {
 
             if (now < slot.teleportGraceUntilMs) continue
 
-            val hasFreshPing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < (cfg.pingTimeoutSec * 1000L)
+            val hasFreshPing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
             if (hasFreshPing) {
+                if (slot.zeroFpsPings >= 8) {
+                    slot.status = "OFFLINE"
+                    slot.gameState = "Frozen (0 FPS)"
+                    slot.reportedOnline = false
+                    PilotCore.log("[REJOINER] ${slot.username} render frozen (0 FPS for ${slot.zeroFpsPings * 2}s) -> rejoining")
+                    queueStaggeredLaunch(ctx, slot, "Render frozen (0 FPS)", gen, clearCache = true)
+                    continue
+                }
+                // Safety net: even if Lua keeps pinging on a Disconnected screen (Error 256/773),
+                // verify Roblox Presence every 35s and force-rejoin if server says not In-Game.
+                if ((now - slot.lastPresenceCheckMs) > 35_000L && sinceLaunch >= startupGraceMs) {
+                    slot.lastPresenceCheckMs = now
+                    val presence = checkRobloxPresence(slot)
+                    if (presence == 2) {
+                        slot.notInGameChecks = 0
+                    } else if (presence == 0 || presence == 1) {
+                        slot.notInGameChecks++
+                        if (slot.notInGameChecks >= 2) {
+                            slot.status = "OFFLINE"
+                            slot.gameState = "Disconnected"
+                            slot.reportedOnline = false
+                            PilotCore.log("[REJOINER] ${slot.username} disconnected on server (presence=$presence) -> rejoining")
+                            queueStaggeredLaunch(ctx, slot, "Disconnected (presence=$presence)", gen, clearCache = true)
+                            continue
+                        }
+                    }
+                }
                 if (!slot.reportedOnline) {
                     slot.reportedOnline = true
                     PilotCore.log("Online Account - ${slot.username} (Bridge)")
@@ -722,19 +824,68 @@ object Rejoiner {
                 continue
             }
 
-            if ((now - slot.lastPresenceCheckMs) > 20_000L) {
+            // Previously had active bridge pings, now silent past pingTimeoutSec -> frozen / black screen / hung
+            if (slot.lastPingMs > 0L && (now - slot.lastPingMs) >= pingTimeoutMs) {
+                val silentSec = (now - slot.lastPingMs) / 1000L
+                slot.status = "OFFLINE"
+                slot.gameState = "Frozen (${silentSec}s)"
+                slot.reportedOnline = false
+                PilotCore.log("[REJOINER] ${slot.username} froze / lost ping (${silentSec}s, ${slot.memMb}MB) -> rejoining")
+                queueStaggeredLaunch(ctx, slot, "Frozen / Ping timeout (${silentSec}s)", gen, clearCache = true)
+                continue
+            }
+
+            // Never pinged since launch: detect early ANR/freeze or post-startupGrace black screen / stuck home
+            if (sinceLaunch >= 25_000L && slot.frozenTicks >= 5) {
+                val presence = checkRobloxPresence(slot)
+                slot.lastPresenceCheckMs = now
+                if (presence != 2 || sinceLaunch >= startupGraceMs) {
+                    slot.status = "OFFLINE"
+                    slot.gameState = "Black Screen / Frozen"
+                    slot.reportedOnline = false
+                    PilotCore.log("[REJOINER] ${slot.username} frozen/black screen (CPU idle ${slot.frozenTicks * 4}s, ${slot.memMb}MB) -> rejoining")
+                    queueStaggeredLaunch(ctx, slot, "Frozen / Black screen", gen, clearCache = true)
+                    continue
+                }
+            }
+
+            if (sinceLaunch < startupGraceMs) continue
+
+            if ((now - slot.lastPresenceCheckMs) > 15_000L) {
                 slot.lastPresenceCheckMs = now
                 val presence = checkRobloxPresence(slot)
-                if (presence == 2) {
-                    slot.status = "ACTIVE"
-                    slot.gameState = "In-Game"
-                    if (!slot.reportedOnline) {
-                        slot.reportedOnline = true
-                        PilotCore.log("Online Account - ${slot.username} (In-Game)")
+                when (presence) {
+                    2 -> {
+                        slot.notInGameChecks = 0
+                        slot.status = "ACTIVE"
+                        slot.gameState = "In-Game"
+                        if (!slot.reportedOnline) {
+                            slot.reportedOnline = true
+                            PilotCore.log("Online Account - ${slot.username} (In-Game)")
+                        }
                     }
-                } else if (presence == 1 && !slot.reportedOnline) {
-                    slot.status = "ACTIVE"
-                    slot.gameState = "Roblox App"
+                    0, 1 -> {
+                        slot.notInGameChecks++
+                        slot.reportedOnline = false
+                        slot.gameState = if (presence == 1) "Stuck on Home" else "Black Screen / Offline"
+                        if (slot.notInGameChecks >= 2 || sinceLaunch >= startupGraceMs + 25_000L) {
+                            slot.status = "OFFLINE"
+                            PilotCore.log("[REJOINER] ${slot.username} ${slot.gameState} (${sinceLaunch / 1000L}s since launch, ${slot.memMb}MB) -> rejoining")
+                            queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = true)
+                            continue
+                        }
+                    }
+                    else -> {
+                        // Presence API unavailable: fall back to low-memory / prolonged black-screen heuristic
+                        if (slot.memMb in 1..130 && sinceLaunch >= startupGraceMs + 20_000L) {
+                            slot.status = "OFFLINE"
+                            slot.gameState = "Black Screen"
+                            slot.reportedOnline = false
+                            PilotCore.log("[REJOINER] ${slot.username} stuck on black/loading screen (${slot.memMb}MB, no ping) -> rejoining")
+                            queueStaggeredLaunch(ctx, slot, "Stuck black/loading screen", gen, clearCache = true)
+                            continue
+                        }
+                    }
                 }
             }
         }
@@ -746,15 +897,21 @@ object Rejoiner {
         reason: String,
         expectedGen: Long = sessionGeneration.get(),
         expectedLaunchGen: Long = launchGeneration.get(),
-        alreadyKilled: Boolean = false
+        alreadyKilled: Boolean = false,
+        clearCache: Boolean = false
     ) {
-        if (pausedGlobal.get() || KeyAutomator.isRunning()) return
+        if (pausedGlobal.get() || DeltaKeyWatcher.isFetching()) {
+            slot.launchPending = false
+            slot.launchPendingSinceMs = 0L
+            return
+        }
         forceStopped.set(false)
         slot.launchPending = true
+        slot.launchPendingSinceMs = System.currentTimeMillis()
         slot.reportedOnline = false
         launchExec.execute {
             try {
-                if (forceStopped.get() || pausedGlobal.get() || KeyAutomator.isRunning() || launchGeneration.get() != expectedLaunchGen) return@execute
+                if (forceStopped.get() || pausedGlobal.get() || DeltaKeyWatcher.isFetching() || launchGeneration.get() != expectedLaunchGen) return@execute
                 if (running.get() && expectedGen != sessionGeneration.get()) return@execute
                 if (slot.paused || !hasLoggedInAccount(ctx, slot.pkg)) {
                     PilotCore.log("[REJOINER] Skipped ${slot.username.ifBlank { slot.pkg }} (${slot.gameState})")
@@ -767,7 +924,11 @@ object Rejoiner {
                 val deepLink = buildLaunchUri(cfg, slot)
                 val launchCmd = StringBuilder()
                 if (!alreadyKilled) {
-                    launchCmd.append("am force-stop ${slot.pkg}; sleep 0.3; ")
+                    launchCmd.append("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null; ")
+                    if (clearCache) {
+                        launchCmd.append("rm -rf /data/data/${slot.pkg}/cache/* /data/data/${slot.pkg}/code_cache/* 2>/dev/null; ")
+                    }
+                    launchCmd.append("sleep 0.6; ")
                 }
                 if (deepLink.isNotBlank()) {
                     launchCmd.append("am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1")
@@ -780,11 +941,16 @@ object Rejoiner {
                 slot.lastLaunchMs = launchedNow
                 slot.lastPingMs = 0L
                 slot.lastPresenceCheckMs = 0L
+                slot.lastCpuTicks = -1L
+                slot.frozenTicks = 0
+                slot.notInGameChecks = 0
+                slot.zeroFpsPings = 0
                 slot.reportedOnline = false
                 slot.status = "ACTIVE"
                 slot.gameState = "Running"
             } finally {
                 slot.launchPending = false
+                slot.launchPendingSinceMs = 0L
             }
 
             val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(2, 10)) * 1000L
@@ -793,7 +959,7 @@ object Rejoiner {
     }
 
     fun killAllAndStaggeredRejoin(ctx: Context, reason: String = "Manual rejoin") {
-        KeyAutomator.cancel()
+        DeltaKeyWatcher.cancel()
         forceStopped.set(false)
         val gen = sessionGeneration.get()
         val lGen = launchGeneration.incrementAndGet()
@@ -816,16 +982,25 @@ object Rejoiner {
         PilotCore.log("[REJOINER] Killed $killedCount clone(s) -> launching ${eligible.size} logged-in account(s) ($reason)")
         if (eligible.isEmpty()) return
 
+        val nowTs = System.currentTimeMillis()
         eligible.forEach { slot ->
             slot.launchPending = true
+            slot.launchPendingSinceMs = nowTs
             slot.lastPingMs = 0L
             slot.lastPresenceCheckMs = 0L
+            slot.lastCpuTicks = -1L
+            slot.frozenTicks = 0
+            slot.notInGameChecks = 0
+            slot.zeroFpsPings = 0
             slot.reportedOnline = false
             slot.gameState = "Queued"
         }
 
         if (!sleepWhileLaunchActive(400L, lGen)) {
-            eligible.forEach { it.launchPending = false }
+            eligible.forEach {
+                it.launchPending = false
+                it.launchPendingSinceMs = 0L
+            }
             return
         }
 
@@ -895,13 +1070,36 @@ object Rejoiner {
                 })
             end)
 
+            local function runNativeCapture()
+                pcall(function() RunService:Set3dRenderingEnabled(true) end)
+                pcall(function()
+                    for _ = 1, 3 do
+                        RunService.RenderStepped:Wait()
+                    end
+                end)
+                task.wait(0.2)
+                local done = false
+                local capturedCid = ""
+                local called = pcall(function()
+                    local cs = game:GetService("CaptureService")
+                    cs:CaptureScreenshot(function(cid)
+                        capturedCid = tostring(cid or "")
+                        done = true
+                    end)
+                end)
+                if called then
+                    local t0 = os.clock()
+                    while not done and (os.clock() - t0) < 2.0 do
+                        task.wait(0.08)
+                    end
+                end
+                return done, capturedCid
+            end
+
             getgenv().PilotSnap = function()
                 pcall(function()
-                    pcall(function()
-                        local cs = game:GetService("CaptureService")
-                        cs:CaptureScreenshot(function() end)
-                    end)
-                    req({ Url = "http://127.0.0.1:8765/ss?user=" .. enc(lp.Name), Method = "GET" })
+                    local _, cid = runNativeCapture()
+                    req({ Url = "http://127.0.0.1:8765/ss?user=" .. enc(lp.Name) .. "&cid=" .. enc(cid), Method = "GET" })
                 end)
             end
 
@@ -946,12 +1144,46 @@ object Rejoiner {
             end
             if ${cfg.fpsOptimization} then applyFpsBoost() end
 
-            GuiService.ErrorMessageChanged:Connect(function(msg)
-                local code = ""
-                pcall(function() code = tostring(GuiService:GetErrorCode().Value) end)
+            local function detectDisconnectError()
+                local codeVal = 0
+                local errMsg = ""
+                pcall(function()
+                    local ec = GuiService:GetErrorCode()
+                    if ec then codeVal = tonumber(ec.Value) or 0 end
+                end)
+                pcall(function() errMsg = tostring(GuiService:GetErrorMessage() or "") end)
+                if codeVal > 0 then
+                    return tostring(codeVal), errMsg
+                end
+                local hasPrompt = false
+                pcall(function()
+                    local cg = game:GetService("CoreGui")
+                    local pg = cg and cg:FindFirstChild("RobloxPromptGui")
+                    local ov = pg and pg:FindFirstChild("promptOverlay")
+                    local ep = ov and ov:FindFirstChild("ErrorPrompt")
+                    if ep and ep.Visible then hasPrompt = true end
+                end)
+                if hasPrompt then
+                    return "PROMPT", (errMsg ~= "" and errMsg or "Disconnected prompt visible")
+                end
+                return "", ""
+            end
+
+            local lastKickSentAt = 0
+            local function notifyKick(code, msg)
+                local tNow = os.clock()
+                if (tNow - lastKickSentAt) < 4 then return end
+                lastKickSentAt = tNow
                 pcall(function()
                     req({ Url = "http://127.0.0.1:8765/kick?user=" .. enc(lp.Name) .. "&code=" .. enc(code) .. "&msg=" .. enc(msg), Method = "GET" })
                 end)
+            end
+
+            GuiService.ErrorMessageChanged:Connect(function(msg)
+                local code = ""
+                pcall(function() code = tostring(GuiService:GetErrorCode().Value) end)
+                if code == "" or code == "0" then code = "PROMPT" end
+                notifyKick(code, msg)
             end)
 
             local frames = 0
@@ -959,10 +1191,19 @@ object Rejoiner {
 
             task.spawn(function()
                 local cycle = 0
+                local lastClock = os.clock()
                 while true do
-                    task.wait(5)
+                    task.wait(2)
                     cycle += 1
-                    local fps = math.max(1, math.floor(frames / 5))
+                    local errCode, errMsg = detectDisconnectError()
+                    if errCode ~= "" then
+                        notifyKick(errCode, errMsg)
+                        continue
+                    end
+                    local nowClock = os.clock()
+                    local dt = math.max(0.5, nowClock - lastClock)
+                    lastClock = nowClock
+                    local fps = math.floor(frames / dt)
                     frames = 0
                     local pingMs, memMb = getMetrics()
                     local state = (game.PlaceId == 8304191830) and "Lobby" or "In-Match"
@@ -985,17 +1226,17 @@ object Rejoiner {
                             if data.fpsOpt then applyFpsBoost() end
                             pcall(function() RunService:Set3dRenderingEnabled(not data.render3dOff) end)
                             if data.capture then
-                                pcall(function() RunService:Set3dRenderingEnabled(true) end)
-                                task.wait(0.25)
-                                pcall(function()
-                                    local cs = game:GetService("CaptureService")
-                                    cs:CaptureScreenshot(function() end)
-                                end)
-                                req({ Url = "http://127.0.0.1:8765/ss?user=" .. enc(lp.Name), Method = "GET" })
+                                local capOk, cid = runNativeCapture()
+                                req({
+                                    Url = "http://127.0.0.1:8765/capture_done?user=" .. enc(lp.Name)
+                                        .. "&cid=" .. enc(cid)
+                                        .. "&ok=" .. (capOk and "1" or "0"),
+                                    Method = "GET"
+                                })
                             end
                         end)
                     end
-                    if cycle % 18 == 0 then
+                    if cycle % 45 == 0 then
                         pcall(function() collectgarbage("collect") end)
                     end
                 end

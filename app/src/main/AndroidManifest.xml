@@ -13,7 +13,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="Pilot Bot"
+        android:label="Tae ni Tmaryz"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
