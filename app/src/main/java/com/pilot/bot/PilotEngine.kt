@@ -309,19 +309,48 @@ object PilotCore {
     fun shouldAutoStart(c: Context): Boolean =
         prefs(c).getBoolean("bot_should_autostart", true)
 
-    fun setRejoinArmedOnDisk(armed: Boolean) {
-        if (armed) {
-            runCatching { File(REJOIN_ARMED_PATH).writeText("1") }
-            SuShell.exec("printf '1' > '$REJOIN_ARMED_PATH' && chmod 666 '$REJOIN_ARMED_PATH'")
+    @Volatile private var armedFlagCache: Boolean? = null
+
+    fun isMainThread(): Boolean = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+
+    /** Runs root work off the UI thread (SuShell is synchronized and can block for seconds). */
+    fun runOffMain(block: () -> Unit) {
+        if (isMainThread()) {
+            Thread { runCatching { block() } }.apply { isDaemon = true; start() }
         } else {
-            runCatching { File(REJOIN_ARMED_PATH).delete() }
-            SuShell.exec("rm -f '$REJOIN_ARMED_PATH'")
+            runCatching { block() }
+        }
+    }
+
+    fun setRejoinArmedOnDisk(armed: Boolean) {
+        armedFlagCache = armed
+        runOffMain {
+            if (armed) {
+                runCatching { File(REJOIN_ARMED_PATH).writeText("1") }
+                SuShell.exec("printf '1' > '$REJOIN_ARMED_PATH' && chmod 666 '$REJOIN_ARMED_PATH'")
+            } else {
+                runCatching { File(REJOIN_ARMED_PATH).delete() }
+                SuShell.exec("rm -f '$REJOIN_ARMED_PATH'")
+            }
         }
     }
 
     fun isRejoinArmedOnDisk(): Boolean {
-        if (File(REJOIN_ARMED_PATH).exists()) return true
-        return SuShell.exec("[ -f '$REJOIN_ARMED_PATH' ] && echo YES").contains("YES")
+        armedFlagCache?.let { return it }
+        if (runCatching { File(REJOIN_ARMED_PATH).exists() }.getOrDefault(false)) {
+            armedFlagCache = true
+            return true
+        }
+        // Never block the UI thread on a root shell call (causes ANR "app keeps crashing")
+        if (isMainThread()) {
+            runOffMain {
+                armedFlagCache = SuShell.exec("[ -f '$REJOIN_ARMED_PATH' ] && echo YES").contains("YES")
+            }
+            return false
+        }
+        val res = SuShell.exec("[ -f '$REJOIN_ARMED_PATH' ] && echo YES").contains("YES")
+        armedFlagCache = res
+        return res
     }
 
     fun touchHeartbeat() {
@@ -555,7 +584,7 @@ object PilotCore {
         }.getOrDefault("")
         if (sysName.lowercase() !in bad && !sysName.startsWith("umu", true)) return sysName
 
-        val propName = SuShell.exec("getprop persist.sys.device_name; getprop ro.product.marketname").lines()
+        val propName = if (isMainThread()) null else SuShell.exec("getprop persist.sys.device_name; getprop ro.product.marketname").lines()
             .map { it.trim() }.firstOrNull { it.lowercase() !in bad }
         if (!propName.isNullOrEmpty()) return propName
 
@@ -759,8 +788,10 @@ object PilotCore {
     private fun writeSharedBackup(c: Context) {
         if (getToken(c).isEmpty()) return
         val code = makeCode(c, autoRoot = true)
-        runCatching { File(SHARED_SYNC_PATH).writeText(code) }
-        SuShell.exec("printf '%s' '$code' > $SHARED_SYNC_PATH && chmod 666 $SHARED_SYNC_PATH")
+        runOffMain {
+            runCatching { File(SHARED_SYNC_PATH).writeText(code) }
+            SuShell.exec("printf '%s' '$code' > $SHARED_SYNC_PATH && chmod 666 $SHARED_SYNC_PATH")
+        }
     }
 
     fun tryAutoSeedFromDisk(c: Context): Boolean {
@@ -4300,6 +4331,7 @@ class PilotService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashGuard.install(this)
         isRunning = true
 
         // Call startForeground immediately so Android never throws ForegroundServiceDidNotStartInTimeException
@@ -4313,13 +4345,21 @@ class PilotService : Service() {
             .setContentText("Discord Bot, Webhook Auto-SS & Roblox Bridge Active")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .build()
-        startForeground(1, notif)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(1, notif, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(1, notif)
+            }
+        }
 
         PilotCore.touchHeartbeat()
         DeltaKeyWatcher.attach(this)
 
-        wl = (getSystemService(POWER_SERVICE) as PowerManager)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pilot::Lock").apply { acquire() }
+        runCatching {
+            wl = (getSystemService(POWER_SERVICE) as? PowerManager)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pilot::Lock")?.apply { acquire() }
+        }
 
         // Run heavy root/disk bootstrap off the main thread to prevent ANRs & startup crashes
         Thread {
@@ -4485,11 +4525,21 @@ class BootReceiver : BroadcastReceiver() {
         if (action !in bootActions) return
 
         val appCtx = context.applicationContext
-        PilotCore.enableSystemAdBlocker()
-        PilotCore.tryAutoSeedFromDisk(appCtx)
-        DeltaKeyWatcher.attach(appCtx)
-        if (PilotCore.getToken(appCtx).isNotEmpty() && PilotCore.shouldAutoStart(appCtx)) {
-            PilotCore.startService(appCtx)
-        }
+        CrashGuard.install(appCtx)
+        val pending = goAsync()
+        Thread {
+            try {
+                runCatching { PilotCore.enableSystemAdBlocker() }
+                runCatching { PilotCore.tryAutoSeedFromDisk(appCtx) }
+                runCatching { DeltaKeyWatcher.attach(appCtx) }
+                runCatching {
+                    if (PilotCore.getToken(appCtx).isNotEmpty() && PilotCore.shouldAutoStart(appCtx)) {
+                        PilotCore.startService(appCtx)
+                    }
+                }
+            } finally {
+                runCatching { pending.finish() }
+            }
+        }.apply { isDaemon = true; start() }
     }
 }

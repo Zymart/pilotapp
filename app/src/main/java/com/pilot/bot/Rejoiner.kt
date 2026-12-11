@@ -148,7 +148,7 @@ object Rejoiner {
             .putInt("rj_ping_timeout", cfg.pingTimeoutSec)
             .putInt("rj_stagger_sec", cfg.staggerDelaySec)
             .apply()
-        deployBridgeLua(ctx, cfg)
+        PilotCore.runOffMain { deployBridgeLua(ctx, cfg) }
     }
 
     fun isBotActive(gen: Long? = null): Boolean {
@@ -641,11 +641,12 @@ object Rejoiner {
         if (!running.compareAndSet(false, true)) return
 
         PilotCore.clearLogs()
-        deployBridgeLua(ctx, cfg)
-        restorePausedState(ctx)
-        PilotCore.scanRbx(ctx)
 
         watchdogThread = Thread {
+            // Heavy root work runs here (never on the UI thread -> no ANR on app open)
+            runCatching { deployBridgeLua(ctx, cfg) }
+            runCatching { restorePausedState(ctx) }
+            runCatching { PilotCore.scanRbx(ctx) }
             PilotCore.log("[REJOINER] Started — verifying sessions & launching logged-in clones")
             runCatching { killAllAndStaggeredRejoin(ctx, reason = "Auto-Rejoiner started") }
 

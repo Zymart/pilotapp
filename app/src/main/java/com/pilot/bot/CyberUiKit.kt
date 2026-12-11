@@ -1,13 +1,14 @@
 package com.pilot.bot
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
-import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -17,16 +18,35 @@ import kotlin.math.sin
 
 /**
  * Ultra-lightweight shared animation clock (20 FPS) for flowing neon colors.
- * Zero per-frame allocations; auto-pauses when backgrounded.
+ * Uses a deterministic Main-Looper Handler instead of ValueAnimator so it is
+ * immune to animator_duration_scale=0 bugs on cloud phones and never tight-loops.
  */
 class NeonFlowClock {
     private val tickCallbacks = ArrayList<() -> Unit>()
-    private var animator: ValueAnimator? = null
-    private var lastFrameMs = 0L
+    private val handler = Handler(Looper.getMainLooper())
+    private var running = false
+    private var startUptimeMs = 0L
 
     @Volatile
     var phase: Float = 0f
         private set
+
+    private val frameRunnable = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val elapsed = (SystemClock.uptimeMillis() - startUptimeMs) % 7000L
+            phase = elapsed.toFloat() / 7000f
+            val count = tickCallbacks.size
+            for (i in 0 until count) {
+                if (i < tickCallbacks.size) {
+                    runCatching { tickCallbacks[i]() }
+                }
+            }
+            if (running) {
+                handler.postDelayed(this, 50L) // 20 FPS cap
+            }
+        }
+    }
 
     fun register(onTick: () -> Unit) {
         tickCallbacks.add(onTick)
@@ -38,30 +58,18 @@ class NeonFlowClock {
     }
 
     fun start() {
-        if (animator?.isRunning == true) return
-        animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 7000L
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = LinearInterpolator()
-            addUpdateListener { anim ->
-                val now = System.currentTimeMillis()
-                if (now - lastFrameMs < 50L) return@addUpdateListener // 20 FPS cap (smooth & safe on cloud GPUs)
-                lastFrameMs = now
-                phase = (anim.animatedValue as? Float) ?: 0f
-                val count = tickCallbacks.size
-                for (i in 0 until count) {
-                    if (i < tickCallbacks.size) {
-                        runCatching { tickCallbacks[i]() }
-                    }
-                }
-            }
-            start()
+        if (running) return
+        running = true
+        if (startUptimeMs == 0L) {
+            startUptimeMs = SystemClock.uptimeMillis()
         }
+        handler.removeCallbacks(frameRunnable)
+        handler.post(frameRunnable)
     }
 
     fun stop() {
-        runCatching { animator?.cancel() }
-        animator = null
+        running = false
+        handler.removeCallbacks(frameRunnable)
     }
 }
 
@@ -293,15 +301,21 @@ class GradientShimmerTextView(context: Context, private val clock: NeonFlowClock
     }
 
     override fun onDraw(canvas: Canvas) {
-        val w = width.toFloat().coerceAtLeast(220f)
-        if (gradient == null || lastW != width) {
-            lastW = width
-            gradient = LinearGradient(0f, 0f, w, 0f, colors, null, Shader.TileMode.REPEAT)
+        val shaderApplied = runCatching {
+            val w = width.toFloat().coerceAtLeast(220f)
+            if (gradient == null || lastW != width) {
+                lastW = width
+                gradient = LinearGradient(0f, 0f, w, 0f, colors, null, Shader.TileMode.REPEAT)
+            }
+            shaderMatrix.reset()
+            shaderMatrix.setTranslate(clock.phase * w, 0f)
+            gradient?.setLocalMatrix(shaderMatrix)
+            paint.shader = gradient
+            true
+        }.getOrDefault(false)
+        if (!shaderApplied) {
+            paint.shader = null
         }
-        shaderMatrix.reset()
-        shaderMatrix.setTranslate(clock.phase * w, 0f)
-        gradient?.setLocalMatrix(shaderMatrix)
-        paint.shader = gradient
         super.onDraw(canvas)
     }
 }
@@ -353,9 +367,11 @@ class NeonActionButton(
     }
 
     override fun onTouchEvent(event: MotionEvent?): Boolean {
-        when (event?.action) {
-            MotionEvent.ACTION_DOWN -> animate().scaleX(0.97f).scaleY(0.97f).setDuration(80L).start()
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+        runCatching {
+            when (event?.action) {
+                MotionEvent.ACTION_DOWN -> animate().scaleX(0.97f).scaleY(0.97f).setDuration(80L).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+            }
         }
         return super.onTouchEvent(event)
     }

@@ -35,6 +35,7 @@ class MainActivity : Activity() {
     private val flowClock = NeonFlowClock()
     private var currentTab = 0 // 0 = Home, 1 = Config, 2 = Logs
     private var isPopulatingFields = false
+    private var safeMode = false
 
     private lateinit var rootLayout: AuroraRootLayout
     private lateinit var normalHudContainer: LinearLayout
@@ -125,25 +126,41 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashGuard.install(this)
         val deepBg = Color.parseColor("#070B16")
         window.setBackgroundDrawable(ColorDrawable(deepBg))
         window.statusBarColor = deepBg
         window.navigationBarColor = deepBg
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        PilotCore.touchHeartbeat()
-        cachedRjEnabled = Rejoiner.loadConfig(this).enabled
-        buildHud()
-        loadFieldsFromPrefs()
+        val lastCrash = CrashGuard.consumeLastCrash(this)
+
+        val uiOk = runCatching {
+            PilotCore.touchHeartbeat()
+            cachedRjEnabled = Rejoiner.loadConfig(this).enabled
+            buildHud()
+            loadFieldsFromPrefs()
+        }
+        if (uiOk.isFailure) {
+            showSafeModeScreen(uiOk.exceptionOrNull(), lastCrash)
+            return
+        }
+
+        if (lastCrash.isNotBlank()) {
+            PilotCore.log("[CRASH-REPORT] Previous crash:\n" + lastCrash.take(1500))
+            toast("Recovered from a previous crash — see Logs tab")
+        }
 
         // Seed shared disk config off the UI thread so startup never stutters
         Thread {
             val seeded = runCatching { PilotCore.tryAutoSeedFromDisk(this) }.getOrDefault(false)
             uiHandler.post {
-                if (isFinishing || isDestroyed) return@post
-                if (seeded) loadFieldsFromPrefs()
-                ensureBotAutoConnected(requestOverlay = true)
-                syncPowerButton()
+                if (isFinishing || isDestroyed || safeMode) return@post
+                runCatching {
+                    if (seeded) loadFieldsFromPrefs()
+                    ensureBotAutoConnected(requestOverlay = true)
+                    syncPowerButton()
+                }
             }
         }.apply { isDaemon = true; start() }
 
@@ -176,6 +193,7 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (safeMode) return
         resetRenderCaches()
         if (::rootLayout.isInitialized) {
             rootLayout.invalidate()
@@ -185,14 +203,50 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        PilotCore.touchHeartbeat()
-        DeltaKeyWatcher.attach(this)
-        cachedRjEnabled = Rejoiner.loadConfig(this).enabled
-        ensureBotAutoConnected(requestOverlay = false)
-        syncPowerButton()
-        flowClock.start()
-        if (::rootLayout.isInitialized) {
-            rootLayout.invalidate()
+        if (safeMode) return
+        runCatching {
+            PilotCore.touchHeartbeat()
+            DeltaKeyWatcher.attach(this)
+            cachedRjEnabled = Rejoiner.loadConfig(this).enabled
+            ensureBotAutoConnected(requestOverlay = false)
+            syncPowerButton()
+            flowClock.start()
+            if (::rootLayout.isInitialized) {
+                rootLayout.invalidate()
+            }
+        }
+    }
+
+    private fun showSafeModeScreen(err: Throwable?, lastCrash: String) {
+        safeMode = true
+        runCatching { flowClock.clear() }
+        val trace = err?.let {
+            val sw = java.io.StringWriter()
+            it.printStackTrace(java.io.PrintWriter(sw))
+            sw.toString()
+        }.orEmpty()
+        val report = buildString {
+            append("Tae ni Tmaryz — Safe Mode\n\n")
+            append("The UI failed to load, but the bot service keeps running.\n")
+            append("Send a screenshot of this to the developer.\n\n")
+            if (trace.isNotBlank()) append("UI ERROR:\n").append(trace.take(3000)).append("\n\n")
+            if (lastCrash.isNotBlank()) append("PREVIOUS CRASH:\n").append(lastCrash.take(3000))
+        }
+        val tv = TextView(this).apply {
+            text = report
+            textSize = 11f
+            setTypeface(Typeface.MONOSPACE)
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setPadding(dp(16), dp(24), dp(16), dp(24))
+            setTextIsSelectable(true)
+        }
+        setContentView(ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#070B16"))
+            addView(tv)
+        })
+        runCatching {
+            val tok = PilotCore.getToken(this)
+            if (tok.length >= 30 && !PilotCore.isRunning) PilotCore.startService(this)
         }
     }
 
@@ -208,11 +262,14 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        saveFieldsSilent()
-        resetRenderCaches()
-        buildHud()
-        loadFieldsFromPrefs()
-        flowClock.start()
+        if (safeMode) return
+        runCatching {
+            saveFieldsSilent()
+            resetRenderCaches()
+            buildHud()
+            loadFieldsFromPrefs()
+            flowClock.start()
+        }
     }
 
     override fun onDestroy() {
@@ -741,7 +798,8 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(4) }
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                    val g = Rejoiner.FAMOUS_GAMES[pos]
+                    if (isPopulatingFields || !::placeIdInput.isInitialized) return
+                    val g = Rejoiner.FAMOUS_GAMES.getOrNull(pos) ?: return
                     if (g.placeId != "CUSTOM") placeIdInput.setText(g.placeId)
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
@@ -1080,6 +1138,7 @@ class MainActivity : Activity() {
     }
 
     private fun syncPowerButton() {
+        if (safeMode || !::blackConsoleContainer.isInitialized || !::chipAutoSsTv.isInitialized) return
         val botOnline = PilotCore.isRunning
         val hasToken = PilotCore.getToken(this).length >= 30
         val pillState = when {
@@ -1212,6 +1271,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshTelemetry() {
+        if (safeMode || !::slotMatrixContainer.isInitialized || !::blackCardsContainer.isInitialized) return
         val now = System.currentTimeMillis()
         val slots = Rejoiner.slots.values.sortedBy { it.pkg }
         val activeCount = slots.count { it.status == "ACTIVE" }
