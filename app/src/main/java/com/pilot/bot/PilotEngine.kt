@@ -266,6 +266,8 @@ object PilotCore {
 
     private val logLines = CopyOnWriteArrayList<String>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val lastHeartbeatWriteMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val guardianInstalledThisProcess = java.util.concurrent.atomic.AtomicBoolean(false)
 
     val isRunning: Boolean
         get() = PilotService.isRunning
@@ -323,10 +325,21 @@ object PilotCore {
     }
 
     fun touchHeartbeat() {
-        runCatching {
-            File(HEARTBEAT_FILE).writeText((System.currentTimeMillis() / 1000L).toString())
-        }.onFailure {
-            SuShell.exec("date +%s > '$HEARTBEAT_FILE' 2>/dev/null")
+        val now = System.currentTimeMillis()
+        val prev = lastHeartbeatWriteMs.get()
+        if (now - prev < 3_000L) return
+        if (!lastHeartbeatWriteMs.compareAndSet(prev, now)) return
+
+        val tsStr = (now / 1000L).toString()
+        val wroteDirect = runCatching {
+            File(HEARTBEAT_FILE).writeText(tsStr)
+            true
+        }.getOrDefault(false)
+
+        if (!wroteDirect) {
+            Thread {
+                runCatching { SuShell.exec("echo $tsStr > '$HEARTBEAT_FILE' 2>/dev/null") }
+            }.apply { isDaemon = true; start() }
         }
     }
 
@@ -337,12 +350,16 @@ object PilotCore {
         runCatching {
             if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(svc) else app.startService(svc)
         }
-        startRootGuardian(app)
+        Thread {
+            runCatching { startRootGuardian(app) }
+        }.apply { isDaemon = true; start() }
     }
 
     fun stopService(c: Context) {
         val app = c.applicationContext
-        stopRootGuardian()
+        Thread {
+            runCatching { stopRootGuardian() }
+        }.apply { isDaemon = true; start() }
         Rejoiner.stop()
         runCatching { app.stopService(Intent(app, PilotService::class.java)) }
         PilotService.isRunning = false
@@ -361,7 +378,7 @@ object PilotCore {
             rm -f '$GUARDIAN_STOP_FLAG'
 
             while [ ! -f '$GUARDIAN_STOP_FLAG' ]; do
-              sleep 4
+              sleep 5
               [ -f '$GUARDIAN_STOP_FLAG' ] && exit 0
 
               pid=${'$'}(pidof com.pilot.bot)
@@ -372,11 +389,13 @@ object PilotCore {
 
               if [ -z "${'$'}pid" ]; then
                 date +%s > '$HEARTBEAT_FILE'
+                chmod 666 '$HEARTBEAT_FILE' 2>/dev/null
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-              elif [ "${'$'}diff" -gt 22 ]; then
+              elif [ "${'$'}diff" -gt 90 ]; then
                 am force-stop com.pilot.bot >/dev/null 2>&1
                 sleep 1
                 date +%s > '$HEARTBEAT_FILE'
+                chmod 666 '$HEARTBEAT_FILE' 2>/dev/null
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
               else
                 echo -800 > /proc/${'$'}pid/oom_score_adj 2>/dev/null
@@ -385,10 +404,13 @@ object PilotCore {
         """.trimIndent()
         val local = File(c.cacheDir, "pilot_guardian.sh")
         local.writeText(guardSh)
+        val needFreshStart = guardianInstalledThisProcess.compareAndSet(false, true)
         SuShell.exec(
             "echo -800 > /proc/$myPid/oom_score_adj 2>/dev/null; " +
             "rm -f '$GUARDIAN_STOP_FLAG'; " +
-            "cp '${local.absolutePath}' '$GUARDIAN_SCRIPT' && chmod 755 '$GUARDIAN_SCRIPT'"
+            "date +%s > '$HEARTBEAT_FILE'; chmod 666 '$HEARTBEAT_FILE' 2>/dev/null; " +
+            "cp '${local.absolutePath}' '$GUARDIAN_SCRIPT' && chmod 755 '$GUARDIAN_SCRIPT'" +
+            (if (needFreshStart) "; pkill -f pilot_guardian.sh 2>/dev/null" else "")
         )
         local.delete()
 
@@ -1220,83 +1242,6 @@ object PilotCore {
         )
         val rawFile = File(destPath)
         return if (rawFile.exists() && rawFile.length() > 0L) rawFile else null
-    }
-
-    private fun findTitleBarMaximizeButton(win: Rect, fullW: Int, fullH: Int): Pair<Int, Int> {
-        SuShell.exec("timeout 2 uiautomator dump --compressed /sdcard/pilot_ui.xml >/dev/null 2>&1")
-        val xml = SuShell.exec("cat /sdcard/pilot_ui.xml 2>/dev/null")
-        val rx = Regex("""<node[^>]*?(?:resource-id|content-desc)="([^"]*)"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*?>""")
-        for (m in rx.findAll(xml)) {
-            val tag = m.groupValues[1].lowercase()
-            if (tag.contains("maximize") || tag.contains("restore")) {
-                val cx = (m.groupValues[2].toInt() + m.groupValues[4].toInt()) / 2
-                val cy = (m.groupValues[3].toInt() + m.groupValues[5].toInt()) / 2
-                if (cx in win.left..win.right && cy in win.top..(win.top + 90)) {
-                    return cx to cy
-                }
-            }
-        }
-        val fallbackX = (win.right - 64).coerceIn(10, fullW - 10)
-        val fallbackY = (win.top + 20).coerceIn(8, fullH - 10)
-        return fallbackX to fallbackY
-    }
-
-    @Synchronized
-    fun expandRobloxFullTab(pkg: String): WindowSnapshot {
-        Rejoiner.hold3dRenderForScreenshot(6000L)
-        val (rawW, rawH) = getDisplaySize()
-        val fullW = max(rawW, rawH)
-        val fullH = min(rawW, rawH)
-        val preBounds = findOuterWindowBounds(pkg)
-        val taskId = findTaskId(pkg)
-        var tappedMaxBtn: Pair<Int, Int>? = null
-
-        Rejoiner.syncAppClonerBounds(pkg, Rect(0, 0, fullW, fullH))
-
-        if (preBounds != null && (preBounds.width() < fullW - 60 || preBounds.height() < fullH - 120)) {
-            val (mx, my) = findTitleBarMaximizeButton(preBounds, fullW, fullH)
-            SuShell.exec("input tap $mx $my")
-            tappedMaxBtn = mx to my
-            runCatching { Thread.sleep(500) }
-            val postBounds = findOuterWindowBounds(pkg)
-            if (postBounds != null && postBounds.width() < fullW - 60 && taskId != null) {
-                SuShell.exec("am task set-windowing-mode $taskId 1 >/dev/null 2>&1; am task resize $taskId 0 0 $fullW $fullH >/dev/null 2>&1")
-                runCatching { Thread.sleep(350) }
-            }
-            log("[FULLTAB] Expanded $pkg to full screen")
-        } else if (preBounds == null) {
-            bringPackageToFrontWithoutRestart(pkg)
-            runCatching { Thread.sleep(750) }
-            val newTaskId = findTaskId(pkg)
-            if (newTaskId != null) {
-                SuShell.exec("am task set-windowing-mode $newTaskId 1 >/dev/null 2>&1; am task resize $newTaskId 0 0 $fullW $fullH >/dev/null 2>&1")
-                runCatching { Thread.sleep(300) }
-            }
-        }
-        return WindowSnapshot(taskId ?: findTaskId(pkg), preBounds, fullW, fullH, tappedMaxBtn)
-    }
-
-    @Synchronized
-    fun restoreRobloxWindow(pkg: String, snap: WindowSnapshot) {
-        if (snap.preBounds != null) {
-            Rejoiner.syncAppClonerBounds(pkg, snap.preBounds)
-        }
-        if (snap.tappedMaxBtn != null) {
-            val fullWin = findOuterWindowBounds(pkg) ?: Rect(0, 0, snap.fullW, snap.fullH)
-            val (rx, ry) = findTitleBarMaximizeButton(fullWin, snap.fullW, snap.fullH)
-            SuShell.exec("input tap $rx $ry")
-            runCatching { Thread.sleep(250) }
-        }
-        if (snap.taskId != null && snap.preBounds != null) {
-            val b = snap.preBounds
-            SuShell.exec(
-                "am task set-windowing-mode ${snap.taskId} 5 >/dev/null 2>&1; " +
-                "am task resize ${snap.taskId} ${b.left} ${b.top} ${b.right} ${b.bottom} >/dev/null 2>&1"
-            )
-        }
-        if (snap.tappedMaxBtn != null || snap.preBounds != null) {
-            log("[FULLTAB] Restored $pkg back to previous layout")
-        }
     }
 
     @Synchronized
@@ -4356,12 +4301,8 @@ class PilotService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
-        PilotCore.touchHeartbeat()
-        PilotCore.enableSystemAdBlocker()
-        PilotCore.tryAutoSeedFromDisk(this)
-        PilotCore.startRootGuardian(this)
-        DeltaKeyWatcher.attach(this)
 
+        // Call startForeground immediately so Android never throws ForegroundServiceDidNotStartInTimeException
         val chId = "pilot_svc"
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = getSystemService(NotificationManager::class.java)
@@ -4374,8 +4315,19 @@ class PilotService : Service() {
             .build()
         startForeground(1, notif)
 
+        PilotCore.touchHeartbeat()
+        DeltaKeyWatcher.attach(this)
+
         wl = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pilot::Lock").apply { acquire() }
+
+        // Run heavy root/disk bootstrap off the main thread to prevent ANRs & startup crashes
+        Thread {
+            runCatching { PilotCore.enableSystemAdBlocker() }
+            runCatching { PilotCore.tryAutoSeedFromDisk(this) }
+            runCatching { PilotCore.startRootGuardian(this) }
+            runCatching { SuShell.exec("rm -f /sdcard/pilot_key_checkpoint.json >/dev/null 2>&1") }
+        }.apply { isDaemon = true; start() }
 
         bot = DiscordBot(this).apply { start() }
 

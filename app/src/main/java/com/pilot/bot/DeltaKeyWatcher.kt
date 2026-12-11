@@ -69,8 +69,11 @@ object DeltaKeyWatcher {
 
     fun attach(ctx: Context) {
         val appCtx = ctx.applicationContext
-        ensureClipboardAccess(appCtx)
         if (!clipAttached.compareAndSet(false, true)) return
+
+        Thread {
+            runCatching { ensureClipboardAccess(appCtx) }
+        }.apply { isDaemon = true; start() }
 
         mainHandler.post {
             runCatching {
@@ -148,6 +151,11 @@ object DeltaKeyWatcher {
             detectedPortalUrl = logHit
             notifyDeltaLinkOnce(ctx.applicationContext, logHit, "Delta Key Prompt")
         }
+    }
+
+    private fun isPackageFocused(pkg: String): Boolean {
+        val focus = SuShell.exec("dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4")
+        return focus.contains(pkg)
     }
 
     private fun checkCaughtPortalUrl(ctx: Context): String {
@@ -325,10 +333,15 @@ object DeltaKeyWatcher {
                             return@Thread
                         }
 
+                        if (!isPackageFocused(clone.pkg)) {
+                            PilotCore.log("[DELTA-KEY] Clone lost focus — stopping taps to avoid ghost touches")
+                            return@Thread
+                        }
+
                         if (round % 4 == 0) {
                             box = PilotCore.findOuterWindowBounds(clone.pkg) ?: box
                             val xmlBtn = findReceiveKeyXmlButton(box)
-                            if (xmlBtn != null) {
+                            if (xmlBtn != null && isPackageFocused(clone.pkg)) {
                                 SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
                                 if (!sleepSafe(1_050L, gen)) return@Thread
                                 val caught = checkCaughtPortalUrl(appCtx)
@@ -350,6 +363,10 @@ object DeltaKeyWatcher {
 
                         val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 12, box.right - 12)
                         val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 12, box.bottom - 12)
+                        if (!isPackageFocused(clone.pkg)) {
+                            PilotCore.log("[DELTA-KEY] Clone lost focus — aborting tap")
+                            return@Thread
+                        }
                         SuShell.exec("input tap $tx $ty")
 
                         val waitEnd = System.currentTimeMillis() + 1_050L
@@ -470,6 +487,7 @@ object DeltaKeyWatcher {
 
             val safeShellKey = cleanKey.replace(Regex("[^A-Za-z0-9_\\-.:=]"), "")
             for ((ix, iy) in inputTargets) {
+                if (!isPackageFocused(targetClone.pkg)) break
                 SuShell.exec(
                     "input tap $ix $iy; sleep 0.35; " +
                     "input keyevent 123; input keyevent --longpress 67; sleep 0.15; " +
@@ -496,6 +514,7 @@ object DeltaKeyWatcher {
                 )
             }
             for ((cx, cy) in continueTargets) {
+                if (!isPackageFocused(targetClone.pkg)) break
                 SuShell.exec("input tap $cx $cy")
                 runCatching { Thread.sleep(550L) }
             }
