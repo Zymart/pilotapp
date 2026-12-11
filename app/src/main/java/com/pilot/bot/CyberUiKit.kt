@@ -20,7 +20,7 @@ import kotlin.math.sin
  * Automatically pauses when the Activity is backgrounded so cloud phones stay lag-free.
  */
 class NeonFlowClock {
-    private val listeners = ArrayList<() -> Unit>()
+    private val tickCallbacks = ArrayList<() -> Unit>()
     private var animator: ValueAnimator? = null
     private var lastFrameMs = 0L
 
@@ -29,12 +29,12 @@ class NeonFlowClock {
         private set
 
     fun register(onTick: () -> Unit) {
-        listeners.add(onTick)
+        tickCallbacks.add(onTick)
     }
 
     fun clear() {
         stop()
-        listeners.clear()
+        tickCallbacks.clear()
     }
 
     fun start() {
@@ -48,8 +48,8 @@ class NeonFlowClock {
                 if (now - lastFrameMs < 33L) return@addUpdateListener // ~30 FPS cap
                 lastFrameMs = now
                 phase = anim.animatedValue as Float
-                for (i in 0 until listeners.size) {
-                    listeners[i].invoke()
+                for (i in 0 until tickCallbacks.size) {
+                    tickCallbacks[i]()
                 }
             }
             start()
