@@ -1,7 +1,6 @@
 package com.pilot.bot
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -562,15 +561,16 @@ class MainActivity : Activity() {
             clock = flowClock,
             gradientColors = intArrayOf(Color.parseColor("#0284C7"), Color.parseColor("#4F46E5"), Color.parseColor("#7C3AED")),
             borderColors = CyberPalettes.AURORA,
-            cornerRadiusPx = dp(14).toFloat(),
+            cornerRadiusPx = dp(16).toFloat(),
             animateFlow = true
         ).apply {
-            textSize = 13f
-            letterSpacing = 0.04f
+            text = "▶  START AUTO-REJOIN"
+            textSize = 14.5f
+            letterSpacing = 0.05f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56))
             setOnClickListener {
                 saveFieldsSilent()
                 val curCfg = Rejoiner.loadConfig(this@MainActivity)
@@ -581,7 +581,7 @@ class MainActivity : Activity() {
                     autoRejoinSwitch.isChecked = false
                     isPopulatingFields = false
                     syncPowerButton()
-                    toast("Auto-Rejoiner stopped")
+                    toast("Auto-Rejoin stopped")
                     Thread {
                         Rejoiner.saveConfig(this@MainActivity, curCfg.copy(enabled = false))
                         Rejoiner.killAllRobloxInstances()
@@ -593,14 +593,23 @@ class MainActivity : Activity() {
                         toast("Add your Discord Bot Token in CONFIG first!")
                         return@setOnClickListener
                     }
-                    ensureBotAutoConnected(requestOverlay = true)
                     cachedRjEnabled = true
                     Rejoiner.saveConfig(this@MainActivity, Rejoiner.loadConfig(this@MainActivity).copy(enabled = true))
                     isPopulatingFields = true
                     autoRejoinSwitch.isChecked = true
                     isPopulatingFields = false
-                    Rejoiner.start(this@MainActivity)
-                    toast("Auto-Rejoiner started!")
+                    ensureBotAutoConnected(requestOverlay = true)
+                    if (PilotCore.isRunning) {
+                        Rejoiner.start(this@MainActivity)
+                    } else {
+                        uiHandler.postDelayed({
+                            if (cachedRjEnabled && PilotCore.isRunning && !Rejoiner.isRunning()) {
+                                Rejoiner.start(this@MainActivity)
+                            }
+                            syncPowerButton()
+                        }, 700L)
+                    }
+                    toast("Auto-Rejoin started!")
                     syncPowerButton()
                 }
             }
@@ -609,58 +618,11 @@ class MainActivity : Activity() {
 
         arcGauge = TelemetryArcView(this, flowClock).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(116)).apply {
-                topMargin = dp(10)
-                bottomMargin = dp(6)
+                topMargin = dp(12)
+                bottomMargin = dp(4)
             }
         }
         reactorCard.addView(arcGauge)
-
-        val row1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
-            }
-        }
-        row1.addView(makeSmallBtn("🔁 REJOIN", "#1E3A8A", "#38BDF8") {
-            saveFieldsSilent()
-            Thread { Rejoiner.killAllAndStaggeredRejoin(this, "HUD button") }.start()
-            toast("Rejoining logged-in clones only")
-        })
-        row1.addView(makeSmallBtn("🪟 2×2 GRID", "#0C4A6E", "#22D3EE") {
-            Thread {
-                val n = PilotCore.arrange2x2(this)
-                uiHandler.post { toast("Arranged $n logged-in clone(s)") }
-            }.start()
-        })
-        row1.addView(makeSmallBtn("🧹 .BAK", "#1E293B", "#64748B", isLast = true) {
-            Thread {
-                val n = DeltaKeyWatcher.cleanBakFiles()
-                uiHandler.post { toast("Removed $n .bak file(s)") }
-            }.start()
-        })
-        reactorCard.addView(row1)
-
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(8)
-            }
-        }
-        row2.addView(makeSmallBtn("🔑 NOUSIGI", "#4C1D95", "#C084FC") { showNousigiKeyDialog() })
-        row2.addView(makeSmallBtn("🔗 DELTA LINK", "#115E59", "#2DD4BF") {
-            saveFieldsSilent()
-            DeltaKeyWatcher.fetchDeltaLinkAndNotify(this)
-            toast("Grabbing Delta key link -> sending to !setup webhook...")
-        })
-        row2.addView(makeSmallBtn("📋 PASTE KEY", "#78350F", "#FBBF24", isLast = true) {
-            saveFieldsSilent()
-            Thread {
-                val clip = DeltaKeyWatcher.readClipboard(this)
-                val (_, msg) = DeltaKeyWatcher.applyManualKey(this, clip)
-                uiHandler.post { toast(msg.replace("`", "").replace("*", "")) }
-            }.start()
-        })
-        reactorCard.addView(row2)
         col.addView(reactorCard)
 
         val matrixCard = makeCard("🎮 ROBLOX CLONE SLOT MATRIX", CyberPalettes.SUBTLE_GLASS)
@@ -871,27 +833,6 @@ class MainActivity : Activity() {
         return col
     }
 
-    private fun showNousigiKeyDialog() {
-        val rep = DeltaKeyWatcher.inspectNousigiKey(this)
-        val input = EditText(this).apply {
-            hint = "Enter new Nousigi / Luarmor key"
-            if (rep.keyFound != "None") setText(rep.keyFound)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Update Nousigi Key (Autoexecute + Hub)")
-            .setMessage("Current: ${rep.keyFound}\nUpdates Autoexecute & Nousigi Hub and removes .bak files.")
-            .setView(input)
-            .setPositiveButton("Update") { _, _ ->
-                val newKey = input.text.toString().trim()
-                Thread {
-                    val (ok, msg) = DeltaKeyWatcher.updateNousigiKeyEverywhere(this, newKey)
-                    uiHandler.post { toast(if (ok) "Nousigi key updated & .bak cleaned!" else msg) }
-                }.start()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
     private fun syncPowerButton() {
         val botOnline = PilotCore.isRunning
         val hasToken = PilotCore.getToken(this).length >= 30
@@ -913,25 +854,25 @@ class MainActivity : Activity() {
         val rjPaused = Rejoiner.isPaused()
         val rjArmed = rjRunning || cachedRjEnabled
         if (!hasToken) {
-            rejoinPowerBtn.text = "🔒  ADD BOT TOKEN IN CONFIG"
+            rejoinPowerBtn.text = "▶  START AUTO-REJOIN"
             rejoinPowerBtn.setPalette(
-                intArrayOf(Color.parseColor("#1E293B"), Color.parseColor("#0F172A")),
-                CyberPalettes.SUBTLE_GLASS
+                intArrayOf(Color.parseColor("#0284C7"), Color.parseColor("#4F46E5"), Color.parseColor("#7C3AED")),
+                CyberPalettes.AURORA
             )
         } else if (rjRunning) {
-            rejoinPowerBtn.text = if (rjPaused) "⏸  AUTO-REJOINER PAUSED" else "■  STOP AUTO-REJOINER"
+            rejoinPowerBtn.text = if (rjPaused) "⏸  AUTO-REJOIN PAUSED" else "■  STOP AUTO-REJOIN"
             rejoinPowerBtn.setPalette(
                 intArrayOf(Color.parseColor("#B45309"), Color.parseColor("#D97706"), Color.parseColor("#DC2626")),
                 CyberPalettes.AMBER_GOLD
             )
         } else if (rjArmed) {
-            rejoinPowerBtn.text = "⏳  AUTO-REJOIN STARTING..."
+            rejoinPowerBtn.text = "⏳  STARTING AUTO-REJOIN..."
             rejoinPowerBtn.setPalette(
                 intArrayOf(Color.parseColor("#0369A1"), Color.parseColor("#0284C7"), Color.parseColor("#4F46E5")),
                 CyberPalettes.CYAN_VIOLET
             )
         } else {
-            rejoinPowerBtn.text = "▶  START AUTO-REJOINER"
+            rejoinPowerBtn.text = "▶  START AUTO-REJOIN"
             rejoinPowerBtn.setPalette(
                 intArrayOf(Color.parseColor("#0284C7"), Color.parseColor("#4F46E5"), Color.parseColor("#9333EA")),
                 CyberPalettes.AURORA
@@ -954,7 +895,7 @@ class MainActivity : Activity() {
             }
         }
 
-        if (rjRunning) {
+        if (rjRunning || (rjArmed && hasToken)) {
             if (blackConsoleContainer.visibility != View.VISIBLE) {
                 rootLayout.blackoutMode = true
                 window.statusBarColor = Color.parseColor("#020409")
@@ -993,7 +934,7 @@ class MainActivity : Activity() {
             }
         }
 
-        if (Rejoiner.isRunning()) {
+        if (Rejoiner.isRunning() || cachedRjEnabled) {
             val pauseSuffix = if (Rejoiner.isPaused()) " • PAUSED" else ""
             blackHeaderStatsTv.text = "$activeCount/${slots.size} ONLINE  •  RAM ${ramPctVal.toInt()}%$pauseSuffix"
             val blackStream = PilotCore.getLogs().takeLast(80).joinToString("\n").ifBlank { "Starting clones..." }
