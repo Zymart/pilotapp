@@ -73,8 +73,10 @@ class MainActivity : Activity() {
     private lateinit var configPane: ScrollView
     private lateinit var consolePane: ScrollView
 
-    // Identity, Role Lock & Sync Code inputs
+    // Identity, Hub, Role Lock & Sync Code inputs
     private lateinit var syncCodeInput: EditText
+    private lateinit var hubUrlInput: EditText
+    private lateinit var hubSecretInput: EditText
     private lateinit var tokenInput: EditText
     private lateinit var allowedIdsInput: EditText
     private lateinit var cloudInput: EditText
@@ -188,8 +190,7 @@ class MainActivity : Activity() {
     }
 
     private fun ensureBotAutoConnected(requestOverlay: Boolean = false) {
-        val tok = PilotCore.getToken(this)
-        if (tok.length >= 30 && tok.contains(".")) {
+        if (PilotCore.hasBotConnectionConfig(this)) {
             PilotCore.setShouldAutoStart(this, true)
             if (::autoStartBotSwitch.isInitialized && !autoStartBotSwitch.isChecked) {
                 isPopulatingFields = true
@@ -211,7 +212,7 @@ class MainActivity : Activity() {
                 }.apply { isDaemon = true; start() }
                 PilotCore.startService(this)
             } else {
-                if (!PilotCore.isBotGatewayConnected) {
+                if (!PilotCore.isAnyBotOnline) {
                     PilotCore.startService(this, PilotService.ACTION_RECONNECT_BOT)
                 }
                 if (requestOverlay && !Settings.canDrawOverlays(this)) {
@@ -679,10 +680,9 @@ class MainActivity : Activity() {
                 Rejoiner.killAllRobloxInstances()
             }.apply { isDaemon = true; start() }
         } else {
-            val tok = PilotCore.getToken(this)
-            if (tok.length < 30 || !tok.contains(".")) {
+            if (!PilotCore.hasBotConnectionConfig(this)) {
                 switchTab(1)
-                toast("Add your Discord Bot Token in Config first!")
+                toast("Configure Hub URL or Bot Token in Config first!")
                 return
             }
             cachedRjEnabled = true
@@ -747,11 +747,19 @@ class MainActivity : Activity() {
         syncCard.addView(codeRow)
         col.addView(syncCard)
 
-        // Section 2: Bot & Role Security
-        col.addView(makeSectionHeader("BOT & ROLE SECURITY"))
+        // Section 2: Central Bot-Hosting Hub & Role Security
+        col.addView(makeSectionHeader("BOT-HOSTING HUB & ROLE SECURITY"))
         val botCard = makeGlassGroupCard()
-        botCard.addView(makeFieldLabel("Discord Bot Token"))
-        tokenInput = makeInput("Auto-connects when pasted", password = true)
+        botCard.addView(makeFieldLabel("Central Bot Hub URL (No Token Needed)"))
+        hubUrlInput = makeInput(PilotCore.DEFAULT_HUB_URL)
+        botCard.addView(hubUrlInput)
+
+        botCard.addView(makeFieldLabel("Hub Secret"))
+        hubSecretInput = makeInput(PilotCore.DEFAULT_HUB_SECRET, password = true)
+        botCard.addView(hubSecretInput)
+
+        botCard.addView(makeFieldLabel("Legacy Bot Token (Optional Fallback · Blank if using Hub)"))
+        tokenInput = makeInput("Leave blank for Central Bot-Hosting Hub", password = true)
         tokenInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -869,10 +877,10 @@ class MainActivity : Activity() {
         col.addView(rjCard)
 
         // Section 4: Webhook & Delta Key Alerts
-        col.addView(makeSectionHeader("WEBHOOK (!SETUP) & DELTA ALERTS"))
+        col.addView(makeSectionHeader("WEBHOOK (/PILOT_SETUP) & DELTA ALERTS"))
         val hookCard = makeGlassGroupCard()
         hookCard.addView(makeFieldLabel("Discord Webhook URL"))
-        webhookUrlInput = makeInput("Auto-set via !setup or paste manually")
+        webhookUrlInput = makeInput("Auto-set via /pilot_setup or paste manually")
         hookCard.addView(webhookUrlInput)
 
         hookCard.addView(makeDivider())
@@ -920,6 +928,9 @@ class MainActivity : Activity() {
             setOnClickListener {
                 saveFieldsSilent()
                 ensureBotAutoConnected(requestOverlay = false)
+                if (PilotCore.isRunning && PilotCore.hasBotConnectionConfig(this@MainActivity)) {
+                    PilotCore.startService(this@MainActivity, PilotService.ACTION_RECONNECT_BOT)
+                }
                 cloudBadge.text = "${PilotCore.getCloud(this@MainActivity)}  ·  ${PilotCore.APP_VERSION}"
                 PilotCore.onHandlerIdentityChanged?.invoke()
                 toast("All settings saved & synced!")
@@ -1186,18 +1197,19 @@ class MainActivity : Activity() {
     private fun syncPowerButton() {
         if (safeMode || !::blackConsoleContainer.isInitialized || !::chipAutoSsTv.isInitialized) return
         val svcRunning = PilotCore.isRunning
-        val botConnected = PilotCore.isBotGatewayConnected
-        val hasToken = PilotCore.getToken(this).length >= 30
+        val botConnected = PilotCore.isAnyBotOnline
+        val hasBotCfg = PilotCore.hasBotConnectionConfig(this)
+        val usingHub = PilotCore.getHubUrl(this).isNotBlank()
         val pillState = when {
             botConnected -> 2
-            svcRunning && hasToken -> 1
+            svcRunning && hasBotCfg -> 1
             else -> 0
         }
         if (pillState != lastBotPillState) {
             lastBotPillState = pillState
             when (pillState) {
                 2 -> {
-                    statusPill.text = "● ONLINE"
+                    statusPill.text = if (usingHub) "● HUB ONLINE" else "● ONLINE"
                     statusPill.setTextColor(Color.parseColor("#4ADE80"))
                     statusPill.background = solidCardBg("#082E1E", "#22C55E", radiusDp = 20, strokeDp = 1f)
                 }
@@ -1218,7 +1230,7 @@ class MainActivity : Activity() {
         val rjPaused = Rejoiner.isPaused()
         val rjArmed = rjRunning || cachedRjEnabled
         val rjBtnState = when {
-            !hasToken -> 0
+            !hasBotCfg -> 0
             rjRunning && rjPaused -> 1
             rjRunning -> 2
             rjArmed -> 3
@@ -1279,20 +1291,20 @@ class MainActivity : Activity() {
         // Update 3-chip status strip only when state changes
         val hasWebhook = PilotCore.getWebhookUrl(this).isNotBlank() || PilotCore.getSsChannel(this).isNotBlank()
         val autoSsOn = PilotCore.getAutoSsEnabled(this)
-        val chipSig = "$botConnected:$svcRunning:$hasToken:$hasWebhook:$autoSsOn"
+        val chipSig = "$botConnected:$svcRunning:$hasBotCfg:$usingHub:$hasWebhook:$autoSsOn"
         if (chipSig != lastChipSig) {
             lastChipSig = chipSig
             val botChipLabel = when {
-                botConnected -> "● Bot Online"
-                svcRunning && hasToken -> "● Connecting"
-                else -> "○ Bot Idle"
+                botConnected -> if (usingHub) "● Hub Online" else "● Bot Online"
+                svcRunning && hasBotCfg -> "● Connecting"
+                else -> "○ Hub Idle"
             }
-            styleChip(chipBotTv, botChipLabel, botConnected || (svcRunning && hasToken))
+            styleChip(chipBotTv, botChipLabel, botConnected || (svcRunning && hasBotCfg))
             styleChip(chipWebhookTv, if (hasWebhook) "● Webhook" else "○ No Hook", hasWebhook)
             styleChip(chipAutoSsTv, if (autoSsOn) "● 5m SS On" else "○ 5m SS Off", autoSsOn)
         }
 
-        if (rjRunning || (rjArmed && hasToken)) {
+        if (rjRunning || (rjArmed && hasBotCfg)) {
             if (blackConsoleContainer.visibility != View.VISIBLE) {
                 rootLayout.blackoutMode = true
                 window.statusBarColor = Color.parseColor("#020408")
@@ -1528,6 +1540,8 @@ class MainActivity : Activity() {
         try {
             val cfg = Rejoiner.loadConfig(this)
             cachedRjEnabled = cfg.enabled
+            hubUrlInput.setText(PilotCore.getHubUrl(this))
+            hubSecretInput.setText(PilotCore.getHubSecret(this))
             tokenInput.setText(PilotCore.getToken(this))
             allowedIdsInput.setText(PilotCore.getAllowedIdsRaw(this))
             cloudInput.setText(PilotCore.getCloud(this))
@@ -1558,12 +1572,14 @@ class MainActivity : Activity() {
     private fun saveFieldsSilent() {
         if (isPopulatingFields) return
         val cloud = cloudInput.text.toString().trim().ifBlank { PilotCore.getCloud(this) }
+        val hubUrl = hubUrlInput.text.toString().trim()
+        val hubSecret = hubSecretInput.text.toString().trim()
         val tok = tokenInput.text.toString().trim()
         val ids = allowedIdsInput.text.toString().trim()
         val upd = updateUrlInput.text.toString().trim()
         val wh = webhookUrlInput.text.toString().trim()
         val autoSs = autoSs5MinSwitch.isChecked
-        val wantAutoBot = autoStartBotSwitch.isChecked || PilotCore.cleanBotToken(tok).length >= 30
+        val wantAutoBot = autoStartBotSwitch.isChecked || hubUrl.isNotBlank() || PilotCore.cleanBotToken(tok).length >= 30
         val wantRj = autoRejoinSwitch.isChecked
         cachedRjEnabled = wantRj
 
@@ -1584,7 +1600,18 @@ class MainActivity : Activity() {
                 deltaPlatoUrl = deltaUrlInput.text.toString().trim()
             )
         )
-        PilotCore.saveConfig(this, cloud, tok, ids, PilotCore.getSsChannel(this), upd, webhookUrl = wh, autoSs5Min = autoSs)
+        PilotCore.saveConfig(
+            this,
+            cloud,
+            tok,
+            ids,
+            PilotCore.getSsChannel(this),
+            upd,
+            webhookUrl = wh,
+            autoSs5Min = autoSs,
+            hubUrl = hubUrl,
+            hubSecret = hubSecret
+        )
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

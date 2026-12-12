@@ -249,6 +249,8 @@ object AppUpdater {
 
 object PilotCore {
     const val APP_VERSION = "v1.4.6"
+    const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
+    const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
     private const val SHARED_SYNC_PATH = "/sdcard/pilot_sync.txt"
     private const val REJOIN_ARMED_PATH = "/sdcard/pilot_rejoin_armed.flag"
     private const val KEY_POOL_PATH = "/sdcard/pilot_keypool.json"
@@ -277,6 +279,12 @@ object PilotCore {
 
     @Volatile
     var isBotGatewayConnected: Boolean = false
+
+    @Volatile
+    var isHubConnected: Boolean = false
+
+    val isAnyBotOnline: Boolean
+        get() = isHubConnected || isBotGatewayConnected
 
     fun log(msg: String) {
         val stamped = "[${timeFmt.format(Date())}] $msg"
@@ -693,6 +701,29 @@ object PilotCore {
     fun getWebhookUrl(c: Context) = prefs(c).getString("webhook_url", "") ?: ""
     fun getAutoSsEnabled(c: Context) = prefs(c).getBoolean("auto_ss_5m", false)
 
+    fun getHubUrl(c: Context): String {
+        val prefsObj = prefs(c)
+        if (!prefsObj.contains("hub_url")) return DEFAULT_HUB_URL
+        return prefsObj.getString("hub_url", DEFAULT_HUB_URL)?.trim().orEmpty()
+    }
+
+    fun getHubSecret(c: Context): String {
+        val prefsObj = prefs(c)
+        if (!prefsObj.contains("hub_secret")) return DEFAULT_HUB_SECRET
+        return prefsObj.getString("hub_secret", DEFAULT_HUB_SECRET)?.trim().orEmpty().ifEmpty { DEFAULT_HUB_SECRET }
+    }
+
+    fun hasBotConnectionConfig(c: Context): Boolean =
+        getHubUrl(c).isNotBlank() || (getToken(c).length >= 30 && getToken(c).contains("."))
+
+    fun saveHubConfig(c: Context, hubUrl: String, hubSecret: String) {
+        prefs(c).edit()
+            .putString("hub_url", hubUrl.trim())
+            .putString("hub_secret", hubSecret.trim().ifEmpty { DEFAULT_HUB_SECRET })
+            .apply()
+        writeSharedBackup(c)
+    }
+
     fun saveSsChannel(c: Context, ch: String) {
         prefs(c).edit().putString("ss_channel", ch.trim()).apply()
         writeSharedBackup(c)
@@ -781,7 +812,7 @@ object PilotCore {
         if (cleanUrl.isEmpty()) return
 
         val handler = onDeltaKeyAlert
-        if (handler != null && getSsChannel(c).isNotBlank()) {
+        if (handler != null) {
             handler.invoke(cleanUrl, source)
             return
         }
@@ -802,7 +833,9 @@ object PilotCore {
         ssChan: String = "",
         updUrl: String = "",
         webhookUrl: String? = null,
-        autoSs5Min: Boolean? = null
+        autoSs5Min: Boolean? = null,
+        hubUrl: String? = null,
+        hubSecret: String? = null
     ) {
         val cl = cloud.trim().ifEmpty { detectDeviceName(c) }
         val cleanTok = cleanBotToken(rawToken)
@@ -821,13 +854,15 @@ object PilotCore {
         if (ssChan.trim().isNotEmpty()) edit.putString("ss_channel", ssChan.trim())
         if (webhookUrl != null) edit.putString("webhook_url", webhookUrl.trim())
         if (autoSs5Min != null) edit.putBoolean("auto_ss_5m", autoSs5Min)
+        if (hubUrl != null) edit.putString("hub_url", hubUrl.trim())
+        if (hubSecret != null) edit.putString("hub_secret", hubSecret.trim().ifEmpty { DEFAULT_HUB_SECRET })
         edit.apply()
         runCatching { File("/sdcard/cloud_name.txt").writeText(cl) }
         writeSharedBackup(c)
     }
 
     private fun writeSharedBackup(c: Context) {
-        if (getToken(c).isEmpty()) return
+        if (!hasBotConnectionConfig(c)) return
         val code = makeCode(c, autoRoot = true)
         runOffMain {
             runCatching { File(SHARED_SYNC_PATH).writeText(code) }
@@ -836,7 +871,8 @@ object PilotCore {
     }
 
     fun tryAutoSeedFromDisk(c: Context): Boolean {
-        if (getToken(c).isNotEmpty()) {
+        val p = prefs(c)
+        if (getToken(c).isNotEmpty() || p.contains("hub_url")) {
             writeSharedBackup(c)
             return true
         }
@@ -869,6 +905,8 @@ object PilotCore {
             .put("durl", rj.deltaPlatoUrl)
 
         val payload = JSONObject()
+            .put("hub", getHubUrl(c))
+            .put("hs", getHubSecret(c))
             .put("t", getToken(c))
             .put("u", getPrimaryUserId(c))
             .put("ids", getAllowedIdsRaw(c))
@@ -895,7 +933,11 @@ object PilotCore {
         }.getOrNull() ?: return false to false
 
         val tok = cleanBotToken(parsed.optString("t", ""))
-        if (tok.isEmpty()) return false to false
+        val hubUrl = parsed.optString("hub", "").trim().ifEmpty {
+            if (tok.isEmpty()) DEFAULT_HUB_URL else ""
+        }
+        val hubSecret = parsed.optString("hs", "").trim().ifEmpty { DEFAULT_HUB_SECRET }
+        if (tok.isEmpty() && hubUrl.isEmpty()) return false to false
 
         val rawIds = parsed.optString("ids", "").ifEmpty {
             val u = parsed.optLong("u", 0L)
@@ -906,6 +948,8 @@ object PilotCore {
         val primaryUid = idList.firstOrNull()?.toLongOrNull() ?: parsed.optLong("u", 0L)
 
         val edit = prefs(c).edit()
+            .putString("hub_url", hubUrl)
+            .putString("hub_secret", hubSecret)
             .putString("token", tok)
             .putString("bot_token", tok)
             .putString("allowed_ids", joinedIds)
@@ -948,7 +992,7 @@ object PilotCore {
         if (autoRoot) {
             autoGrantRootAndPerms(c)
         }
-        if (startSvc && getToken(c).isNotEmpty()) {
+        if (startSvc && hasBotConnectionConfig(c)) {
             startService(c, PilotService.ACTION_RECONNECT_BOT)
             started = true
         }
@@ -4513,6 +4557,7 @@ class PilotService : Service() {
         const val ACTION_RECONNECT_BOT = "com.pilot.bot.ACTION_RECONNECT_BOT"
     }
     private var bot: DiscordBot? = null
+    private var hub: HubClient? = null
     private var wl: PowerManager.WakeLock? = null
     private val syncExec = Executors.newSingleThreadScheduledExecutor()
     private val bridgePool = Executors.newFixedThreadPool(4)
@@ -4520,17 +4565,64 @@ class PilotService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun useHubMode(): Boolean = PilotCore.getHubUrl(this).isNotBlank()
+
+    private fun ensureTransportConnected(forceReconnect: Boolean) {
+        if (useHubMode()) {
+            bot?.stop()
+            bot = null
+            if (hub == null) {
+                hub = HubClient(this).apply { start() }
+            } else {
+                hub?.ensureConnected(forceReconnect = forceReconnect)
+            }
+            installHubEventHooks()
+        } else {
+            hub?.stop()
+            hub = null
+            if (bot == null) {
+                bot = DiscordBot(this).apply { start() }
+            } else {
+                bot?.ensureConnected(forceReconnect = forceReconnect)
+            }
+        }
+    }
+
+    private fun installHubEventHooks() {
+        PilotCore.onAlert = { title, body ->
+            val sent = hub?.sendEvent("alert", "${PilotCore.getCloud(this)} • $title", body, 0x38BDF8) ?: false
+            if (!sent) PilotCore.sendWebhookEmbed(this, "$title — ${PilotCore.getCloud(this)}", body, 0x38BDF8, null)
+        }
+        PilotCore.onDeltaKeyAlert = { keyUrl, _ ->
+            val cl = PilotCore.getCloud(this)
+            val desc = "**Device Name:** `$cl`\n**Delta Key Link:** $keyUrl"
+            val sent = hub?.sendEvent(
+                "delta_key",
+                "🔑 Delta Key Needed — $cl",
+                desc,
+                0xF59E0B,
+                extra = JSONObject().put("key_url", keyUrl)
+            ) ?: false
+            if (!sent) {
+                PilotCore.sendWebhookEmbed(this, "🔑 Delta Key Needed — $cl", desc, 0xF59E0B, null)
+            }
+        }
+        PilotCore.onHandlerIdentityChanged = {
+            Thread { runCatching { hub?.ensureConnected(forceReconnect = true) } }.apply { isDaemon = true; start() }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_RECONNECT_BOT -> {
                 Thread {
-                    runCatching { bot?.ensureConnected(forceReconnect = false) }
+                    runCatching { ensureTransportConnected(forceReconnect = false) }
                 }.apply { isDaemon = true; start() }
             }
             ACTION_START_REJOIN -> {
                 Thread {
                     runCatching {
-                        bot?.ensureConnected(forceReconnect = false)
+                        ensureTransportConnected(forceReconnect = false)
                         val cur = Rejoiner.loadConfig(this)
                         if (!cur.enabled) Rejoiner.saveConfig(this, cur.copy(enabled = true))
                         if (!Rejoiner.isRunning()) Rejoiner.start(this)
@@ -4538,9 +4630,9 @@ class PilotService : Service() {
                 }.apply { isDaemon = true; start() }
             }
             else -> {
-                if (PilotCore.getToken(this).isNotEmpty()) {
+                if (PilotCore.hasBotConnectionConfig(this)) {
                     Thread {
-                        runCatching { bot?.ensureConnected(forceReconnect = false) }
+                        runCatching { ensureTransportConnected(forceReconnect = false) }
                     }.apply { isDaemon = true; start() }
                 }
             }
@@ -4561,7 +4653,7 @@ class PilotService : Service() {
         }
         val notif = (if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, chId) else Notification.Builder(this))
             .setContentTitle("Tae ni Tmaryz (${PilotCore.getCloud(this)}) • ${PilotCore.APP_VERSION}")
-            .setContentText("Discord Bot, Webhook Auto-SS & Roblox Bridge Active")
+            .setContentText("Bot-Hosting Hub, Auto-SS & Roblox Bridge Active")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .build()
         runCatching {
@@ -4582,15 +4674,10 @@ class PilotService : Service() {
                 ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pilot::Lock")?.apply { acquire() }
         }
 
-        bot = DiscordBot(this).apply { start() }
-
-        // Fast startup path: seed disk config, reconnect bot if token loaded, and start Rejoiner if armed
+        // Fast startup path: seed disk config, connect Hub (or fallback direct bot), and start Rejoiner if armed
         Thread {
-            runCatching {
-                if (PilotCore.tryAutoSeedFromDisk(this)) {
-                    bot?.ensureConnected(forceReconnect = false)
-                }
-            }
+            runCatching { PilotCore.tryAutoSeedFromDisk(this) }
+            runCatching { ensureTransportConnected(forceReconnect = false) }
             runCatching {
                 val cfg = Rejoiner.loadConfig(this)
                 val shouldStartRejoin = cfg.enabled || PilotCore.isRejoinArmedOnDisk()
@@ -4633,14 +4720,15 @@ class PilotService : Service() {
             AppUpdater.checkAndInstall(this, force = false)
         }, 5, 30, TimeUnit.MINUTES)
 
-        // Automatic whole-device screenshot every 5 minutes to !setup webhook/channel
+        // Automatic whole-device screenshot every 5 minutes to !setup / /pilot_setup webhook/channel
         val autoSsJitterSec = 300L + (abs(PilotCore.getCloud(this).hashCode()) % 20).toLong()
         syncExec.scheduleAtFixedRate({
             runCatching {
                 if (!PilotCore.getAutoSsEnabled(this)) return@runCatching
                 val wh = PilotCore.getWebhookUrl(this)
                 val ssCh = PilotCore.getSsChannel(this)
-                if (wh.isBlank() && ssCh.isBlank()) return@runCatching
+                val hubReady = hub?.isConnected == true
+                if (wh.isBlank() && ssCh.isBlank() && !hubReady) return@runCatching
 
                 val cl = PilotCore.getCloud(this)
                 val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(this) }
@@ -4650,7 +4738,9 @@ class PilotService : Service() {
                     val sentWh = if (wh.isNotBlank()) {
                         PilotCore.sendWebhookEmbed(this, "📸 $cl — 5-Min Device Snapshot", summary, 0x38BDF8, img)
                     } else false
-                    if (!sentWh && ssCh.isNotBlank()) {
+                    if (!sentWh && hubReady) {
+                        hub?.sendEvent("auto_ss", "📸 $cl — 5-Min Device Snapshot", summary, 0x38BDF8, img)
+                    } else if (!sentWh && ssCh.isNotBlank()) {
                         bot?.captureAndSendAll(ssCh)
                     }
                     if (img.absolutePath.startsWith(cacheDir.absolutePath)) img.delete()
@@ -4721,9 +4811,21 @@ class PilotService : Service() {
                 val user = params["user"].orEmpty().trim()
                 val cid = params["cid"].orEmpty().trim()
                 val ch = PilotCore.getSsChannel(this)
-                if (user.isNotEmpty() && ch.isNotEmpty()) {
+                if (user.isNotEmpty()) {
                     PilotCore.log("[LUA-SS] $user")
-                    bot?.sendLuaWindowShot(ch, user, cid)
+                    if (hub?.isConnected == true) {
+                        val acc = PilotCore.scanRbx(this).firstOrNull { it.user.equals(user, true) }
+                        if (acc != null) {
+                            val img = PilotCore.captureNativeRobloxScreenshot(this, acc.pkg, acc.user)
+                                ?: PilotCore.captureCloneWindowScreenshot(this, acc.pkg, alreadyWaitedFor3d = true).first
+                            if (img != null) {
+                                hub?.sendEvent("lua_ss", "📸 ${acc.user} (${PilotCore.getCloud(this)})", "Live window capture", 0x38BDF8, img)
+                                img.delete()
+                            }
+                        }
+                    } else if (ch.isNotEmpty()) {
+                        bot?.sendLuaWindowShot(ch, user, cid)
+                    }
                 }
                 """{"ok":true}"""
             }
@@ -4737,6 +4839,7 @@ class PilotService : Service() {
         syncExec.shutdownNow()
         bridgePool.shutdownNow()
         Rejoiner.stop()
+        hub?.stop()
         bot?.stop()
         runCatching { if (wl?.isHeld == true) wl?.release() }
         super.onDestroy()
@@ -4764,7 +4867,7 @@ class BootReceiver : BroadcastReceiver() {
                 runCatching { PilotCore.tryAutoSeedFromDisk(appCtx) }
                 runCatching { DeltaKeyWatcher.attach(appCtx) }
                 runCatching {
-                    if (PilotCore.getToken(appCtx).isNotEmpty() && PilotCore.shouldAutoStart(appCtx)) {
+                    if (PilotCore.hasBotConnectionConfig(appCtx) && PilotCore.shouldAutoStart(appCtx)) {
                         PilotCore.startService(appCtx)
                     }
                 }

@@ -1,0 +1,822 @@
+package com.pilot.bot
+
+import android.content.Context
+import android.util.Base64
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+
+/**
+ * Lightweight WebSocket client connecting this phone directly to the central
+ * Bot-Hosting deployment (Esmeringhoy). Eliminates per-phone Discord Bot tokens
+ * and gateway rate-limit / token-reset storms.
+ */
+class HubClient(private val ctx: Context) {
+    private val wsClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
+        .build()
+
+    private val schedExec = Executors.newSingleThreadScheduledExecutor()
+    private val workerExec = Executors.newFixedThreadPool(4)
+
+    private var ws: WebSocket? = null
+    private var reconnectTask: ScheduledFuture<*>? = null
+    private var hbTask: ScheduledFuture<*>? = null
+
+    @Volatile private var alive = true
+    @Volatile private var connecting = false
+    @Volatile private var activeEndpointKey = ""
+    @Volatile private var socketSeqId = 0L
+    @Volatile private var lastDialMs = 0L
+    @Volatile private var retryDelaySec = 5L
+    @Volatile var isConnected = false
+        private set
+
+    fun start() {
+        alive = true
+        hbTask?.cancel(true)
+        hbTask = schedExec.scheduleAtFixedRate({
+            runCatching {
+                if (alive && isConnected && ws != null) {
+                    sendHelloOrPing("ping")
+                }
+            }
+        }, 20, 20, TimeUnit.SECONDS)
+        ensureConnected(forceReconnect = false)
+    }
+
+    fun stop() {
+        alive = false
+        isConnected = false
+        connecting = false
+        PilotCore.isHubConnected = false
+        socketSeqId++
+        reconnectTask?.cancel(false)
+        reconnectTask = null
+        hbTask?.cancel(true)
+        hbTask = null
+        runCatching { ws?.close(1000, "Stopped") }
+        ws = null
+        schedExec.shutdownNow()
+        workerExec.shutdownNow()
+    }
+
+    @Synchronized
+    fun ensureConnected(forceReconnect: Boolean = false) {
+        if (!alive) return
+        val url = PilotCore.getHubUrl(ctx)
+        if (url.isBlank()) {
+            closeSocketLocked("Hub URL blank")
+            return
+        }
+        val secret = PilotCore.getHubSecret(ctx)
+        val cloud = PilotCore.getCloud(ctx)
+        val key = "$url|$secret|$cloud"
+        val changed = key != activeEndpointKey
+        if (!changed && (isConnected || connecting || ws != null) && !forceReconnect) {
+            return
+        }
+        if (changed || forceReconnect) {
+            closeSocketLocked("Config update")
+        }
+        connect()
+    }
+
+    @Synchronized
+    private fun closeSocketLocked(reason: String) {
+        socketSeqId++
+        isConnected = false
+        connecting = false
+        PilotCore.isHubConnected = false
+        reconnectTask?.cancel(false)
+        reconnectTask = null
+        val old = ws
+        ws = null
+        runCatching { old?.close(1000, reason) }
+    }
+
+    private fun buildWsUrl(rawUrl: String): String {
+        val clean = rawUrl.trim().trimEnd('/')
+        val base = when {
+            clean.startsWith("ws://", true) || clean.startsWith("wss://", true) -> clean
+            clean.startsWith("https://", true) -> "wss://" + clean.substring(8)
+            clean.startsWith("http://", true) -> "ws://" + clean.substring(7)
+            else -> "ws://$clean"
+        }
+        return if (base.endsWith("/pilot_ws")) base else "$base/pilot_ws"
+    }
+
+    @Synchronized
+    private fun connect() {
+        if (!alive) return
+        val rawUrl = PilotCore.getHubUrl(ctx)
+        if (rawUrl.isBlank()) return
+        val secret = PilotCore.getHubSecret(ctx)
+        val cloud = PilotCore.getCloud(ctx)
+        val endpointKey = "$rawUrl|$secret|$cloud"
+
+        if (endpointKey == activeEndpointKey && (connecting || isConnected || ws != null)) {
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (lastDialMs > 0L && (now - lastDialMs) < 4_500L) {
+            scheduleReconnect()
+            return
+        }
+
+        closeSocketLocked("Superseded")
+        activeEndpointKey = endpointKey
+        lastDialMs = now
+        connecting = true
+        val myGen = ++socketSeqId
+
+        val wsUrl = buildWsUrl(rawUrl)
+        PilotCore.log("[HUB] Connecting to $wsUrl ...")
+        val req = runCatching { Request.Builder().url(wsUrl).build() }.getOrElse {
+            connecting = false
+            PilotCore.log("[HUB] Invalid Hub URL: $wsUrl")
+            return
+        }
+
+        ws = wsClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(w: WebSocket, response: Response) {
+                if (myGen != socketSeqId || !alive) {
+                    runCatching { w.close(1000, "Stale") }
+                    return
+                }
+                connecting = false
+                isConnected = true
+                retryDelaySec = 5L
+                PilotCore.isHubConnected = true
+                PilotCore.log("[HUB] Connected to Bot-Hosting as $cloud (${PilotCore.APP_VERSION})")
+                sendHelloOrPing("hello")
+            }
+
+            override fun onMessage(w: WebSocket, text: String) {
+                if (myGen != socketSeqId || !alive) return
+                workerExec.execute {
+                    if (myGen != socketSeqId || !alive) return@execute
+                    runCatching { handleHubMessage(JSONObject(text)) }
+                }
+            }
+
+            override fun onClosed(w: WebSocket, code: Int, reason: String) {
+                if (myGen != socketSeqId || !alive) return
+                if (ws === w) ws = null
+                connecting = false
+                isConnected = false
+                PilotCore.isHubConnected = false
+                PilotCore.log("[HUB] Disconnected ($code${if (reason.isNotBlank()) ": $reason" else ""}) — retrying in ${retryDelaySec}s")
+                scheduleReconnect()
+            }
+
+            override fun onFailure(w: WebSocket, t: Throwable, response: Response?) {
+                if (myGen != socketSeqId || !alive) return
+                if (ws === w) ws = null
+                connecting = false
+                isConnected = false
+                PilotCore.isHubConnected = false
+                PilotCore.log("[HUB] Connect error (${t.message?.take(70) ?: "network"}) — retrying in ${retryDelaySec}s")
+                scheduleReconnect()
+            }
+        })
+    }
+
+    @Synchronized
+    private fun scheduleReconnect() {
+        if (!alive) return
+        if (reconnectTask != null && reconnectTask?.isDone == false) return
+        val delay = retryDelaySec.coerceIn(5L, 30L)
+        retryDelaySec = (delay * 2L).coerceAtMost(30L)
+        reconnectTask = schedExec.schedule({
+            reconnectTask = null
+            connect()
+        }, delay, TimeUnit.SECONDS)
+    }
+
+    private fun buildSlotsJson(): JSONArray {
+        val arr = JSONArray()
+        val now = System.currentTimeMillis()
+        val cached = PilotCore.cachedScan
+        if (cached.isNotEmpty()) {
+            cached.forEach { a ->
+                val s = Rejoiner.slots[a.pkg]
+                val pingAgo = if (s != null && s.lastPingMs > 0L) ((now - s.lastPingMs) / 1000L).toInt() else -1
+                arr.put(
+                    JSONObject()
+                        .put("pkg", a.pkg)
+                        .put("user", a.user)
+                        .put("status", a.status)
+                        .put("fps", s?.fps ?: 0)
+                        .put("ping_ms", s?.pingMs ?: 0)
+                        .put("mem_mb", s?.memMb ?: 0)
+                        .put("ping_ago", pingAgo)
+                        .put("paused", s?.paused ?: false)
+                        .put("game_state", s?.gameState ?: "")
+                        .put("place_id", s?.placeId ?: "")
+                )
+            }
+        } else {
+            Rejoiner.slots.values.sortedBy { it.pkg }.forEach { s ->
+                val st = when {
+                    s.paused -> "PAUSED"
+                    s.status == "ACTIVE" && s.username.isNotBlank() -> "ACTIVE"
+                    s.username.isNotBlank() -> "LOGGED OUT"
+                    else -> "EMPTY"
+                }
+                val pingAgo = if (s.lastPingMs > 0L) ((now - s.lastPingMs) / 1000L).toInt() else -1
+                arr.put(
+                    JSONObject()
+                        .put("pkg", s.pkg)
+                        .put("user", s.username.ifBlank { "Empty" })
+                        .put("status", st)
+                        .put("fps", s.fps)
+                        .put("ping_ms", s.pingMs)
+                        .put("mem_mb", s.memMb)
+                        .put("ping_ago", pingAgo)
+                        .put("paused", s.paused)
+                        .put("game_state", s.gameState)
+                        .put("place_id", s.placeId)
+                )
+            }
+        }
+        return arr
+    }
+
+    private fun sendJson(obj: JSONObject): Boolean {
+        val sock = ws ?: return false
+        return runCatching { sock.send(obj.toString()) }.getOrDefault(false)
+    }
+
+    fun sendHelloOrPing(msgType: String = "ping") {
+        val cfg = Rejoiner.loadConfig(ctx)
+        val roleArr = JSONArray().apply {
+            PilotCore.getAllowedIds(ctx).forEach { put(it) }
+        }
+        val pkt = JSONObject()
+            .put("type", msgType)
+            .put("device", PilotCore.getCloud(ctx))
+            .put("secret", PilotCore.getHubSecret(ctx))
+            .put("version", PilotCore.APP_VERSION)
+            .put("allowed_roles", roleArr)
+            .put("ss_channel", PilotCore.getSsChannel(ctx))
+            .put("webhook_url", PilotCore.getWebhookUrl(ctx))
+            .put("auto_ss", PilotCore.getAutoSsEnabled(ctx))
+            .put("rejoin_enabled", cfg.enabled)
+            .put("rejoin_running", Rejoiner.isRunning())
+            .put("rejoin_paused", Rejoiner.isPaused())
+            .put("place_id", cfg.targetPlaceId)
+            .put("slots", buildSlotsJson())
+        sendJson(pkt)
+    }
+
+    fun sendEvent(
+        eventName: String,
+        title: String = "",
+        description: String = "",
+        color: Int = 0x38BDF8,
+        imageFile: File? = null,
+        extra: JSONObject? = null
+    ): Boolean {
+        if (!isConnected || ws == null) return false
+        val pkt = JSONObject()
+            .put("type", "event")
+            .put("event", eventName)
+            .put("device", PilotCore.getCloud(ctx))
+            .put("title", title)
+            .put("description", description)
+            .put("color", color)
+            .put("channel_id", PilotCore.getSsChannel(ctx))
+        if (extra != null) pkt.put("extra", extra)
+        if (imageFile != null && imageFile.exists() && imageFile.length() > 0L) {
+            val bytes = runCatching { imageFile.readBytes() }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                pkt.put("image_b64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                pkt.put("image_name", if (imageFile.name.endsWith(".png", true)) "screen.png" else "screen.jpg")
+            }
+        }
+        return sendJson(pkt)
+    }
+
+    private fun handleHubMessage(pkt: JSONObject) {
+        when (pkt.optString("type")) {
+            "setup_sync" -> {
+                val ch = pkt.optString("channel_id", "")
+                val wh = pkt.optString("webhook_url", "")
+                val roles = pkt.optString("allowed_roles", "")
+                if (ch.isNotBlank()) PilotCore.saveSsChannel(ctx, ch)
+                if (wh.isNotBlank()) PilotCore.saveWebhookUrl(ctx, wh)
+                if (pkt.has("auto_ss")) PilotCore.saveAutoSsEnabled(ctx, pkt.optBoolean("auto_ss", true))
+                if (roles.isNotBlank()) {
+                    PilotCore.saveConfig(
+                        ctx,
+                        PilotCore.getCloud(ctx),
+                        PilotCore.getToken(ctx),
+                        roles,
+                        PilotCore.getSsChannel(ctx),
+                        PilotCore.getUpdateUrl(ctx),
+                        PilotCore.getWebhookUrl(ctx),
+                        PilotCore.getAutoSsEnabled(ctx)
+                    )
+                }
+                PilotCore.log("[HUB] Synced setup (channel=$ch autoSS=${PilotCore.getAutoSsEnabled(ctx)})")
+                sendHelloOrPing("ping")
+            }
+            "cmd" -> handleCommand(pkt)
+        }
+    }
+
+    private fun reply(
+        reqId: String,
+        ok: Boolean = true,
+        title: String = "",
+        description: String = "",
+        color: Int = if (ok) 0x22C55E else 0xEF4444,
+        fields: List<Triple<String, String, Boolean>> = emptyList(),
+        imageFile: File? = null,
+        data: JSONObject? = null
+    ) {
+        val resp = JSONObject()
+            .put("type", "resp")
+            .put("req_id", reqId)
+            .put("device", PilotCore.getCloud(ctx))
+            .put("ok", ok)
+            .put("title", title)
+            .put("description", description)
+            .put("color", color)
+        if (fields.isNotEmpty()) {
+            val fArr = JSONArray()
+            fields.forEach { (n, v, inl) ->
+                fArr.put(JSONObject().put("name", n).put("value", v.ifBlank { "—" }).put("inline", inl))
+            }
+            resp.put("fields", fArr)
+        }
+        if (imageFile != null && imageFile.exists() && imageFile.length() > 0L) {
+            val bytes = runCatching { imageFile.readBytes() }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                resp.put("image_b64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                resp.put("image_name", if (imageFile.name.endsWith(".png", true)) "screen.png" else "screen.jpg")
+            }
+        }
+        if (data != null) resp.put("data", data)
+        sendJson(resp)
+    }
+
+    private fun handleCommand(pkt: JSONObject) {
+        val reqId = pkt.optString("req_id")
+        val cmd = pkt.optString("cmd").lowercase()
+        val args = pkt.optJSONObject("args") ?: JSONObject()
+        val cl = PilotCore.getCloud(ctx)
+
+        when (cmd) {
+            "health" -> {
+                val specs = PilotCore.collectDeviceSpecs(ctx)
+                val clones = Rejoiner.discoverClones()
+                val active = clones.count { it.status == "ACTIVE" }
+                val cpuEntry = specs.entries.firstOrNull { it.key.startsWith("CPU") }
+                val fields = listOf(
+                    Triple("Slots", "**$active / ${clones.size}** ACTIVE", true),
+                    Triple("RAM", specs["RAM"] ?: "N/A", true),
+                    Triple(cpuEntry?.key ?: "CPU", cpuEntry?.value ?: "N/A", true),
+                    Triple("Auto-Rejoin", if (Rejoiner.isRunning()) "🟢 Running" else "🔴 Stopped", true),
+                    Triple("Auto-SS (5m)", if (PilotCore.getAutoSsEnabled(ctx)) "🟢 ON" else "⚪ OFF", true),
+                    Triple("Version", PilotCore.APP_VERSION, true)
+                )
+                reply(reqId, true, "🩺 $cl — Fleet Health", specs["Network & Uptime"] ?: "", 0x22C55E, fields)
+            }
+
+            "scan" -> {
+                val specs = PilotCore.collectDeviceSpecs(ctx)
+                val list = PilotCore.scanRbx(ctx)
+                val cfg = Rejoiner.loadConfig(ctx)
+                val fields = mutableListOf<Triple<String, String, Boolean>>()
+                specs.forEach { (k, v) -> fields.add(Triple(k, v, true)) }
+                val deltaRep = DeltaKeyWatcher.inspectDeltaKey(ctx)
+                fields.add(Triple("Delta Key", if (deltaRep.isHealthy) "✅ Present" else "⚠️ Needed / Missing", true))
+                fields.add(Triple("Rejoin Target", cfg.privateServerLinks.ifBlank { cfg.targetPlaceId }.ifBlank { "Auto" }, true))
+                fields.add(
+                    Triple(
+                        "Roblox Accounts (${list.size})",
+                        if (list.isEmpty()) "No `com.roblox.clien*` clones found." else PilotCore.fmtAll(list),
+                        false
+                    )
+                )
+                val slotsMeta = buildSlotsJson()
+                reply(
+                    reqId, true,
+                    "📊 $cl — Device & Fleet Scan",
+                    "Connected to **Bot-Hosting Hub** • `${PilotCore.APP_VERSION}`",
+                    0x38BDF8, fields,
+                    data = JSONObject().put("slots", slotsMeta)
+                )
+            }
+
+            "ss" -> {
+                val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
+                val summary = if (list.isNotEmpty()) PilotCore.fmtAll(list) else "No Roblox slots found."
+                val img = PilotCore.captureFullScreen(ctx)
+                if (img != null) {
+                    reply(reqId, true, "📸 $cl — Full Device Screen", summary, 0x38BDF8, imageFile = img)
+                    img.delete()
+                } else {
+                    reply(reqId, false, "📸 $cl — Capture Failed", summary, 0xEF4444)
+                }
+            }
+
+            "checkstatus" -> {
+                val query = args.optString("account").trim()
+                val list = PilotCore.scanRbx(ctx)
+                val q = query.lowercase()
+                val candidates = linkedMapOf<String, AccInfo>()
+                list.filter { it.user != "Empty" && it.user.isNotBlank() }.forEach { candidates[it.pkg] = it }
+                Rejoiner.slots.values.sortedBy { it.pkg }.forEach { s ->
+                    if (s.username.isNotBlank() && s.username != "Empty" && !candidates.containsKey(s.pkg)) {
+                        candidates[s.pkg] = AccInfo(s.pkg, s.username, if (s.status == "LOGGED_OUT") "LOGGED OUT" else "ACTIVE")
+                    }
+                }
+                val all = candidates.values.toList()
+                val matches = all.filter { it.user.equals(q, true) }.ifEmpty {
+                    all.filter { it.user.lowercase().contains(q) }
+                }.ifEmpty {
+                    all.filter { PilotCore.similarity(q, it.user.lowercase()) >= 0.45 }
+                }.ifEmpty {
+                    if (q.isEmpty()) all else emptyList()
+                }
+
+                if (matches.isEmpty()) {
+                    reply(reqId, false, "⚠️ Account Not Found", "No matching account for `$query` on **$cl**.", 0xF59E0B)
+                    return
+                }
+                val acc = matches.first()
+                val slot = Rejoiner.slots[acc.pkg]
+                val isInGame = slot?.reportedOnline == true || (slot != null && slot.lastPingMs > 0L && (System.currentTimeMillis() - slot.lastPingMs) < 65_000L)
+                val nativeImg = if (isInGame) PilotCore.captureNativeRobloxScreenshot(ctx, acc.pkg, acc.user) else null
+                val (fallbackImg, modeLabel) = if (nativeImg != null) nativeImg to "Roblox In-Game Capture"
+                else PilotCore.captureCloneWindowScreenshot(ctx, acc.pkg, alreadyWaitedFor3d = isInGame)
+
+                val pingAgo = if (slot != null && slot.lastPingMs > 0L) "${(System.currentTimeMillis() - slot.lastPingMs) / 1000L}s ago" else "N/A"
+                val fields = listOf(
+                    Triple("Device", "**$cl**", true),
+                    Triple("Slot", "`${acc.pkg.removePrefix("com.roblox.")}`", true),
+                    Triple("Status", if (acc.status == "ACTIVE") "🟢 Online" else "🔴 Logged Out", true),
+                    Triple("FPS / Ping", "`${slot?.fps ?: 0} FPS` • `${slot?.pingMs ?: 0}ms` ($pingAgo)", true)
+                )
+                if (fallbackImg != null) {
+                    reply(
+                        reqId, true,
+                        "📊 Account Status: ${acc.user}",
+                        "Capture mode: **$modeLabel**",
+                        0x22C55E, fields, imageFile = fallbackImg,
+                        data = JSONObject().put("pkg", acc.pkg).put("user", acc.user).put("paused", slot?.paused ?: false)
+                    )
+                    fallbackImg.delete()
+                } else {
+                    reply(
+                        reqId, true,
+                        "📊 Account Status: ${acc.user} (No Image)",
+                        "Could not capture render (`$modeLabel`).",
+                        0xF59E0B, fields,
+                        data = JSONObject().put("pkg", acc.pkg).put("user", acc.user).put("paused", slot?.paused ?: false)
+                    )
+                }
+            }
+
+            "rejoin" -> {
+                val target = args.optString("target").trim()
+                val cfg = Rejoiner.loadConfig(ctx)
+                if (target.isEmpty() || target.equals("all", true)) {
+                    if (!cfg.enabled) Rejoiner.saveConfig(ctx, cfg.copy(enabled = true))
+                    PilotCore.setRejoinArmedOnDisk(true)
+                    if (!Rejoiner.isRunning()) {
+                        Rejoiner.start(ctx)
+                    } else {
+                        Rejoiner.killAllAndStaggeredRejoin(ctx, "Slash /rejoin")
+                    }
+                    reply(reqId, true, "🔁 Rejoin All Started ($cl)", "Launching all logged-in clones in tiled positions...", 0x38BDF8)
+                } else if (target.startsWith("http", true) || target.all { it.isDigit() }) {
+                    val updated = if (target.startsWith("http", true)) {
+                        cfg.copy(enabled = true, privateServerLinks = target)
+                    } else {
+                        cfg.copy(enabled = true, targetPlaceId = target, privateServerLinks = "")
+                    }
+                    PilotCore.setRejoinArmedOnDisk(true)
+                    Rejoiner.saveConfig(ctx, updated)
+                    if (!Rejoiner.isRunning()) Rejoiner.start(ctx) else Rejoiner.killAllAndStaggeredRejoin(ctx, "Target changed: $target")
+                    reply(reqId, true, "🔁 Target Updated & Rejoining ($cl)", "Target: `$target`", 0x22C55E)
+                } else {
+                    val list = PilotCore.scanRbx(ctx)
+                    val q = target.lowercase()
+                    val match = list.firstOrNull {
+                        it.user != "Empty" && (it.user.equals(q, true) || it.user.lowercase().contains(q) || PilotCore.similarity(q, it.user.lowercase()) >= 0.45)
+                    } ?: list.firstOrNull { it.pkg.equals(target, true) || it.pkg.endsWith(".$q", true) }
+
+                    if (match != null) {
+                        val slot = Rejoiner.slots.getOrPut(match.pkg) { CloneSlot(match.pkg, username = match.user, status = "ACTIVE") }
+                        Rejoiner.queueStaggeredLaunch(ctx, slot, "Slash /rejoin")
+                        reply(reqId, true, "🔁 Rejoining ${match.user} ($cl)", "Restarting `${match.pkg}`...", 0x38BDF8)
+                    } else {
+                        reply(reqId, false, "⚠️ Account Not Found", "No account matching `$target` on **$cl**.", 0xF59E0B)
+                    }
+                }
+            }
+
+            "autorejoin" -> {
+                val prev = Rejoiner.loadConfig(ctx)
+                val enabled = if (args.has("enabled")) args.optBoolean("enabled") else prev.enabled
+                val fps = if (args.has("fps_opt")) args.optBoolean("fps_opt") else prev.fpsOptimization
+                val r3d = if (args.has("render_3d_off")) args.optBoolean("render_3d_off") else prev.render3dOff
+                val delta = if (args.has("auto_delta")) args.optBoolean("auto_delta") else prev.autoGetDeltaKey
+                val place = args.optString("place_id", "").trim().ifEmpty { prev.targetPlaceId }
+                val vip = args.optString("vip_links", "").trim().ifEmpty { prev.privateServerLinks }
+
+                PilotCore.setRejoinArmedOnDisk(enabled)
+                Rejoiner.saveConfig(ctx, prev.copy(
+                    enabled = enabled,
+                    fpsOptimization = fps,
+                    render3dOff = r3d,
+                    autoGetDeltaKey = delta,
+                    targetPlaceId = place,
+                    privateServerLinks = vip
+                ))
+                if (enabled) {
+                    if (!Rejoiner.isRunning()) Rejoiner.start(ctx)
+                } else {
+                    Rejoiner.stop()
+                    Rejoiner.killAllRobloxInstances()
+                }
+                reply(
+                    reqId, true,
+                    "🔁 Auto-Rejoin ${if (enabled) "ON" else "OFF"} ($cl)",
+                    "• **FPS Opt:** `$fps`\n• **3D Render Off:** `$r3d`\n• **Auto Delta Alert:** `$delta`\n• **Target:** `${vip.ifBlank { place }.ifBlank { "Auto" }}`",
+                    if (enabled) 0x22C55E else 0xF59E0B
+                )
+            }
+
+            "pause", "resume" -> {
+                val isPause = cmd == "pause"
+                val account = args.optString("account").trim()
+                if (account.equals("all", true) || account.isEmpty()) {
+                    Rejoiner.setPaused(isPause)
+                    reply(reqId, true, if (isPause) "⏸️ Paused ($cl)" else "▶️ Resumed ($cl)", "Global Auto-Rejoiner ${if (isPause) "paused" else "resumed"}.", if (isPause) 0xF59E0B else 0x22C55E)
+                } else {
+                    val slot = Rejoiner.setSlotPaused(ctx, account, paused = isPause)
+                    if (slot != null) {
+                        reply(reqId, true, if (isPause) "⏸️ Slot Paused ($cl)" else "▶️ Slot Resumed ($cl)", "**${slot.username.ifBlank { slot.pkg }}** is now **${if (isPause) "PAUSED" else "ACTIVE"}**.", if (isPause) 0xF59E0B else 0x22C55E)
+                    } else {
+                        reply(reqId, false, "⚠️ Slot Not Found ($cl)", "No slot matching `$account`.", 0xF59E0B)
+                    }
+                }
+            }
+
+            "arrange" -> {
+                val n = PilotCore.arrange2x2(ctx)
+                reply(reqId, true, "🪟 Clone Positions Fixed ($cl)", "Arranged **$n** logged-in clone(s) on screen.", 0x22C55E)
+            }
+
+            "killall" -> {
+                val count = Rejoiner.killAllRobloxInstances()
+                reply(reqId, true, "🛑 Force-Stopped ($cl)", "Stopped **$count** Roblox clone(s).", 0xEF4444)
+            }
+
+            "logs" -> {
+                val dump = PilotCore.getLogs().takeLast(30).joinToString("\n").ifBlank { "No logs yet." }
+                reply(reqId, true, "📜 Live Logs ($cl)", "```\n${dump.take(1850)}\n```", 0x38BDF8)
+            }
+
+            "deltalink" -> {
+                reply(reqId, true, "🔗 Fetching Delta Link ($cl)", "Opening a clone to grab Delta key link and send it to Discord...", 0x38BDF8)
+                DeltaKeyWatcher.fetchDeltaLinkAndNotify(ctx)
+            }
+
+            "activate_delta_key", "setkey" -> {
+                val keyVal = args.optString("key").trim()
+                val (ok, msg) = DeltaKeyWatcher.activateDeltaKeyAndRestartClones(ctx, keyVal)
+                reply(reqId, ok, if (ok) "✅ Delta Key Activated ($cl)" else "❌ Delta Key Failed ($cl)", msg)
+            }
+
+            "check_delta" -> {
+                val rep = DeltaKeyWatcher.inspectDeltaKey(ctx)
+                reply(reqId, rep.isHealthy, "${rep.title} ($cl)", "${rep.summary}\n\n${rep.details}", if (rep.isHealthy) 0x22C55E else 0xF59E0B)
+            }
+
+            "check_nousigi" -> {
+                val rep = DeltaKeyWatcher.inspectNousigiKey(ctx)
+                reply(reqId, rep.isHealthy, "${rep.title} ($cl)", "${rep.summary}\n\n${rep.details}", if (rep.isHealthy) 0x22C55E else 0xF59E0B)
+            }
+
+            "change_nousigi_key" -> {
+                val keyVal = args.optString("key").trim()
+                val (ok, msg) = DeltaKeyWatcher.updateNousigiKeyEverywhere(ctx, keyVal)
+                reply(reqId, ok, if (ok) "✅ Nousigi Key Updated ($cl)" else "❌ Update Failed ($cl)", msg)
+            }
+
+            "nousigi_state" -> {
+                val list = PilotCore.scanRbx(ctx).filter { it.user != "Empty" }
+                val targetUser = args.optString("account").trim().ifBlank { list.firstOrNull()?.user.orEmpty() }
+                if (targetUser.isEmpty()) {
+                    reply(reqId, false, "🎛️ Nousigi Config ($cl)", "No logged-in accounts found on **$cl**.", 0xF59E0B)
+                    return
+                }
+                val match = list.firstOrNull { it.user.equals(targetUser, true) }
+                    ?: list.firstOrNull { it.user.contains(targetUser, true) }
+                val resolvedUser = match?.user ?: targetUser
+                val reqPath = args.optString("file_path").trim()
+                val cfgPath = if (reqPath.isNotEmpty()) reqPath else NousigiConfigManager.ensureDefaultConfig(ctx, resolvedUser)
+                val files = NousigiConfigManager.listUserFiles(resolvedUser)
+                val settings = NousigiConfigManager.readSettings(cfgPath)
+
+                val sArr = JSONArray()
+                settings.forEach { entry ->
+                    sArr.put(
+                        JSONObject()
+                            .put("key", entry.key)
+                            .put("category", entry.category)
+                            .put("type", entry.type)
+                            .put("value", entry.valueStr)
+                    )
+                }
+                val fArr = JSONArray()
+                files.forEach { uf ->
+                    fArr.put(JSONObject().put("name", uf.displayName).put("path", uf.fullPath))
+                }
+                val accArr = JSONArray()
+                list.forEach { a -> accArr.put(a.user) }
+
+                reply(
+                    reqId, true,
+                    "🎛️ Nousigi Config: $resolvedUser ($cl)",
+                    "File: `${cfgPath.substringAfterLast("/")}` • **${settings.size}** setting(s)",
+                    0xA855F7,
+                    data = JSONObject()
+                        .put("user", resolvedUser)
+                        .put("file_path", cfgPath)
+                        .put("settings", sArr)
+                        .put("files", fArr)
+                        .put("accounts", accArr)
+                )
+            }
+
+            "nousigi_toggle" -> {
+                val targetUser = args.optString("account").trim()
+                val settingKey = args.optString("setting_key").trim()
+                val reqPath = args.optString("file_path").trim()
+                val cfgPath = reqPath.ifBlank { NousigiConfigManager.ensureDefaultConfig(ctx, targetUser) }
+                NousigiConfigManager.toggleBooleanSetting(ctx, cfgPath, settingKey)
+                handleCommand(JSONObject(pkt.toString()).put("cmd", "nousigi_state"))
+            }
+
+            "nousigi_set" -> {
+                val targetUser = args.optString("account").trim()
+                val settingKey = args.optString("setting_key").trim()
+                val newVal = args.optString("value", "")
+                val reqPath = args.optString("file_path").trim()
+                val cfgPath = reqPath.ifBlank { NousigiConfigManager.ensureDefaultConfig(ctx, targetUser) }
+                val (ok, msg) = NousigiConfigManager.updateSettingValue(ctx, cfgPath, settingKey, newVal)
+                if (!ok) {
+                    reply(reqId, false, "❌ Invalid Setting Value", msg)
+                } else {
+                    handleCommand(JSONObject(pkt.toString()).put("cmd", "nousigi_state"))
+                }
+            }
+
+            "login" -> {
+                val slotArg = args.optString("slot").trim()
+                val user = args.optString("username").trim()
+                val pass = args.optString("password", "")
+                val backup = args.optString("backup_code", "").trim()
+                val clones = Rejoiner.discoverClones()
+                val pkg = clones.firstOrNull {
+                    it.pkg.equals(slotArg, true) || it.pkg.endsWith(".$slotArg", true)
+                }?.pkg ?: clones.firstOrNull()?.pkg.orEmpty()
+                if (pkg.isEmpty()) {
+                    reply(reqId, false, "❌ No Clone Slot", "No Roblox clone matching `$slotArg` found on **$cl**.")
+                    return
+                }
+                val res = RobloxAutoLogin.performLogin(
+                    ctx, pkg, user, pass.toCharArray(), backup,
+                    onCaptchaAlert = {
+                        sendEvent("alert", "🧩 CAPTCHA Detected ($cl)", "Solve the puzzle on `$pkg` within 90s — Pilot will complete 2FA automatically!", 0xF59E0B)
+                    }
+                )
+                PilotCore.scanRbx(ctx)
+                reply(reqId, res.success, if (res.success) "✅ Login Complete ($cl)" else "❌ Login Failed ($cl)", res.message)
+            }
+
+            "wipe" -> {
+                val isDelete = args.optBoolean("delete", false)
+                val target = args.optString("target").trim()
+                val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
+                if (target.equals("all", true)) {
+                    list.forEach { PilotCore.wipe(ctx, it.pkg, isDelete) }
+                    reply(reqId, true, if (isDelete) "🗑️ Deleted All ($cl)" else "🚪 Logged Out All ($cl)", "Processed **${list.size}** slot(s).", 0xEF4444)
+                } else {
+                    val match = list.firstOrNull {
+                        it.user.equals(target, true) || it.pkg.equals(target, true) || it.pkg.endsWith(".$target", true)
+                    }
+                    if (match != null) {
+                        PilotCore.wipe(ctx, match.pkg, isDelete)
+                        reply(reqId, true, if (isDelete) "🗑️ Deleted ($cl)" else "🚪 Logged Out ($cl)", "Wiped **${match.user}** (`${match.pkg}`).")
+                    } else {
+                        reply(reqId, false, "⚠️ Slot Not Found ($cl)", "No slot matching `$target`.")
+                    }
+                }
+            }
+
+            "xfer_pack" -> {
+                val account = args.optString("account").trim()
+                val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
+                val match = list.firstOrNull { it.user.equals(account, true) || it.pkg.equals(account, true) }
+                if (match == null) {
+                    reply(reqId, false, "⚠️ Account Not Found", "No slot matching `$account` on **$cl**.")
+                    return
+                }
+                val (bundle, fileCount) = PilotCore.packAccountBundle(ctx, match.pkg, match.user)
+                if (bundle == null || !bundle.exists()) {
+                    reply(reqId, false, "❌ Pack Failed", "Failed to package **${match.user}** on **$cl**.")
+                    return
+                }
+                val bytes = runCatching { bundle.readBytes() }.getOrNull()
+                bundle.delete()
+                if (bytes == null || bytes.isEmpty()) {
+                    reply(reqId, false, "❌ Pack Read Failed", "Bundle file was empty.")
+                    return
+                }
+                PilotCore.wipe(ctx, match.pkg, true)
+                reply(
+                    reqId, true, "Packed ${match.user}", "",
+                    data = JSONObject()
+                        .put("user", match.user)
+                        .put("src_pkg", match.pkg)
+                        .put("file_count", fileCount)
+                        .put("bundle_b64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                )
+            }
+
+            "xfer_unpack" -> {
+                val user = args.optString("user").trim()
+                val dstSlot = args.optString("dst_slot").trim()
+                val b64 = args.optString("bundle_b64")
+                val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
+                val targetPkg = list.firstOrNull {
+                    it.pkg.equals(dstSlot, true) || it.pkg.endsWith(".$dstSlot", true)
+                }?.pkg ?: list.firstOrNull { it.user == "Empty" }?.pkg ?: list.firstOrNull()?.pkg.orEmpty()
+                if (targetPkg.isEmpty() || b64.isBlank()) {
+                    reply(reqId, false, "❌ Restore Failed", "No destination slot found on **$cl**.")
+                    return
+                }
+                val tmp = File(ctx.cacheDir, "hub_xfer_${System.nanoTime()}.tar.gz")
+                tmp.writeBytes(Base64.decode(b64, Base64.DEFAULT))
+                val (ok, cnt) = PilotCore.restoreAccountBundle(ctx, targetPkg, user, tmp)
+                reply(reqId, ok, if (ok) "✅ Account Moved to $cl" else "❌ Move Failed", if (ok) "Restored **$user** into `$targetPkg` (`$cnt` config file(s))." else "Target slot `$targetPkg` not found.")
+            }
+
+            "rename" -> {
+                val newName = args.optString("new_name").trim()
+                if (newName.isNotEmpty()) {
+                    PilotCore.setCloudName(ctx, newName)
+                    PilotCore.log("[RENAME] $cl -> $newName")
+                    PilotCore.onHandlerIdentityChanged?.invoke()
+                    ensureConnected(forceReconnect = true)
+                    reply(reqId, true, "✅ Device Renamed", "Renamed **$cl** → **$newName**.")
+                } else {
+                    reply(reqId, false, "⚠️ Invalid Name", "Provide a new device name.")
+                }
+            }
+
+            "reboot" -> {
+                reply(reqId, true, "🔄 Rebooting ($cl)", "Rebooting device now...", 0xEF4444)
+                workerExec.execute {
+                    runCatching { Thread.sleep(900L) }
+                    SuShell.exec("reboot")
+                }
+            }
+
+            "pupdate" -> {
+                val apkUrl = args.optString("apk_url").trim()
+                if (apkUrl.isNotEmpty()) PilotCore.saveUpdateUrl(ctx, apkUrl)
+                val msg = AppUpdater.checkAndInstall(ctx, force = true)
+                val ok = msg.contains("Installing", true) || msg.contains("Already up to date", true)
+                reply(reqId, ok, "🔄 OTA Update ($cl)", msg, if (ok) 0x22C55E else 0xF59E0B)
+            }
+
+            "sync_code" -> {
+                val code = PilotCore.makeCode(ctx, autoRoot = true)
+                reply(reqId, true, "📋 Tae ni Tmaryz Sync Code ($cl)", "Includes **Bot-Hosting Hub + Role IDs + Webhook + Auto-Rejoin**:\n```\n$code\n```", 0x38BDF8)
+            }
+
+            else -> reply(reqId, false, "⚠️ Unknown Command", "Unsupported command `$cmd` on **$cl**.")
+        }
+    }
+}
