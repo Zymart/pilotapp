@@ -40,6 +40,13 @@ object DeltaKeyWatcher {
     @Volatile private var lastSentUrl: String = ""
     @Volatile private var lastSentTs: Long = 0L
     @Volatile private var detectedPortalUrl: String = ""
+    @Volatile private var peekLatch: CountDownLatch? = null
+    @Volatile private var peekResult: String = ""
+
+    fun onPeekClipboardResult(text: String) {
+        peekResult = text.trim()
+        peekLatch?.countDown()
+    }
 
     private val DELTA_PORTAL_HOSTS = listOf(
         "platorelay.com", "platorelay.net", "platorelay.app",
@@ -151,7 +158,6 @@ object DeltaKeyWatcher {
         val bytes = mutableListOf<Byte>()
         for (line in raw.lines()) {
             val trimmed = line.trimStart()
-            if (!trimmed.startsWith("0x")) continue
             val colon = trimmed.indexOf(':')
             if (colon < 0) continue
             val hexPart = trimmed.substring(colon + 1).substringBefore('\'')
@@ -167,7 +173,6 @@ object DeltaKeyWatcher {
         val urlRx = Regex("""https?://[^\s\x00-\x1f\x7f"'<>\\{}\[\]|^`]+""")
         if (bytes.size >= 16) {
             val rawArr = bytes.toByteArray()
-            // Decode UTF-16LE (standard Android Parcel String16) and UTF-8 fallback
             for (charset in listOf(Charsets.UTF_16LE, Charsets.UTF_8)) {
                 val decoded = runCatching { String(rawArr, charset) }.getOrDefault("")
                 for (m in urlRx.findAll(decoded)) {
@@ -180,26 +185,26 @@ object DeltaKeyWatcher {
     }
 
     private fun readClipboardViaRoot(): String {
-        // CRITICAL on Android 10+ (API 29+):
-        //   1. IClipboard txn #2 is clearPrimaryClip(); txn #3 is getPrimaryClip()!
-        //   2. AppOps checks that calling UID matches callingPackage! Running as uid=0 with
-        //      "com.android.shell" fails with SecurityException. Run as uid=2000 (shell) or uid=1000 (system)!
         val sdk = android.os.Build.VERSION.SDK_INT
         val candidates = when {
             sdk >= 34 -> listOf(
                 "su 2000 -c \"service call clipboard 3 s16 com.android.shell s16 '' i32 0 i32 0\" 2>/dev/null",
-                "su 1000 -c \"service call clipboard 3 s16 android s16 '' i32 0 i32 0\" 2>/dev/null",
-                "cmd clipboard get-primary-clip 2>/dev/null"
+                "su shell -c \"service call clipboard 3 s16 com.android.shell s16 '' i32 0 i32 0\" 2>/dev/null",
+                "cmd clipboard get-primary-clip 2>/dev/null",
+                "service call clipboard 3 s16 com.android.shell s16 '' i32 0 i32 0 2>/dev/null"
             )
             sdk >= 31 -> listOf(
                 "su 2000 -c \"service call clipboard 3 s16 com.android.shell s16 '' i32 0\" 2>/dev/null",
-                "su 1000 -c \"service call clipboard 3 s16 android s16 '' i32 0\" 2>/dev/null",
-                "su 2000 -c \"service call clipboard 3 s16 com.android.shell i32 0\" 2>/dev/null"
+                "su shell -c \"service call clipboard 3 s16 com.android.shell s16 '' i32 0\" 2>/dev/null",
+                "service call clipboard 3 s16 com.android.shell s16 '' i32 0 2>/dev/null",
+                "service call clipboard 3 s16 com.android.shell i32 0 2>/dev/null"
             )
             sdk >= 29 -> listOf(
                 "su 2000 -c \"service call clipboard 3 s16 com.android.shell i32 0\" 2>/dev/null",
+                "su shell -c \"service call clipboard 3 s16 com.android.shell i32 0\" 2>/dev/null",
                 "su 1000 -c \"service call clipboard 3 s16 android i32 0\" 2>/dev/null",
-                "service call clipboard 3 s16 root i32 0 2>/dev/null"
+                "service call clipboard 3 s16 com.android.shell i32 0 2>/dev/null",
+                "service call clipboard 3 s16 android i32 0 2>/dev/null"
             )
             else -> listOf(
                 "su 2000 -c \"service call clipboard 2 s16 com.android.shell\" 2>/dev/null",
@@ -213,6 +218,20 @@ object DeltaKeyWatcher {
             if (!best.isNullOrBlank()) return best
         }
         return ""
+    }
+
+    /**
+     * Launches our invisible 1x1 ClipboardPeekActivity via root so Android 10+ grants temporary
+     * window focus (~60ms) and ClipboardManager.primaryClip returns the EXACT untruncated String.
+     */
+    private fun readClipboardViaPeekActivity(ctx: Context): String {
+        val latch = CountDownLatch(1)
+        peekResult = ""
+        peekLatch = latch
+        SuShell.exec("am start -n ${ctx.packageName}/.ClipboardPeekActivity --activity-no-animation >/dev/null 2>&1")
+        runCatching { latch.await(1_100L, TimeUnit.MILLISECONDS) }
+        peekLatch = null
+        return peekResult
     }
 
     private fun clearClipboardEverywhere(ctx: Context) {
@@ -250,7 +269,7 @@ object DeltaKeyWatcher {
         }
     }
 
-    fun readClipboard(ctx: Context): String {
+    fun readClipboard(ctx: Context, allowForegroundPeek: Boolean = false): String {
         ensureClipboardAccess(ctx)
         var result = ""
         val latch = CountDownLatch(1)
@@ -267,6 +286,9 @@ object DeltaKeyWatcher {
         latch.await(1200, TimeUnit.MILLISECONDS)
         if (result.isBlank()) {
             result = readClipboardViaRoot()
+        }
+        if (result.isBlank() && allowForegroundPeek) {
+            result = readClipboardViaPeekActivity(ctx)
         }
         return result
     }
@@ -299,11 +321,15 @@ object DeltaKeyWatcher {
         return focus.contains(pkg)
     }
 
-    private fun checkCaughtPortalUrl(ctx: Context, acceptAnyNonRobloxClip: Boolean = false): String {
+    private fun checkCaughtPortalUrl(
+        ctx: Context,
+        acceptAnyNonRobloxClip: Boolean = false,
+        allowForegroundPeek: Boolean = false
+    ): String {
         val live = detectedPortalUrl
         if (isDeltaPortalUrl(live)) return live
 
-        val clip = readClipboard(ctx)
+        val clip = readClipboard(ctx, allowForegroundPeek = allowForegroundPeek)
         if (isDeltaPortalUrl(clip) || (acceptAnyNonRobloxClip && isLikelyCapturedDeltaLink(clip))) {
             detectedPortalUrl = clip
             return clip
@@ -431,19 +457,17 @@ object DeltaKeyWatcher {
             PilotCore.log("[DELTA-KEY] Press Receive Key $slotLabel @ ($tx,$ty) [rx=$rx,ry=$ry]")
             pressScreen(tx, ty, holdMs = 150)
 
-            val waitEnd = System.currentTimeMillis() + 950L
-            while (System.currentTimeMillis() < waitEnd) {
-                val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
-                if (caught.isNotEmpty()) {
-                    SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                    lastSentUrl = ""
-                    notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
-                    return true
-                }
-                if (!sleepSafe(300L, gen)) return false
+            // Wait ~650ms for Delta to copy the link, then read clipboard WITH Android 10 foreground peek fallback!
+            if (!sleepSafe(650L, gen)) return false
+            val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
+            if (caught.isNotEmpty()) {
+                SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                lastSentUrl = ""
+                notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
+                return true
             }
         }
-        val clipDebug = readClipboard(appCtx).take(50)
+        val clipDebug = readClipboard(appCtx, allowForegroundPeek = true).take(70)
         PilotCore.log("[DELTA-KEY] Sweep finished on $slotLabel; clip='${clipDebug.ifBlank { "<empty>" }}'")
         return false
     }
@@ -491,9 +515,10 @@ object DeltaKeyWatcher {
             try {
                 ensureClipboardAccess(appCtx)
                 val savedUrl = Rejoiner.loadConfig(appCtx).deltaPlatoUrl.trim()
-                val clipUrl = readClipboard(appCtx).takeIf { isDeltaPortalUrl(it) }.orEmpty()
+                val clipUrl = readClipboard(appCtx, allowForegroundPeek = true).takeIf { isDeltaPortalUrl(it) }.orEmpty()
                 if (clipUrl.isNotEmpty()) {
-                    PilotCore.sendDeltaKeyWebhook(appCtx, clipUrl, "Clipboard")
+                    lastSentUrl = ""
+                    notifyDeltaLinkOnce(appCtx, clipUrl, "Clipboard")
                     return@Thread
                 }
 
@@ -630,16 +655,13 @@ object DeltaKeyWatcher {
                         val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 12, box.bottom - 12)
                         pressScreen(tx, ty, holdMs = 150)
 
-                        val waitEnd = System.currentTimeMillis() + 1_050L
-                        while (System.currentTimeMillis() < waitEnd) {
-                            val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
-                            if (caught.isNotEmpty()) {
-                                SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                                lastSentUrl = ""
-                                notifyDeltaLinkOnce(appCtx, caught, "${clone.username} [$slotLabel]")
-                                return@Thread
-                            }
-                            if (!sleepSafe(350L, gen)) return@Thread
+                        if (!sleepSafe(700L, gen)) return@Thread
+                        val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
+                        if (caught.isNotEmpty()) {
+                            SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                            lastSentUrl = ""
+                            notifyDeltaLinkOnce(appCtx, caught, "${clone.username} [$slotLabel]")
+                            return@Thread
                         }
                     }
                 }
@@ -707,7 +729,12 @@ object DeltaKeyWatcher {
             val clones = Rejoiner.discoverClones()
                 .sortedBy { it.pkg }
                 .filter { !it.paused && Rejoiner.hasLoggedInAccount(appCtx, it.pkg) }
-            val targetClone = clones.firstOrNull()
+            // Prefer an already-running logged-in clone (works even when Roblox 1 has no account logged in!)
+            val runningPkgs = SuShell.exec(
+                "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
+            ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            val targetClone = clones.firstOrNull { it.pkg in runningPkgs }
+                ?: clones.firstOrNull()
                 ?: return false to "No logged-in Roblox clone found on this device to activate Delta key."
 
             val (rawW, rawH) = PilotCore.getDisplaySize(appCtx)
