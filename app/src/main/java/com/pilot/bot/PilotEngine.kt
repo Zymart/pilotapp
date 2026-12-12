@@ -269,10 +269,17 @@ object AppUpdater {
                 date +%s > /data/data/com.pilot.bot/files/pilot_heartbeat.ts 2>/dev/null
                 cmd appops set com.pilot.bot SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
                 cmd appops set com.pilot.bot READ_CLIPBOARD allow >/dev/null 2>&1
-                # Immediately start PilotService (continues flow & adopts running clones in <1s)
+                # Immediately start PilotService (continues flow & brings running clones to front in <1s)
                 am start-foreground-service -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1
-                # Reopen Live Console UI cleanly behind/alongside any running Roblox clones
-                am start -n com.pilot.bot/.MainActivity --activity-no-animation >/dev/null 2>&1
+                # Only open MainActivity UI if no Roblox clones are currently running (never cover live Roblox clones!)
+                has_rbx=0
+                for f in /proc/[0-9]*/cmdline; do
+                  p=${'$'}(tr '\0' '\n' < "${'$'}f" 2>/dev/null | head -n 1)
+                  case "${'$'}p" in com.roblox.clien*) has_rbx=1; break;; esac
+                done
+                if [ "${'$'}has_rbx" -eq 0 ]; then
+                  am start -n com.pilot.bot/.MainActivity --activity-no-animation >/dev/null 2>&1
+                fi
                 echo "[UPD] Fast resume done at ${'$'}(date)"
             """.trimIndent()
             val localSh = File(c.cacheDir, "pilot_do_install.sh")
@@ -337,7 +344,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.5.8"
+    const val APP_VERSION = "v1.5.9"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -1472,30 +1479,36 @@ object PilotCore {
     }
 
     /**
-     * Un-minimizes an App Cloner floating Roblox clone if Chrome/Home turned it into an icon,
-     * WITHOUT restarting it or sending ACTION_MAIN (which would kick it to Roblox Home).
-     * Returns true if the clone's live Activity window is visible on screen afterwards.
+     * Ensures an App Cloner floating Roblox clone is BOTH un-minimized AND visibly IN FRONT OF
+     * `Tae ni Tmaryz` / Chrome / Launcher — WITHOUT restarting it or sending ACTION_MAIN!
+     * Returns true if the clone's live Activity window is unobstructed on screen afterwards.
      */
     fun restoreMinimizedCloneIfNeeded(pkg: String): Boolean {
         if (SuShell.exec("pidof $pkg 2>/dev/null").isBlank()) return false
-        if (findLiveActivityWindowBounds(pkg) != null) return true
+        val curBox = findLiveActivityWindowBounds(pkg)
+        if (curBox != null && isPackageUnobstructedOnScreen(pkg, curBox)) return true
 
         killBrowsers()
-        // 1. Tap the minimized App Cloner floating icon (triggers FloatingWindowManager.onRestore())
-        val iconCenter = findMinimizedIconCenter(pkg)
-        if (iconCenter != null) {
-            log("[RESTORE] Un-minimizing ${pkg.removePrefix("com.roblox.")} icon @ (${iconCenter.first},${iconCenter.second})")
-            SuShell.exec("input tap ${iconCenter.first} ${iconCenter.second}")
-            runCatching { Thread.sleep(650L) }
-            if (findLiveActivityWindowBounds(pkg) != null) return true
+        // 1. If minimized into a floating icon, tap the icon (triggers FloatingWindowManager.onRestore())
+        if (curBox == null) {
+            val iconCenter = findMinimizedIconCenter(pkg)
+            if (iconCenter != null) {
+                log("[RESTORE] Un-minimizing ${pkg.removePrefix("com.roblox.")} icon @ (${iconCenter.first},${iconCenter.second})")
+                SuShell.exec("input tap ${iconCenter.first} ${iconCenter.second}")
+                runCatching { Thread.sleep(650L) }
+                val afterIcon = findLiveActivityWindowBounds(pkg)
+                if (afterIcon != null && isPackageUnobstructedOnScreen(pkg, afterIcon)) return true
+            }
         }
 
-        // 2. Reorder existing Activity task to front without ACTION_MAIN reset
+        // 2. Bring existing Activity task cleanly in front of MainActivity (without ACTION_MAIN reset!)
         val topAct = findTopActivityForPackage(pkg)
         if (!topAct.isNullOrBlank()) {
+            log("[RESTORE] Bringing ${pkg.removePrefix("com.roblox.")} in front of console ($topAct)")
             SuShell.exec("am start -n '$topAct' --activity-reorder-to-front --activity-single-top >/dev/null 2>&1")
             runCatching { Thread.sleep(650L) }
-            if (findLiveActivityWindowBounds(pkg) != null) return true
+            val afterFront = findLiveActivityWindowBounds(pkg)
+            if (afterFront != null && isPackageUnobstructedOnScreen(pkg, afterFront)) return true
         }
         return findLiveActivityWindowBounds(pkg) != null
     }
@@ -1507,7 +1520,8 @@ object PilotCore {
         ).lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
         var restored = 0
         for (pkg in runningPkgs) {
-            if (findLiveActivityWindowBounds(pkg) == null) {
+            val box = findLiveActivityWindowBounds(pkg)
+            if (box == null || !isPackageUnobstructedOnScreen(pkg, box)) {
                 if (restoreMinimizedCloneIfNeeded(pkg)) restored++
             }
         }

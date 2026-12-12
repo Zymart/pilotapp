@@ -1962,6 +1962,10 @@ object Rejoiner {
             }
 
             PilotCore.log("[REJOINER] Preserved $keptCount running clone(s) -> launching ${missing.size} closed clone(s) ($reason)")
+            if (keptCount > 0) {
+                // Bring already-running clones visibly in front of Tae ni Tmaryz if they were hidden behind it
+                PilotCore.restoreAllMinimizedClones()
+            }
             if (missing.isNotEmpty()) {
                 purgeFreeformStacksAndTasks(missing.map { it.pkg })
                 missing.forEach { slot ->
