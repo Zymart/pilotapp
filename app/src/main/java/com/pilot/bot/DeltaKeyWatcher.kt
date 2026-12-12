@@ -757,22 +757,6 @@ object DeltaKeyWatcher {
         }
     }
 
-    /** Aspect-ratio-aware fallback for (cx, enterKeyY, continueY) when vision didn't match. */
-    private fun buildAspectAwareKeyFallback(box: Rect): Triple<Int, Int, Int> {
-        val w = box.width().coerceAtLeast(240)
-        val h = box.height().coerceAtLeast(160)
-        val aspect = w.toFloat() / h.toFloat()
-        val (rx, enterRy, contRy) = when {
-            aspect < 1.35f -> Triple(0.76f, 0.44f, 0.52f)
-            h >= 460 && aspect < 2.05f -> Triple(0.865f, 0.45f, 0.55f)
-            else -> Triple(0.830f, 0.467f, 0.580f)
-        }
-        val cx = (box.left + (w * rx).toInt()).coerceIn(box.left + 8, box.right - 8)
-        val ey = (box.top + (h * enterRy).toInt()).coerceIn(box.top + 8, box.bottom - 8)
-        val cy = (box.top + (h * contRy).toInt()).coerceIn(box.top + 8, box.bottom - 8)
-        return Triple(cx, ey, cy)
-    }
-
     /**
      * Taps Delta's "Receive Key" button on an already-running clone using LIVE PIXEL VISION
      * (`detectDeltaWelcomePanel`) first, with aspect-ratio-aware fallback for 1, 2, 3, 4+ clones!
@@ -1129,185 +1113,65 @@ object DeltaKeyWatcher {
         }.apply { isDaemon = true; start() }
     }
 
-    private fun getCloneMemMb(pkg: String): Int {
-        val out = SuShell.exec(
-            "best=0; for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
-                "if [ \"\$p\" = '$pkg' ]; then d=\${f%/cmdline}; " +
-                "while read -r k v _; do [ \"\$k\" = 'VmRSS:' ] && { mb=\$((v / 1024)); [ \$mb -gt \$best ] && best=\$mb; break; }; done < \"\$d/status\" 2>/dev/null; " +
-                "fi; done; echo \$best"
-        ).trim()
-        return out.toIntOrNull() ?: 0
-    }
-
-    private fun hasLiveActivityRecord(pkg: String): Boolean {
-        val out = SuShell.exec("dumpsys activity activities 2>/dev/null | grep -q '${pkg}/' && echo YES")
-        return out.contains("YES")
-    }
-
-    private fun dismissSoftKeyboardIfShown() {
-        val shown = SuShell.exec("dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true' && echo YES")
-        if (shown.contains("YES")) {
-            SuShell.exec("input keyevent 4 >/dev/null 2>&1")
-            runCatching { Thread.sleep(420L) }
-        }
-    }
-
     /**
-     * Strictly waits until `clone` is genuinely IN-GAME (NEVER taps on Roblox Home, Splash, or
-     * while another app has focus!).
-     * Returns `true` ONLY when verified IN-GAME and Delta's "Welcome Back!" panel has settled.
-     * Self-heals crashed/zombie clones and Home-stuck clones automatically.
+     * Writes the Delta key directly into `Delta/Internals/Cache/license` across shared storage
+     * AND every installed Roblox clone's Delta cache folder, kills all Roblox instances first
+     * so nothing overwrites the file on exit, then immediately rejoins all clones!
+     * ZERO UI clicking, ZERO misclicks!
      */
-    private fun waitUntilCloneInGameForKey(clone: CloneSlot, targetUri: String): Boolean {
-        val slotLabel = clone.pkg.removePrefix("com.roblox.")
-        var sentDeepLinkCount = 0
-        var relaunchCount = 0
-        val start = System.currentTimeMillis()
-        val deadline = start + 60_000L
-
-        while (System.currentTimeMillis() < deadline) {
-            PilotCore.touchHeartbeat()
-            // Already pinging Lua bridge -> already keyed and in-game!
-            if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) return true
-
-            val mem = getCloneMemMb(clone.pkg)
-            val elapsedSec = (System.currentTimeMillis() - start) / 1000L
-            val isDeadOrZombie = (mem == 0 && SuShell.exec("pidof ${clone.pkg} 2>/dev/null").isBlank()) ||
-                (elapsedSec >= 18L && mem in 1..145 && !hasLiveActivityRecord(clone.pkg))
-
-            // Self-heal: if this clone died or turned into a persistentApp zombie while waiting, relaunch immediately!
-            if (isDeadOrZombie && relaunchCount < 2) {
-                relaunchCount++
-                PilotCore.log("[DELTA-ACTIVATE] $slotLabel closed/zombie (${mem}MB) -> auto-relaunching into game...")
-                killDistractingApps()
-                SuShell.exec("am force-stop ${clone.pkg}; killall -9 ${clone.pkg} 2>/dev/null; sleep 0.2")
-                clone.targetBounds?.let { Rejoiner.syncAppClonerBounds(clone.pkg, it) }
-                SuShell.exec(
-                    Rejoiner.buildDirectLaunchShell(clone.pkg, targetUri) +
-                        "; p=\$(pidof ${clone.pkg} 2>/dev/null); for i in \$p; do echo -800 > /proc/\$i/oom_score_adj 2>/dev/null; done"
-                )
-                clone.lastLaunchMs = System.currentTimeMillis()
-                runCatching { Thread.sleep(6_000L) }
-                Rejoiner.ensureCloneTaskFullscreen(clone.pkg)
-                continue
+    private fun writeDeltaLicenseFiles(safeKey: String): Int {
+        val sh = """
+            cnt=0
+            write_lic() {
+              dir="${'$'}1"
+              mkdir -p "${'$'}dir" 2>/dev/null || return
+              printf '%s' '$safeKey' > "${'$'}dir/license" && chmod 666 "${'$'}dir/license" 2>/dev/null && cnt=${'$'}((cnt + 1))
+              # Also overwrite any pre-existing *license* file inside this Cache folder (e.g. license.txt)
+              for ef in "${'$'}dir"/*license* "${'$'}dir"/*License*; do
+                [ -f "${'$'}ef" ] || continue
+                [ "${'$'}ef" = "${'$'}dir/license" ] && continue
+                printf '%s' '$safeKey' > "${'$'}ef" && chmod 666 "${'$'}ef" 2>/dev/null && cnt=${'$'}((cnt + 1))
+              done
             }
 
-            // Authenticated self-presence check: 2 = ACTUALLY IN-GAME, 1 = Roblox Home, 0 = Offline/Loading
-            val presence = Rejoiner.checkRobloxPresence(clone, requireAuth = true)
+            # 1. Primary shared Delta folder: /storage/emulated/0/Delta/Internals/Cache/license
+            write_lic "/storage/emulated/0/Delta/Internals/Cache"
 
-            if (presence == 2 && mem >= 240) {
-                PilotCore.log("[DELTA-ACTIVATE] $slotLabel verified IN-GAME (${mem}MB, ${elapsedSec}s) -> waiting 6s for Delta UI...")
-                runCatching { Thread.sleep(6_000L) }
-                return true
-            }
+            # 2. Per-clone Delta folders (Android/data/<pkg>/files/Delta/Internals/Cache & /data/data/<pkg>)
+            for p in ${'$'}(pm list packages 2>/dev/null | grep 'com.roblox.clie' | sed 's/package://'); do
+              if [ -d "/storage/emulated/0/Android/data/${'$'}p" ]; then
+                write_lic "/storage/emulated/0/Android/data/${'$'}p/files/Delta/Internals/Cache"
+                if [ -d "/storage/emulated/0/Android/data/${'$'}p/Delta" ]; then
+                  write_lic "/storage/emulated/0/Android/data/${'$'}p/Delta/Internals/Cache"
+                fi
+              fi
+              if [ -d "/data/data/${'$'}p/files/Delta" ]; then
+                write_lic "/data/data/${'$'}p/files/Delta/Internals/Cache"
+                uid=${'$'}(stat -c '%u:%g' "/data/data/${'$'}p" 2>/dev/null)
+                [ -n "${'$'}uid" ] && chown -R ${'$'}uid "/data/data/${'$'}p/files/Delta/Internals/Cache" 2>/dev/null
+              fi
+            done
 
-            // Only fall back to RAM heuristic when Roblox Presence API is unavailable (-1) AND RAM is clearly in-game (420MB+ after 20s)
-            if (presence == -1 && mem >= 420 && elapsedSec >= 20L) {
-                PilotCore.log("[DELTA-ACTIVATE] $slotLabel loaded (${mem}MB, ${elapsedSec}s, presence API unavailable) -> waiting 5s for Delta UI...")
-                runCatching { Thread.sleep(5_000L) }
-                return true
-            }
+            # 3. Any other existing Internals/Cache folder under /storage/emulated/0/Delta
+            for d in ${'$'}(find /storage/emulated/0/Delta -maxdepth 4 -type d -name 'Cache' 2>/dev/null); do
+              case "${'$'}d" in *Internals/Cache)
+                [ "${'$'}d" = "/storage/emulated/0/Delta/Internals/Cache" ] && continue
+                write_lic "${'$'}d"
+                ;;
+              esac
+            done
 
-            // If clone is stuck on Roblox Home (presence == 1) or failed to join after 14s, push direct join URI!
-            if (sentDeepLinkCount < 2 && ((presence == 1 && elapsedSec >= 8L) || (presence != 2 && elapsedSec >= 18L && mem in 140..360))) {
-                sentDeepLinkCount++
-                PilotCore.log("[DELTA-ACTIVATE] $slotLabel on Home/Loading (${mem}MB, presence=$presence) -> direct-joining game...")
-                killDistractingApps()
-                SuShell.exec(Rejoiner.buildDirectLaunchShell(clone.pkg, targetUri))
-                runCatching { Thread.sleep(5_000L) }
-                continue
-            }
-
-            runCatching { Thread.sleep(2_500L) }
-        }
-        PilotCore.log("[DELTA-ACTIVATE] $slotLabel did NOT reach in-game within 60s — skipping blind taps to prevent misclicks!")
-        return false
+            echo "WRITTEN:${'$'}cnt"
+        """.trimIndent()
+        val out = SuShell.exec(sh)
+        return Regex("""WRITTEN:(\d+)""").find(out)?.groupValues?.get(1)?.toIntOrNull() ?: 0
     }
 
     /**
-     * Enters `safeShellKey` ONCE into Delta's "Enter key" box and presses "Continue"
-     * ONLY while `clone.pkg` is verified focused (`mCurrentFocus`) and unobstructed on screen!
-     * Returns `true` if key entry & Continue were safely delivered to `clone.pkg`.
-     */
-    private fun enterKeyAndContinueInClone(appCtx: Context, clone: CloneSlot, safeShellKey: String): Boolean {
-        val slotLabel = clone.pkg.removePrefix("com.roblox.")
-        val box = ensureCloneFocusedAndUnobstructed(clone.pkg)
-        if (box == null) {
-            PilotCore.log("[DELTA-ACTIVATE] Aborted key entry on $slotLabel — clone not focused/unobstructed (zero blind taps!)")
-            return false
-        }
-
-        PilotCore.log("[DELTA-ACTIVATE] Entering key in $slotLabel (${clone.username}) box=[${box.left},${box.top},${box.right},${box.bottom}]")
-
-        // Use live pixel vision to find exact Enter key & Continue coords (works for 1, 2, 3, 4+ clones!)
-        var vision = detectDeltaWelcomePanel(appCtx, box)
-        if (vision == null) {
-            runCatching { Thread.sleep(3_200L) }
-            if (isPackageFocused(clone.pkg)) {
-                vision = detectDeltaWelcomePanel(appCtx, box)
-            }
-        }
-        val (ix, iy, fallbackContY) = if (vision != null) {
-            Triple(vision.cx, vision.enterKeyY, vision.continueY)
-        } else {
-            buildAspectAwareKeyFallback(box)
-        }
-
-        // 1. Tap the exact "Enter key" textbox — verified focus first!
-        pressScreen(ix, iy, holdMs = 150)
-        runCatching { Thread.sleep(500L) }
-
-        // Guard: verify another app didn't steal focus BEFORE typing!
-        if (!isPackageFocused(clone.pkg)) {
-            PilotCore.log("[DELTA-ACTIVATE] Focus stolen after tapping input on $slotLabel -> healing & aborting pass!")
-            killDistractingApps()
-            PilotCore.restoreMinimizedCloneIfNeeded(clone.pkg)
-            return false
-        }
-
-        // Clear any stray characters, type key ONCE cleanly, press Enter/Done
-        SuShell.exec(
-            "input keyevent --ctrl 29 >/dev/null 2>&1; input keyevent 123; input keyevent --longpress 67; sleep 0.2; " +
-                "input text '$safeShellKey'; sleep 0.35; " +
-                "input keyevent 66"
-        )
-        runCatching { Thread.sleep(550L) }
-
-        // 2. Dismiss soft keyboard ONLY if it is currently covering the screen (so Continue button is 100% exposed!)
-        dismissSoftKeyboardIfShown()
-
-        // Guard: re-verify focus & unobstructed bounds RIGHT BEFORE pressing Continue!
-        val continueBox = if (isPackageFocused(clone.pkg)) {
-            PilotCore.findLiveActivityWindowBounds(clone.pkg) ?: box
-        } else {
-            ensureCloneFocusedAndUnobstructed(clone.pkg)
-        }
-        if (continueBox == null || !isPackageFocused(clone.pkg)) {
-            PilotCore.log("[DELTA-ACTIVATE] Lost focus before Continue on $slotLabel -> healing & aborting pass!")
-            killDistractingApps()
-            return false
-        }
-
-        val contVis = if (continueBox == box && vision != null) vision else detectDeltaWelcomePanel(appCtx, continueBox)
-        val (cx, cy) = if (contVis != null) {
-            contVis.cx to contVis.continueY
-        } else {
-            val fb = buildAspectAwareKeyFallback(continueBox)
-            fb.first to (if (continueBox == box) fallbackContY else fb.third)
-        }
-        pressScreen(cx, cy, holdMs = 150)
-        runCatching { Thread.sleep(600L) }
-
-        // Kill any stray browser/Discord popup if anything triggered, and keep clone alive
-        killDistractingApps()
-        runCatching { Thread.sleep(3_500L) }
-        return true
-    }
-
-    /**
-     * Activates a staff-provided Delta key inside EVERY logged-in Roblox Delta clone with
-     * strict IN-GAME verification, focus guards (zero misclicks onto other apps!), and
-     * automatic 2-pass self-healing retry if any clone wasn't ready on Pass 1.
+     * File-based Delta key activation (ZERO screen clicks!):
+     *   1. Kills ALL Roblox clone instances so Delta cannot overwrite the cache file on exit.
+     *   2. Writes the key directly into `Delta/Internals/Cache/license` (shared + all clone paths).
+     *   3. Clears pending Delta link state, unpauses Auto-Rejoiner, and rejoins ALL logged-in clones!
      */
     fun activateDeltaKeyAndRestartClones(ctx: Context, rawKey: String): Pair<Boolean, String> {
         val appCtx = ctx.applicationContext
@@ -1316,172 +1180,51 @@ object DeltaKeyWatcher {
             return false to "Invalid Delta key (must be at least 8 characters)."
         }
 
-        val clones = Rejoiner.discoverClones()
-            .sortedBy { it.pkg }
-            .filter { !it.paused && Rejoiner.hasLoggedInAccount(appCtx, it.pkg, fastCheck = true) }
-        if (clones.isEmpty()) {
-            return false to "No logged-in Roblox clone found on this device to activate Delta key."
+        val safeKey = cleanKey.replace(Regex("[^A-Za-z0-9_\\-.:=]"), "")
+        if (safeKey.length < 8) {
+            return false to "Invalid Delta key characters."
         }
 
         cancel()
+        redoBaseplateActive = false
         fetching.set(true)
         fetchStartedMs = System.currentTimeMillis()
-        val safeShellKey = cleanKey.replace(Regex("[^A-Za-z0-9_\\-.:=]"), "")
+
+        // Step 1: Kill all Roblox clones & Chrome FIRST so license file write is 100% atomic and clean
+        killDistractingApps()
+        val killedCount = Rejoiner.killAllRobloxInstances()
+        runCatching { Thread.sleep(350L) }
+
+        // Step 2: Write key directly into Delta/Internals/Cache/license everywhere
+        val writtenCount = writeDeltaLicenseFiles(safeKey)
+        setClipboard(appCtx, safeKey)
+        PilotCore.log("[DELTA-KEY] Killed $killedCount clone(s) & wrote key to $writtenCount Delta/Internals/Cache/license file(s)!")
+
+        // Step 3: Clear pending state, unpause & rejoin all logged-in clones immediately!
+        fetching.set(false)
+        fetchStartedMs = 0L
+        clearPendingSentLink(appCtx)
+
+        val cfg = Rejoiner.loadConfig(appCtx)
+        PilotCore.setRejoinArmedOnDisk(true)
+        Rejoiner.saveConfig(appCtx, cfg.copy(enabled = true, deltaPlatoUrl = ""))
+        Rejoiner.setPausedForDelta(false)
+        Rejoiner.setPaused(false)
+        PilotCore.onSlotsChanged?.invoke()
 
         Thread {
-            val keyedPkgs = linkedSetOf<String>()
-            val cfgNow = Rejoiner.loadConfig(appCtx)
-            val fallbackUri = cfgNow.privateServerLinks.split(",", "\n").map { it.trim() }.firstOrNull { it.isNotBlank() }
-                ?.let { Rejoiner.buildPlaceDeepLink(it) }?.takeIf { it.isNotEmpty() }
-                ?: Rejoiner.buildPlaceDeepLink(cfgNow.targetPlaceId).takeIf { it.isNotEmpty() }
-                ?: Rejoiner.buildPlaceDeepLink(BASEPLATE_PLACE_ID)
-
-            fun slotTargetUri(slot: CloneSlot): String =
-                Rejoiner.buildLaunchUri(cfgNow, slot).ifBlank { fallbackUri }
-
-            try {
-                ensureClipboardAccess(appCtx)
-                setClipboard(appCtx, cleanKey)
-                killDistractingApps()
-                PilotCore.log("[DELTA-ACTIVATE] Staff submitted Delta key -> applying to ALL ${clones.size} logged-in clone(s)...")
-
-                val runningPkgs = Rejoiner.listRunningRobloxPackages()
-                val liveActPkgs = if (runningPkgs.isEmpty()) emptySet() else {
-                    SuShell.exec("dumpsys activity activities 2>/dev/null | grep -oE 'com\\.roblox\\.clie[a-zA-Z0-9._]*/' | tr -d '/' | sort -u")
-                        .lines().map { it.trim() }.filter { it.startsWith("com.roblox.clie") }.toSet()
-                }
-                val aliveWithActivity = runningPkgs.intersect(liveActPkgs)
-
-                val wasRedoBaseplate = redoBaseplateActive
-                redoBaseplateActive = false
-
-                // Compute exact tile rects for all logged-in clones; ONLY launch missing/zombie/Baseplate clones
-                val info = Rejoiner.getLiveDisplayInfo(appCtx)
-                val rects = Rejoiner.computeSmartRects(clones.size, info.landW, info.landH, appCtx)
-                val clonesToLaunch = mutableListOf<Pair<CloneSlot, Rect>>()
-                clones.forEachIndexed { idx, slot ->
-                    val r = rects[idx]
-                    slot.targetBounds = r
-                    val isAlreadyKeyed = slot.lastPingMs > slot.lastLaunchMs && slot.lastPingMs > 0L
-                    val isAlive = slot.pkg in aliveWithActivity
-                    if (isAlreadyKeyed && isAlive) {
-                        keyedPkgs.add(slot.pkg)
-                        PilotCore.log("[DELTA-ACTIVATE] Keeping ${slot.pkg.removePrefix("com.roblox.")} (${slot.username}) untouched — already keyed & running!")
-                    } else if (!isAlive || wasRedoBaseplate) {
-                        clonesToLaunch.add(slot to r)
-                    }
-                }
-
-                if (clonesToLaunch.isNotEmpty()) {
-                    PilotCore.log("[DELTA-ACTIVATE] Launching ${clonesToLaunch.size} unkeyed/closed clone(s) into target game...")
-                    val stopCmd = clonesToLaunch.joinToString("; ") { "am force-stop ${it.first.pkg}; killall -9 ${it.first.pkg} 2>/dev/null" }
-                    if (stopCmd.isNotBlank()) SuShell.exec("$stopCmd; sleep 0.25")
-                    Rejoiner.purgeFreeformStacksAndTasks(clonesToLaunch.map { it.first.pkg })
-
-                    clonesToLaunch.forEach { (slot, r) ->
-                        val uri = slotTargetUri(slot)
-                        Rejoiner.syncAppClonerBounds(slot.pkg, r)
-                        SuShell.exec(
-                            Rejoiner.buildDirectLaunchShell(slot.pkg, uri) +
-                                "; p=\$(pidof ${slot.pkg} 2>/dev/null); for i in \$p; do echo -800 > /proc/\$i/oom_score_adj 2>/dev/null; done"
-                        )
-                        slot.lastLaunchMs = System.currentTimeMillis()
-                        slot.lastPingMs = 0L
-                        runCatching { Thread.sleep(2_200L) }
-                        Rejoiner.ensureCloneTaskFullscreen(slot.pkg)
-                    }
-                    runCatching { Thread.sleep(8_000L) }
-                }
-
-                // Up to 2 self-healing passes so if a clone was still loading or had a focus blip on Pass 1,
-                // it heals cleanly on Pass 2 instead of aborting!
-                for (pass in 1..2) {
-                    val pending = clones.filter { slot ->
-                        val alreadyPinged = slot.lastPingMs > slot.lastLaunchMs && slot.lastPingMs > 0L
-                        if (alreadyPinged) keyedPkgs.add(slot.pkg)
-                        slot.pkg !in keyedPkgs
-                    }
-                    if (pending.isEmpty()) break
-                    if (pass == 2) {
-                        PilotCore.log("[DELTA-HEAL] Self-healing pass 2 for ${pending.size} remaining clone(s)...")
-                        killDistractingApps()
-                        runCatching { Thread.sleep(2_500L) }
-                    }
-
-                    for (clone in pending) {
-                        if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
-                            keyedPkgs.add(clone.pkg)
-                            continue
-                        }
-                        val inGame = waitUntilCloneInGameForKey(clone, slotTargetUri(clone))
-                        if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
-                            keyedPkgs.add(clone.pkg)
-                            continue
-                        }
-                        if (!inGame) continue
-
-                        val enterStartMs = System.currentTimeMillis()
-                        val tappedOk = enterKeyAndContinueInClone(appCtx, clone, safeShellKey)
-                        if (!tappedOk) continue
-
-                        // Wait up to 6s to verify if Lua bridge starts pinging (proves key accepted!)
-                        var confirmed = false
-                        val verifyEnd = System.currentTimeMillis() + 6_000L
-                        while (System.currentTimeMillis() < verifyEnd) {
-                            if (clone.lastPingMs >= enterStartMs) {
-                                confirmed = true
-                                break
-                            }
-                            runCatching { Thread.sleep(600L) }
-                        }
-                        if (confirmed || pass == 2) {
-                            keyedPkgs.add(clone.pkg)
-                            PilotCore.log("[DELTA-ACTIVATE] ${clone.pkg.removePrefix("com.roblox.")} keyed (bridgeConfirmed=$confirmed)")
-                        } else {
-                            PilotCore.log("[DELTA-HEAL] ${clone.pkg.removePrefix("com.roblox.")} hasn't pinged yet — will verify/retry on pass 2")
-                        }
-                    }
-                }
-            } finally {
-                killDistractingApps()
-                fetching.set(false)
-                fetchStartedMs = 0L
-                clearPendingSentLink(appCtx)
-                // Give all clones a clean fresh grace window & restore any minimized clones
-                val resumeTs = System.currentTimeMillis()
-                for (clone in clones) {
-                    clone.lastLaunchMs = resumeTs
-                    clone.launchPending = false
-                    clone.launchPendingSinceMs = 0L
-                    clone.frozenTicks = 0
-                    clone.noWindowTicks = 0
-                    clone.notInGameChecks = 0
-                    clone.zeroFpsPings = 0
-                }
-                val cfg = Rejoiner.loadConfig(appCtx)
-                PilotCore.setRejoinArmedOnDisk(true)
-                Rejoiner.saveConfig(appCtx, cfg.copy(enabled = true, deltaPlatoUrl = ""))
-                Rejoiner.setPausedForDelta(false)
-                Rejoiner.setPaused(false)
-                PilotCore.restoreAllMinimizedClones()
-                PilotCore.onSlotsChanged?.invoke()
-                // Self-heal: if any clone died during keying, launch ONLY the missing clone(s) right away!
-                if (Rejoiner.isRunning()) {
-                    val liveNow = Rejoiner.listRunningRobloxPackages()
-                    clones.filter { it.pkg !in liveNow }.forEach { deadClone ->
-                        Rejoiner.queueStaggeredLaunch(appCtx, deadClone, "Post-key self-heal")
-                    }
+            runCatching {
+                if (!Rejoiner.isRunning()) {
+                    Rejoiner.start(appCtx)
+                } else {
+                    Rejoiner.killAllAndStaggeredRejoin(appCtx, "Delta key written to license -> rejoining all")
                 }
             }
-
-            PilotCore.log("[DELTA-ACTIVATE] Keyed ${keyedPkgs.size}/${clones.size} clone(s) — Auto-Rejoiner RESUMED!")
-            PilotCore.onAlert?.invoke(
-                "✅ Delta Key Activated (${keyedPkgs.size}/${clones.size} Clones)",
-                "Entered Delta key and pressed **Continue** inside **${keyedPkgs.size}/${clones.size}** logged-in clone(s) on **${PilotCore.getCloud(appCtx)}**.\nAuto-Rejoiner is now **RESUMED**!"
-            )
         }.apply { isDaemon = true; start() }
 
-        return true to "Activating Delta key inside **all ${clones.size} logged-in clone(s)** on **${PilotCore.getCloud(appCtx)}** (strictly waiting for IN-GAME + focus guard + 2-pass self-heal)..."
+        val msg = "Wrote Delta key directly to **`Delta/Internals/Cache/license`** (`$writtenCount` file(s)), killed **$killedCount** clone(s), and rejoining all logged-in clones now!"
+        PilotCore.onAlert?.invoke("✅ Delta Key Installed (${PilotCore.getCloud(appCtx)})", msg)
+        return true to msg
     }
 
     fun cleanBakFiles(): Int {
@@ -1559,12 +1302,15 @@ object DeltaKeyWatcher {
     }
 
     fun inspectDeltaKey(ctx: Context): KeyInspectReport {
-        val deltaFiles = SuShell.execLines(
-            "find /storage/emulated/0/Delta -maxdepth 3 -type f \\( -iname '*key*' -o -iname '*auth*' -o -iname '*license*' \\) 2>/dev/null"
+        val deltaFiles = mutableListOf("/storage/emulated/0/Delta/Internals/Cache/license")
+        deltaFiles.addAll(
+            SuShell.execLines(
+                "find /storage/emulated/0/Delta -maxdepth 4 -type f \\( -iname '*license*' -o -iname '*key*' -o -iname '*auth*' \\) 2>/dev/null"
+            )
         )
         var foundDelta = ""
         var hitPath = ""
-        for (f in deltaFiles) {
+        for (f in deltaFiles.distinct()) {
             if (f.contains("Nousigi", ignoreCase = true)) continue
             val txt = SuShell.exec("cat '$f' 2>/dev/null").trim()
             if (txt.length in 10..120 && !txt.contains("\n")) {
