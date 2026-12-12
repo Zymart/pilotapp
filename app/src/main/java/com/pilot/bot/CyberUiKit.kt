@@ -12,7 +12,6 @@ import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
-import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -28,12 +27,15 @@ class NeonFlowClock {
     private var startUptimeMs = 0L
 
     @Volatile
+    var safeRenderMode: Boolean = false
+
+    @Volatile
     var phase: Float = 0f
         private set
 
     private val frameRunnable = object : Runnable {
         override fun run() {
-            if (!running) return
+            if (!running || safeRenderMode) return
             val elapsed = (SystemClock.uptimeMillis() - startUptimeMs) % 7000L
             phase = elapsed.toFloat() / 7000f
             val count = tickCallbacks.size
@@ -42,14 +44,14 @@ class NeonFlowClock {
                     runCatching { tickCallbacks[i]() }
                 }
             }
-            if (running) {
-                handler.postDelayed(this, 50L) // 20 FPS cap
+            if (running && !safeRenderMode) {
+                handler.postDelayed(this, 66L) // 15 FPS cap (smooth & light on Android 10 GPUs)
             }
         }
     }
 
     fun register(onTick: () -> Unit) {
-        tickCallbacks.add(onTick)
+        if (!safeRenderMode) tickCallbacks.add(onTick)
     }
 
     fun clear() {
@@ -58,7 +60,7 @@ class NeonFlowClock {
     }
 
     fun start() {
-        if (running) return
+        if (running || safeRenderMode) return
         running = true
         if (startUptimeMs == 0L) {
             startUptimeMs = SystemClock.uptimeMillis()
@@ -102,7 +104,7 @@ class AuroraRootLayout(context: Context, private val clock: NeonFlowClock) : Fra
 
     init {
         setWillNotDraw(false)
-        clock.register { if (isAttachedToWindow && !blackoutMode) invalidate() }
+        // Drawn on demand only (never invalidates the full-screen FrameLayout every 66ms)
     }
 
     private fun ensureShaders(w: Float) {
@@ -118,10 +120,10 @@ class AuroraRootLayout(context: Context, private val clock: NeonFlowClock) : Fra
         runCatching {
             val w = width.toFloat()
             val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
+            if (w <= 12f || h <= 12f) return
 
             canvas.drawColor(if (blackoutMode) blackoutColor else bgColor)
-            if (blackoutMode) return
+            if (blackoutMode || clock.safeRenderMode) return
 
             if (orb1Shader == null || lastW != width || lastH != height) {
                 lastW = width
@@ -129,11 +131,9 @@ class AuroraRootLayout(context: Context, private val clock: NeonFlowClock) : Fra
                 ensureShaders(w)
             }
 
-            val angle = clock.phase * 2f * PI.toFloat()
-
-            drawCachedOrb(canvas, orb1Shader, orbR1, w * (0.20f + 0.16f * cos(angle)), h * (0.12f + 0.06f * sin(angle)))
-            drawCachedOrb(canvas, orb2Shader, orbR2, w * (0.82f + 0.12f * sin(angle)), h * (0.34f + 0.08f * cos(angle)))
-            drawCachedOrb(canvas, orb3Shader, orbR3, w * (0.48f + 0.18f * cos(angle + 2.1f)), h * (0.86f + 0.06f * sin(angle)))
+            drawCachedOrb(canvas, orb1Shader, orbR1, w * 0.22f, h * 0.14f)
+            drawCachedOrb(canvas, orb2Shader, orbR2, w * 0.84f, h * 0.36f)
+            drawCachedOrb(canvas, orb3Shader, orbR3, w * 0.48f, h * 0.86f)
         }
     }
 
@@ -186,7 +186,7 @@ class AnimatedNeonCardDrawable(
     private var lastH = -1
 
     init {
-        if (animateFlow) {
+        if (animateFlow && !clock.safeRenderMode) {
             clock.register { invalidateSelf() }
         }
     }
@@ -194,10 +194,20 @@ class AnimatedNeonCardDrawable(
     override fun draw(canvas: Canvas) {
         runCatching {
             val b = bounds
-            if (b.width() <= 0 || b.height() <= 0) return
+            if (b.width() <= 12 || b.height() <= 12) return
 
-            val inset = if (withGlow) strokeWidthPx * 1.4f else strokeWidthPx
+            val inset = if (withGlow && !clock.safeRenderMode) strokeWidthPx * 1.4f else strokeWidthPx
             rect.set(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
+            if (rect.width() <= 4f || rect.height() <= 4f) return
+
+            canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, fillPaint)
+
+            if (clock.safeRenderMode) {
+                borderPaint.shader = null
+                borderPaint.color = sweepColors.firstOrNull() ?: Color.CYAN
+                canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, borderPaint)
+                return
+            }
 
             if (sweepShader == null || lastW != b.width() || lastH != b.height()) {
                 lastW = b.width()
@@ -210,8 +220,6 @@ class AnimatedNeonCardDrawable(
                 shaderMatrix.setRotate(clock.phase * 360f, rect.centerX(), rect.centerY())
                 sweepShader?.setLocalMatrix(shaderMatrix)
             }
-
-            canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, fillPaint)
 
             if (withGlow) {
                 glowPaint.shader = sweepShader
@@ -266,7 +274,13 @@ class NeonRibbonView(context: Context, private val clock: NeonFlowClock) : View(
         runCatching {
             val w = width.toFloat()
             val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
+            if (w <= 8f || h <= 0f) return
+            if (clock.safeRenderMode) {
+                paint.shader = null
+                paint.color = Color.parseColor("#22D3EE")
+                canvas.drawRoundRect(0f, 0f, w, h, h / 2f, h / 2f, paint)
+                return
+            }
             if (shader == null || lastW != width) {
                 lastW = width
                 shader = LinearGradient(0f, 0f, w, 0f, colors, null, Shader.TileMode.REPEAT)
@@ -296,11 +310,18 @@ class GradientShimmerTextView(context: Context, private val clock: NeonFlowClock
     private var lastW = 0
 
     init {
-        setTextColor(Color.WHITE)
-        clock.register { if (isAttachedToWindow) invalidate() }
+        setTextColor(if (clock.safeRenderMode) Color.parseColor("#38BDF8") else Color.WHITE)
+        if (!clock.safeRenderMode) {
+            clock.register { if (isAttachedToWindow) invalidate() }
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
+        if (clock.safeRenderMode) {
+            paint.shader = null
+            super.onDraw(canvas)
+            return
+        }
         val shaderApplied = runCatching {
             val w = width.toFloat().coerceAtLeast(220f)
             if (gradient == null || lastW != width) {
@@ -380,40 +401,49 @@ class NeonActionButton(
         runCatching {
             val w = width.toFloat()
             val h = height.toFloat()
-            if (w > 4f && h > 4f) {
+            if (w > 12f && h > 12f) {
                 val inset = 2.5f
                 rect.set(inset, inset, w - inset, h - inset)
-                if (bgShader == null || shineShader == null || lastW != width || lastH != height) {
-                    lastW = width
-                    lastH = height
-                    bgShader = LinearGradient(0f, 0f, w * 1.4f, h, gradientColors, null, Shader.TileMode.MIRROR)
-                    shineShader = LinearGradient(
-                        0f, rect.top, 0f, rect.top + rect.height() * 0.45f,
-                        Color.argb(44, 255, 255, 255),
-                        Color.TRANSPARENT,
-                        Shader.TileMode.CLAMP
-                    )
-                    borderShader = SweepGradient(rect.centerX(), rect.centerY(), borderColors, null)
-                }
+                if (clock.safeRenderMode) {
+                    bgPaint.shader = null
+                    bgPaint.color = gradientColors.firstOrNull() ?: Color.parseColor("#0284C7")
+                    canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, bgPaint)
+                    borderPaint.shader = null
+                    borderPaint.color = borderColors.firstOrNull() ?: Color.parseColor("#38BDF8")
+                    canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, borderPaint)
+                } else {
+                    if (bgShader == null || shineShader == null || lastW != width || lastH != height) {
+                        lastW = width
+                        lastH = height
+                        bgShader = LinearGradient(0f, 0f, w * 1.4f, h, gradientColors, null, Shader.TileMode.MIRROR)
+                        shineShader = LinearGradient(
+                            0f, rect.top, 0f, rect.top + rect.height() * 0.45f,
+                            Color.argb(44, 255, 255, 255),
+                            Color.TRANSPARENT,
+                            Shader.TileMode.CLAMP
+                        )
+                        borderShader = SweepGradient(rect.centerX(), rect.centerY(), borderColors, null)
+                    }
 
-                if (animateFlow) {
-                    m.reset()
-                    m.setTranslate(clock.phase * w * 1.4f, 0f)
-                    bgShader?.setLocalMatrix(m)
-                }
-                bgPaint.shader = bgShader
-                canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, bgPaint)
+                    if (animateFlow) {
+                        m.reset()
+                        m.setTranslate(clock.phase * w * 1.4f, 0f)
+                        bgShader?.setLocalMatrix(m)
+                    }
+                    bgPaint.shader = bgShader
+                    canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, bgPaint)
 
-                shinePaint.shader = shineShader
-                canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, shinePaint)
+                    shinePaint.shader = shineShader
+                    canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, shinePaint)
 
-                if (animateFlow) {
-                    m.reset()
-                    m.setRotate(clock.phase * 360f, rect.centerX(), rect.centerY())
-                    borderShader?.setLocalMatrix(m)
+                    if (animateFlow) {
+                        m.reset()
+                        m.setRotate(clock.phase * 360f, rect.centerX(), rect.centerY())
+                        borderShader?.setLocalMatrix(m)
+                    }
+                    borderPaint.shader = borderShader
+                    canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, borderPaint)
                 }
-                borderPaint.shader = borderShader
-                canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, borderPaint)
             }
         }
         super.onDraw(canvas)
@@ -476,12 +506,14 @@ class TelemetryArcView(context: Context, private val clock: NeonFlowClock? = nul
     private var lastRamTier = -1
 
     init {
-        clock?.register {
-            if (isAttachedToWindow) {
-                smoothRam += (ramPct.coerceIn(0f, 100f) - smoothRam) * 0.25f
-                val targetRatio = if (totalSlots > 0) (activeSlots.toFloat() / totalSlots.toFloat()).coerceIn(0f, 1f) else 0f
-                smoothSlots += (targetRatio - smoothSlots) * 0.25f
-                invalidate()
+        if (clock?.safeRenderMode != true) {
+            clock?.register {
+                if (isAttachedToWindow) {
+                    smoothRam += (ramPct.coerceIn(0f, 100f) - smoothRam) * 0.25f
+                    val targetRatio = if (totalSlots > 0) (activeSlots.toFloat() / totalSlots.toFloat()).coerceIn(0f, 1f) else 0f
+                    smoothSlots += (targetRatio - smoothSlots) * 0.25f
+                    invalidate()
+                }
             }
         }
     }
@@ -491,45 +523,56 @@ class TelemetryArcView(context: Context, private val clock: NeonFlowClock? = nul
         runCatching {
             val w = width.toFloat()
             val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
+            if (w <= 40f || h <= 40f) return
 
+            val safe = clock?.safeRenderMode == true
             val phaseDeg = (clock?.phase ?: 0f) * 360f
             val r = (h * 0.36f).coerceAtMost(dpf(42f))
             val cy = h * 0.46f
             val cx1 = w * 0.26f
             val cx2 = w * 0.74f
 
+            val displayRam = if (safe || clock == null) ramPct.coerceIn(0f, 100f) else smoothRam
             val ramTier = when {
-                smoothRam > 85f -> 2
-                smoothRam > 70f -> 1
+                displayRam > 85f -> 2
+                displayRam > 70f -> 1
                 else -> 0
             }
 
-            if (lastW != width || lastH != height || lastRamTier != ramTier || ramShader == null || slotShader == null) {
+            if (lastW != width || lastH != height || lastRamTier != ramTier || (!safe && (ramShader == null || slotShader == null))) {
                 lastW = width
                 lastH = height
                 lastRamTier = ramTier
                 rect1.set(cx1 - r, cy - r, cx1 + r, cy + r)
                 rect2.set(cx2 - r, cy - r, cx2 + r, cy + r)
-                val ramColors = when (ramTier) {
-                    2 -> intArrayOf(Color.parseColor("#F43F5E"), Color.parseColor("#FB7185"), Color.parseColor("#EF4444"), Color.parseColor("#F43F5E"))
-                    1 -> intArrayOf(Color.parseColor("#F59E0B"), Color.parseColor("#FB923C"), Color.parseColor("#FBBF24"), Color.parseColor("#F59E0B"))
-                    else -> intArrayOf(Color.parseColor("#00F0FF"), Color.parseColor("#6366F1"), Color.parseColor("#EC4899"), Color.parseColor("#00F0FF"))
+                if (!safe) {
+                    val ramColors = when (ramTier) {
+                        2 -> intArrayOf(Color.parseColor("#F43F5E"), Color.parseColor("#FB7185"), Color.parseColor("#EF4444"), Color.parseColor("#F43F5E"))
+                        1 -> intArrayOf(Color.parseColor("#F59E0B"), Color.parseColor("#FB923C"), Color.parseColor("#FBBF24"), Color.parseColor("#F59E0B"))
+                        else -> intArrayOf(Color.parseColor("#00F0FF"), Color.parseColor("#6366F1"), Color.parseColor("#EC4899"), Color.parseColor("#00F0FF"))
+                    }
+                    val slotColors = intArrayOf(
+                        Color.parseColor("#10B981"),
+                        Color.parseColor("#06B6D4"),
+                        Color.parseColor("#38BDF8"),
+                        Color.parseColor("#A855F7"),
+                        Color.parseColor("#10B981")
+                    )
+                    ramShader = SweepGradient(cx1, cy, ramColors, null)
+                    slotShader = SweepGradient(cx2, cy, slotColors, null)
                 }
-                val slotColors = intArrayOf(
-                    Color.parseColor("#10B981"),
-                    Color.parseColor("#06B6D4"),
-                    Color.parseColor("#38BDF8"),
-                    Color.parseColor("#A855F7"),
-                    Color.parseColor("#10B981")
-                )
-                ramShader = SweepGradient(cx1, cy, ramColors, null)
-                slotShader = SweepGradient(cx2, cy, slotColors, null)
             }
 
-            drawGauge(canvas, rect1, cx1, cy, r, (smoothRam / 100f).coerceIn(0f, 1f), ramShader, phaseDeg, "${ramPct.toInt()}%", "MEMORY")
-            val slotRatio = if (clock != null) smoothSlots else if (totalSlots > 0) (activeSlots.toFloat() / totalSlots.toFloat()).coerceIn(0f, 1f) else 0f
-            drawGauge(canvas, rect2, cx2, cy, r, slotRatio, slotShader, -phaseDeg, "$activeSlots/$totalSlots", "ONLINE SLOTS")
+            val ramSolid = when (ramTier) {
+                2 -> Color.parseColor("#F43F5E")
+                1 -> Color.parseColor("#F59E0B")
+                else -> Color.parseColor("#22D3EE")
+            }
+            val slotSolid = Color.parseColor("#10B981")
+
+            drawGauge(canvas, rect1, cx1, cy, r, (displayRam / 100f).coerceIn(0f, 1f), if (safe) null else ramShader, ramSolid, phaseDeg, "${ramPct.toInt()}%", "MEMORY")
+            val slotRatio = if (clock != null && !safe) smoothSlots else if (totalSlots > 0) (activeSlots.toFloat() / totalSlots.toFloat()).coerceIn(0f, 1f) else 0f
+            drawGauge(canvas, rect2, cx2, cy, r, slotRatio, if (safe) null else slotShader, slotSolid, -phaseDeg, "$activeSlots/$totalSlots", "ONLINE SLOTS")
         }
     }
 
@@ -541,23 +584,30 @@ class TelemetryArcView(context: Context, private val clock: NeonFlowClock? = nul
         r: Float,
         ratio: Float,
         shader: SweepGradient?,
+        solidColor: Int,
         phaseDeg: Float,
         valueText: String,
         labelText: String
     ) {
         canvas.drawArc(rect, 135f, 270f, false, trackPaint)
         val sweep = (ratio * 270f).coerceAtLeast(if (ratio > 0f) 5f else 0f)
-        if (sweep > 0f && shader != null) {
-            shaderMatrix.reset()
-            shaderMatrix.setRotate(phaseDeg, cx, cy)
-            shader.setLocalMatrix(shaderMatrix)
+        if (sweep > 0f) {
+            if (shader != null) {
+                shaderMatrix.reset()
+                shaderMatrix.setRotate(phaseDeg, cx, cy)
+                shader.setLocalMatrix(shaderMatrix)
 
-            glowPaint.shader = shader
-            glowPaint.alpha = 64
-            canvas.drawArc(rect, 135f, sweep, false, glowPaint)
+                glowPaint.shader = shader
+                glowPaint.alpha = 64
+                canvas.drawArc(rect, 135f, sweep, false, glowPaint)
 
-            arcPaint.shader = shader
-            canvas.drawArc(rect, 135f, sweep, false, arcPaint)
+                arcPaint.shader = shader
+                canvas.drawArc(rect, 135f, sweep, false, arcPaint)
+            } else {
+                arcPaint.shader = null
+                arcPaint.color = solidColor
+                canvas.drawArc(rect, 135f, sweep, false, arcPaint)
+            }
 
             val tipRad = Math.toRadians((135f + sweep).toDouble())
             val tx = cx + (r * cos(tipRad)).toFloat()

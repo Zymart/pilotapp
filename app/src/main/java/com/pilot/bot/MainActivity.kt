@@ -134,7 +134,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val lastCrash = CrashGuard.consumeLastCrash(this)
-        val lastExit = CrashGuard.describeLastExit(this)
+        flowClock.safeRenderMode = CrashGuard.shouldUseSafeRenderMode(this)
 
         val uiOk = runCatching {
             PilotCore.touchHeartbeat()
@@ -143,16 +143,31 @@ class MainActivity : Activity() {
             loadFieldsFromPrefs()
         }
         if (uiOk.isFailure) {
-            showSafeModeScreen(uiOk.exceptionOrNull(), (lastExit + "\n" + lastCrash).trim())
+            CrashGuard.markUiRenderHealthy(this)
+            showSafeModeScreen(uiOk.exceptionOrNull(), lastCrash)
             return
         }
 
-        if (lastExit.isNotBlank()) {
-            PilotCore.log("[EXIT-REPORT] " + lastExit.take(2500))
-            showCrashReportDialog(lastExit, lastCrash)
-        } else if (lastCrash.isNotBlank()) {
+        if (flowClock.safeRenderMode) {
+            PilotCore.log("[UI] Safe Render Mode enabled (compatibility mode for your GPU)")
+        }
+
+        // Clear the RenderThread boot-guard once frames render cleanly for 3.5s
+        rootLayout.post {
+            uiHandler.postDelayed({ CrashGuard.markUiRenderHealthy(this) }, 3500L)
+        }
+
+        if (lastCrash.isNotBlank()) {
             PilotCore.log("[CRASH-REPORT] Previous crash:\n" + lastCrash.take(1500))
             showCrashReportDialog("", lastCrash)
+        }
+        CrashGuard.inspectLastExitAsync(this) { exitReport ->
+            PilotCore.log("[EXIT-REPORT] " + exitReport.take(2500))
+            uiHandler.post {
+                if (!isFinishing && !isDestroyed && !safeMode && lastCrash.isBlank()) {
+                    showCrashReportDialog(exitReport, "")
+                }
+            }
         }
 
         // Seed shared disk config off the UI thread so startup never stutters
@@ -181,14 +196,24 @@ class MainActivity : Activity() {
                 autoStartBotSwitch.isChecked = true
                 isPopulatingFields = false
             }
-            if (requestOverlay && !Settings.canDrawOverlays(this)) {
+            if (!PilotCore.isRunning) {
+                Thread {
+                    val rootOk = runCatching { PilotCore.autoGrantRootAndPerms(this) }.getOrDefault(false)
+                    if (requestOverlay && !rootOk && !Settings.canDrawOverlays(this)) {
+                        uiHandler.post {
+                            if (!isFinishing && !isDestroyed && !Settings.canDrawOverlays(this)) {
+                                runCatching {
+                                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                                }
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+                PilotCore.startService(this)
+            } else if (requestOverlay && !Settings.canDrawOverlays(this)) {
                 runCatching {
                     startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                 }
-            }
-            if (!PilotCore.isRunning) {
-                Thread { PilotCore.autoGrantRootAndPerms(this) }.apply { isDaemon = true; start() }
-                PilotCore.startService(this)
             }
         }
         syncPowerButton()
@@ -275,6 +300,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        CrashGuard.markUiRenderHealthy(this)
         flowClock.stop()
         super.onPause()
     }

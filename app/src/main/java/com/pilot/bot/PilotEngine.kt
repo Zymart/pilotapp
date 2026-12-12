@@ -1069,14 +1069,15 @@ object PilotCore {
         val dump = SuShell.exec("dumpsys activity activities 2>/dev/null")
         if (dump.isEmpty()) return null
         val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
-        val taskRx = Regex("""Task\{[a-f0-9]+\s+#(\d+)""")
+        // Supports both Android 11+ (Task{hex #id}) and Android 7-10 (TaskRecord{hex #id})
+        val taskRx = Regex("""Task(?:Record)?\{[a-f0-9]+\s+#(\d+)""")
         for (line in dump.lines()) {
-            if (pkgRx.containsMatchIn(line) && line.contains("Task{")) {
+            if (pkgRx.containsMatchIn(line) && (line.contains("Task{") || line.contains("TaskRecord{"))) {
                 val tm = taskRx.find(line)
                 if (tm != null) return tm.groupValues[1].toIntOrNull()
             }
         }
-        for (block in dump.split("Task{")) {
+        for (block in dump.split(Regex("""Task(?:Record)?\{"""))) {
             if (!pkgRx.containsMatchIn(block)) continue
             val idMatch = Regex("""^[a-f0-9]+\s+#(\d+)""").find(block)
             if (idMatch != null) return idMatch.groupValues[1].toIntOrNull()
@@ -1170,7 +1171,7 @@ object PilotCore {
         if (bestOuter != null) return bestOuter
 
         val actDump = SuShell.exec("dumpsys activity activities 2>/dev/null")
-        for (block in actDump.split("Task{")) {
+        for (block in actDump.split(Regex("""Task(?:Record)?\{"""))) {
             if (!pkgRx.containsMatchIn(block)) continue
             for (rm in taskRectRx.findAll(block)) {
                 val l = rm.groupValues[1].toIntOrNull() ?: 0
@@ -1194,9 +1195,9 @@ object PilotCore {
         val dump = SuShell.exec("dumpsys activity activities 2>/dev/null")
         if (dump.isEmpty()) return null
         val compRx = Regex("""(${Regex.escape(pkg)}/[A-Za-z0-9._${'$'}]+)""")
-        for (block in dump.split("Task{")) {
+        for (block in dump.split(Regex("""Task(?:Record)?\{"""))) {
             if (!block.contains(pkg)) continue
-            for (key in listOf("topResumedActivity=", "topActivity=", "realActivity=", "origActivity=")) {
+            for (key in listOf("topResumedActivity=", "mResumedActivity=", "topActivity=", "realActivity=", "origActivity=")) {
                 val idx = block.indexOf(key)
                 if (idx >= 0) {
                     val snippet = block.substring(idx, min(block.length, idx + 180))
@@ -4379,11 +4380,13 @@ class PilotService : Service() {
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .build()
         runCatching {
-            if (Build.VERSION.SDK_INT >= 29) {
+            if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(1, notif, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
                 startForeground(1, notif)
             }
+        }.onFailure {
+            runCatching { startForeground(1, notif) }
         }
 
         PilotCore.touchHeartbeat()
