@@ -62,23 +62,32 @@ object DeltaKeyWatcher {
     fun isDeltaPortalUrl(raw: String): Boolean {
         val clean = raw.trim()
         if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return false
-        val host = runCatching { Uri.parse(clean).host?.lowercase().orEmpty() }.getOrDefault("")
+        // Reject Android 10 ActivityTaskManager redacted URIs (Uri.toSafeString() -> "https://domain/...")
+        if (clean.contains("...") || clean.endsWith("..") || clean.contains("…")) return false
+        val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase().orEmpty()
         if (host.isEmpty()) return false
+        val pathAndQuery = (uri.encodedPath.orEmpty() + uri.encodedQuery.orEmpty()).trim('/')
+        // Real Delta key links always include a path/token/id (e.g. /a/8?id=...)
+        if (pathAndQuery.length < 4) return false
         return DELTA_PORTAL_HOSTS.any { host == it || host.endsWith(".$it") } ||
             host.contains("platoboost") || host.contains("platorelay") || host.contains("deltaexploit")
     }
 
-    /** After explicitly clearing clipboard and tapping Receive Key, accept any non-Roblox http(s) URL. */
+    /** After explicitly clearing clipboard and tapping Receive Key, accept any non-Roblox full http(s) URL. */
     private fun isLikelyCapturedDeltaLink(raw: String): Boolean {
         val clean = raw.trim()
+        if (clean.contains("...") || clean.endsWith("..") || clean.contains("…")) return false
         if (isDeltaPortalUrl(clean)) return true
         if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return false
-        val host = runCatching { Uri.parse(clean).host?.lowercase().orEmpty() }.getOrDefault("")
+        val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase().orEmpty()
         if (host.isEmpty()) return false
         if (host.contains("roblox.com") || host.contains("rbxcdn.com") || host.contains("discord.gg") || host.contains("discord.com")) {
             return false
         }
-        return clean.length >= 18
+        val pathAndQuery = (uri.encodedPath.orEmpty() + uri.encodedQuery.orEmpty()).trim('/')
+        return clean.length >= 22 && pathAndQuery.length >= 4
     }
 
     private fun ensureClipboardAccess(ctx: Context) {
@@ -124,30 +133,23 @@ object DeltaKeyWatcher {
         if (cfg.deltaPlatoUrl != clean) {
             Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clean))
         }
-        PilotCore.log("[DELTA-KEY] Caught link ($source) -> sending alert + Put Delta Key button")
+        PilotCore.log("[DELTA-KEY] Caught FULL link ($source, len=${clean.length}) -> sending alert + Put Delta Key button")
         Thread {
             PilotCore.sendDeltaKeyWebhook(ctx, clean, source)
         }.apply { isDaemon = true; start() }
     }
 
-    private fun readClipboardViaRoot(): String {
-        // CRITICAL: On Android 10+ (API 29+), IClipboard transaction #2 is clearPrimaryClip()!
-        // Transaction #3 is getPrimaryClip(). Calling #2 on Android 10 WIPES the clipboard!
-        val sdk = android.os.Build.VERSION.SDK_INT
-        val cmd = when {
-            sdk >= 34 -> "service call clipboard 3 s16 com.android.shell s16 '' i32 0 i32 0 2>/dev/null"
-            sdk >= 31 -> "service call clipboard 3 s16 com.android.shell s16 '' i32 0 2>/dev/null"
-            sdk >= 29 -> "service call clipboard 3 s16 com.android.shell i32 0 2>/dev/null"
-            else -> "service call clipboard 2 s16 com.android.shell 2>/dev/null"
+    private fun parseParcelHexStrings(raw: String): List<String> {
+        if (raw.isBlank() || raw.contains("SecurityException", true) || raw.contains("Permission Denial", true)) {
+            return emptyList()
         }
-        val raw = SuShell.exec(cmd)
-        if (raw.isBlank()) return ""
-        // Decode UTF-16LE bytes directly from Parcel hex dump: 0x00000000: 00740068 00700074 ...
         val bytes = mutableListOf<Byte>()
         for (line in raw.lines()) {
-            val colon = line.indexOf(':')
+            val trimmed = line.trimStart()
+            if (!trimmed.startsWith("0x")) continue
+            val colon = trimmed.indexOf(':')
             if (colon < 0) continue
-            val hexPart = line.substring(colon + 1).substringBefore('\'')
+            val hexPart = trimmed.substring(colon + 1).substringBefore('\'')
             for (word in Regex("""\b([0-9a-fA-F]{8})\b""").findAll(hexPart)) {
                 val v = word.groupValues[1].toLongOrNull(16) ?: continue
                 bytes.add((v and 0xFF).toByte())
@@ -156,12 +158,68 @@ object DeltaKeyWatcher {
                 bytes.add(((v shr 24) and 0xFF).toByte())
             }
         }
+        val hits = mutableListOf<String>()
+        val urlRx = Regex("""https?://[^\s\x00-\x1f\x7f"'<>\\{}\[\]|^`]+""")
         if (bytes.size >= 16) {
-            val decoded = runCatching { String(bytes.toByteArray(), Charsets.UTF_16LE) }.getOrDefault("")
-            val urlHit = Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!${'$'}&'()*+,;=%-]+""").find(decoded)?.value?.trim().orEmpty()
-            if (urlHit.isNotEmpty()) return urlHit
+            val rawArr = bytes.toByteArray()
+            // Decode UTF-16LE (standard Android Parcel String16) and UTF-8 fallback
+            for (charset in listOf(Charsets.UTF_16LE, Charsets.UTF_8)) {
+                val decoded = runCatching { String(rawArr, charset) }.getOrDefault("")
+                for (m in urlRx.findAll(decoded)) {
+                    val u = m.value.trimEnd('.', ',', ';', ')', ']')
+                    if (u.length >= 16 && !u.contains("...")) hits.add(u)
+                }
+            }
         }
-        return Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!${'$'}&'()*+,;=%-]+""").find(raw)?.value?.trim().orEmpty()
+        return hits.distinct().sortedByDescending { it.length }
+    }
+
+    private fun readClipboardViaRoot(): String {
+        // CRITICAL on Android 10+ (API 29+):
+        //   1. IClipboard txn #2 is clearPrimaryClip(); txn #3 is getPrimaryClip()!
+        //   2. AppOps checks that calling UID matches callingPackage! Running as uid=0 with
+        //      "com.android.shell" fails with SecurityException. Run as uid=2000 (shell) or uid=1000 (system)!
+        val sdk = android.os.Build.VERSION.SDK_INT
+        val candidates = when {
+            sdk >= 34 -> listOf(
+                "su 2000 -c \"service call clipboard 3 s16 com.android.shell s16 '' i32 0 i32 0\" 2>/dev/null",
+                "su 1000 -c \"service call clipboard 3 s16 android s16 '' i32 0 i32 0\" 2>/dev/null",
+                "cmd clipboard get-primary-clip 2>/dev/null"
+            )
+            sdk >= 31 -> listOf(
+                "su 2000 -c \"service call clipboard 3 s16 com.android.shell s16 '' i32 0\" 2>/dev/null",
+                "su 1000 -c \"service call clipboard 3 s16 android s16 '' i32 0\" 2>/dev/null",
+                "su 2000 -c \"service call clipboard 3 s16 com.android.shell i32 0\" 2>/dev/null"
+            )
+            sdk >= 29 -> listOf(
+                "su 2000 -c \"service call clipboard 3 s16 com.android.shell i32 0\" 2>/dev/null",
+                "su 1000 -c \"service call clipboard 3 s16 android i32 0\" 2>/dev/null",
+                "service call clipboard 3 s16 root i32 0 2>/dev/null"
+            )
+            else -> listOf(
+                "su 2000 -c \"service call clipboard 2 s16 com.android.shell\" 2>/dev/null",
+                "service call clipboard 2 s16 com.android.shell 2>/dev/null"
+            )
+        }
+        for (cmd in candidates) {
+            val raw = SuShell.exec(cmd)
+            val urls = parseParcelHexStrings(raw)
+            val best = urls.firstOrNull { isDeltaPortalUrl(it) } ?: urls.firstOrNull { isLikelyCapturedDeltaLink(it) }
+            if (!best.isNullOrBlank()) return best
+        }
+        return ""
+    }
+
+    private fun clearClipboardEverywhere(ctx: Context) {
+        setClipboard(ctx, "")
+        val sdk = android.os.Build.VERSION.SDK_INT
+        val clearCmd = when {
+            sdk >= 34 -> "su 2000 -c \"service call clipboard 2 s16 com.android.shell s16 '' i32 0 i32 0\" >/dev/null 2>&1"
+            sdk >= 31 -> "su 2000 -c \"service call clipboard 2 s16 com.android.shell s16 '' i32 0\" >/dev/null 2>&1"
+            sdk >= 29 -> "su 2000 -c \"service call clipboard 2 s16 com.android.shell i32 0\" >/dev/null 2>&1"
+            else -> ""
+        }
+        if (clearCmd.isNotEmpty()) SuShell.exec(clearCmd)
     }
 
     /**
@@ -330,7 +388,7 @@ object DeltaKeyWatcher {
         if (!sleepSafe(420L, gen)) return false
 
         // 2. Clear clipboard & logcat right before pressing Receive Key
-        setClipboard(appCtx, "")
+        clearClipboardEverywhere(appCtx)
         detectedPortalUrl = ""
         SuShell.exec("logcat -c 2>/dev/null")
 
@@ -488,7 +546,7 @@ object DeltaKeyWatcher {
                     if (!sleepSafe(350L, gen)) return@Thread
 
                     Rejoiner.syncAppClonerBounds(clone.pkg, cleanFullRect)
-                    setClipboard(appCtx, "")
+                    clearClipboardEverywhere(appCtx)
                     detectedPortalUrl = ""
 
                     val launchTs = System.currentTimeMillis()
