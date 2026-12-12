@@ -5,8 +5,12 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 object SessionVault {
+    private const val SNAPSHOT_COOLDOWN_MS = 15 * 60_000L
+    private val snapshotCache = ConcurrentHashMap<String, Pair<String, Long>>()
+
     private fun vaultDir(ctx: Context, pkg: String): File =
         File(ctx.filesDir, "session_vault/${pkg.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
 
@@ -28,8 +32,8 @@ object SessionVault {
         return runCatching {
             val conn = (URL("https://users.roblox.com/v1/users/authenticated").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 8000
+                connectTimeout = 3500
+                readTimeout = 3500
                 setRequestProperty("Cookie", ".ROBLOSECURITY=$cookie")
                 setRequestProperty("Accept", "application/json")
             }
@@ -74,21 +78,45 @@ object SessionVault {
     }
 
     /** Saves a local snapshot of an ACTIVE clone's session files so UGPhone glitches can auto-recover. */
-    fun snapshot(ctx: Context, pkg: String, username: String): Boolean {
+    fun snapshot(ctx: Context, pkg: String, username: String, force: Boolean = false): Boolean {
         if (username.isBlank() || username == "Empty") return false
-        val dir = vaultDir(ctx, pkg).apply { mkdirs() }
+        val now = System.currentTimeMillis()
+        val dir = vaultDir(ctx, pkg)
+        val tarFile = File(dir, "session.tar")
+        val metaFile = File(dir, "meta.json")
+        val cookieFile = File(dir, "cookie.dat")
+
+        if (!force && tarFile.exists() && tarFile.length() > 0L && cookieFile.exists()) {
+            val cached = snapshotCache[pkg]
+            if (cached != null && cached.first.equals(username, ignoreCase = true) && (now - cached.second) < SNAPSHOT_COOLDOWN_MS) {
+                return true
+            }
+            if (metaFile.exists()) {
+                val metaOk = runCatching {
+                    val m = JSONObject(metaFile.readText())
+                    m.optString("user").equals(username, ignoreCase = true) && (now - m.optLong("ts", 0L)) < SNAPSHOT_COOLDOWN_MS
+                }.getOrDefault(false)
+                if (metaOk) {
+                    snapshotCache[pkg] = username to now
+                    return true
+                }
+            }
+        }
+
+        dir.mkdirs()
         val cookie = extractCookie(pkg)
         if (cookie.isBlank()) return false
 
-        File(dir, "meta.json").writeText(
-            JSONObject().put("pkg", pkg).put("user", username).put("ts", System.currentTimeMillis()).toString()
+        metaFile.writeText(
+            JSONObject().put("pkg", pkg).put("user", username).put("ts", now).toString()
         )
-        File(dir, "cookie.dat").writeText(cookie)
+        cookieFile.writeText(cookie)
 
-        val tarPath = File(dir, "session.tar").absolutePath
+        val tarPath = tarFile.absolutePath
         SuShell.exec(
             "cd /data/data/$pkg && tar -cf '$tarPath' app_webview shared_prefs 2>/dev/null; chmod 600 '$tarPath'"
         )
+        snapshotCache[pkg] = username to now
         PilotCore.log("[VAULT] Snapshot saved for $username ($pkg)")
         return true
     }
@@ -126,6 +154,7 @@ object SessionVault {
     }
 
     fun deleteVault(ctx: Context, pkg: String) {
+        snapshotCache.remove(pkg)
         vaultDir(ctx, pkg).deleteRecursively()
     }
 

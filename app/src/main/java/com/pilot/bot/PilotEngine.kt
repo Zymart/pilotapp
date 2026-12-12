@@ -275,6 +275,9 @@ object PilotCore {
     val isRunning: Boolean
         get() = PilotService.isRunning
 
+    @Volatile
+    var isBotGatewayConnected: Boolean = false
+
     fun log(msg: String) {
         val stamped = "[${timeFmt.format(Date())}] $msg"
         logLines.add(stamped)
@@ -401,12 +404,16 @@ object PilotCore {
         }.getOrDefault("")
     }
 
-    fun startService(c: Context) {
+    fun startService(c: Context, action: String? = null) {
         val app = c.applicationContext
         touchHeartbeat()
-        val svc = Intent(app, PilotService::class.java)
+        val svc = Intent(app, PilotService::class.java).apply {
+            if (!action.isNullOrBlank()) setAction(action)
+        }
         runCatching {
             if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(svc) else app.startService(svc)
+        }.onFailure {
+            runCatching { app.startService(svc) }
         }
         Thread {
             runCatching { startRootGuardian(app) }
@@ -421,6 +428,7 @@ object PilotCore {
         Rejoiner.stop()
         runCatching { app.stopService(Intent(app, PilotService::class.java)) }
         PilotService.isRunning = false
+        isBotGatewayConnected = false
         log("[CORE] Discord bot service stopped")
     }
 
@@ -939,12 +947,10 @@ object PilotCore {
         var started = false
         if (autoRoot) {
             autoGrantRootAndPerms(c)
-            if (startSvc && getToken(c).isNotEmpty()) {
-                if (!isRunning) {
-                    startService(c)
-                }
-                started = true
-            }
+        }
+        if (startSvc && getToken(c).isNotEmpty()) {
+            startService(c, PilotService.ACTION_RECONNECT_BOT)
+            started = true
         }
         return true to started
     }
@@ -1066,7 +1072,7 @@ object PilotCore {
     }
 
     fun findTaskId(pkg: String): Int? {
-        val dump = SuShell.exec("dumpsys activity activities 2>/dev/null")
+        val dump = SuShell.exec("dumpsys activity activities 2>/dev/null; echo '---RECENTS---'; dumpsys activity recents 2>/dev/null")
         if (dump.isEmpty()) return null
         val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
         // Supports both Android 11+ (Task{hex #id}) and Android 7-10 (TaskRecord{hex #id})
@@ -1082,6 +1088,10 @@ object PilotCore {
             val idMatch = Regex("""^[a-f0-9]+\s+#(\d+)""").find(block)
             if (idMatch != null) return idMatch.groupValues[1].toIntOrNull()
         }
+        // Extra fallback for Android 10 ActivityRecord lines ("... com.pkg/... t123}")
+        val actTaskRx = Regex("""ActivityRecord\{[^\n]*\b${Regex.escape(pkg)}/[^\n]*\bt(\d+)\}""")
+        val am = actTaskRx.find(dump)
+        if (am != null) return am.groupValues[1].toIntOrNull()
         return null
     }
 
@@ -1650,6 +1660,11 @@ class DiscordBot(private val ctx: Context) {
     @Volatile private var botId: String = ""
     @Volatile private var alive = true
     @Volatile private var activeChannelId: String = ""
+    @Volatile private var activeToken: String = ""
+    @Volatile private var connecting: Boolean = false
+    @Volatile private var missingTokenLogged: Boolean = false
+    @Volatile var isGatewayReady: Boolean = false
+        private set
 
     fun start() {
         activeChannelId = PilotCore.getSsChannel(ctx)
@@ -1708,12 +1723,16 @@ class DiscordBot(private val ctx: Context) {
 
     fun stop() {
         alive = false
+        connecting = false
+        isGatewayReady = false
+        PilotCore.isBotGatewayConnected = false
         PilotCore.onAlert = null
         PilotCore.onDeltaKeyAlert = null
         PilotCore.onTriggerHostDistribute = null
         PilotCore.onHandlerIdentityChanged = null
         hbTask?.cancel(true)
         ws?.close(1000, "Stopped")
+        ws = null
         hbExec.shutdownNow()
         pktExec.shutdownNow()
         interactionExec.shutdownNow()
@@ -2202,17 +2221,71 @@ class DiscordBot(private val ctx: Context) {
         }
     }
 
+    @Synchronized
+    fun ensureConnected(forceReconnect: Boolean = false) {
+        if (!alive) return
+        val tok = PilotCore.getToken(ctx)
+        if (tok.isEmpty()) return
+        if (forceReconnect || tok != activeToken) {
+            isGatewayReady = false
+            PilotCore.isBotGatewayConnected = false
+            connecting = false
+            hbTask?.cancel(true)
+            runCatching { ws?.close(1000, "Token update") }
+            ws = null
+            connect()
+        } else if (!isGatewayReady && !connecting && ws == null) {
+            connect()
+        }
+    }
+
+    @Synchronized
     private fun connect() {
         if (!alive) return
         val token = PilotCore.getToken(ctx)
-        if (token.isEmpty()) { PilotCore.log("[ERR] Missing Token"); return }
+        if (token.isEmpty()) {
+            isGatewayReady = false
+            PilotCore.isBotGatewayConnected = false
+            connecting = false
+            if (!missingTokenLogged) {
+                missingTokenLogged = true
+                PilotCore.log("[BOT] Waiting for Discord Bot Token...")
+            }
+            return
+        }
+        missingTokenLogged = false
+        if (connecting && token == activeToken) return
+        connecting = true
+        activeToken = token
+        isGatewayReady = false
+        PilotCore.isBotGatewayConnected = false
+        runCatching { ws?.cancel() }
+        PilotCore.log("[BOT] Connecting to Discord Gateway...")
+
         val req = Request.Builder().url("wss://gateway.discord.gg/?v=10&encoding=json").build()
         ws = wsClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(w: WebSocket, response: Response) {
+                connecting = false
+            }
             override fun onMessage(w: WebSocket, text: String) {
                 pktExec.execute { handlePacket(w, JSONObject(text)) }
             }
-            override fun onClosed(w: WebSocket, code: Int, reason: String) { scheduleReconnect() }
-            override fun onFailure(w: WebSocket, t: Throwable, response: Response?) { scheduleReconnect() }
+            override fun onClosed(w: WebSocket, code: Int, reason: String) {
+                if (ws === w) ws = null
+                connecting = false
+                isGatewayReady = false
+                PilotCore.isBotGatewayConnected = false
+                PilotCore.log("[BOT] Disconnected ($code${if (reason.isNotBlank()) ": $reason" else ""}) — retrying in 4s")
+                scheduleReconnect()
+            }
+            override fun onFailure(w: WebSocket, t: Throwable, response: Response?) {
+                if (ws === w) ws = null
+                connecting = false
+                isGatewayReady = false
+                PilotCore.isBotGatewayConnected = false
+                PilotCore.log("[BOT] Connect error (${t.message?.take(70) ?: "network"}) — retrying in 4s")
+                scheduleReconnect()
+            }
         })
     }
 
@@ -2240,7 +2313,12 @@ class DiscordBot(private val ctx: Context) {
                 w.send(idPayload.toString())
             }
             1 -> w.send(JSONObject().put("op", 1).put("d", seq ?: JSONObject.NULL).toString())
-            7, 9 -> { w.close(4000, "Reconnect"); scheduleReconnect() }
+            7, 9 -> {
+                isGatewayReady = false
+                PilotCore.isBotGatewayConnected = false
+                w.close(4000, "Reconnect")
+                scheduleReconnect()
+            }
             0 -> {
                 val type = pkt.optString("t")
                 val d = pkt.optJSONObject("d") ?: return
@@ -2248,6 +2326,9 @@ class DiscordBot(private val ctx: Context) {
                     val userObj = d.getJSONObject("user")
                     botId = userObj.optString("id", "")
                     val u = userObj.getString("username")
+                    isGatewayReady = true
+                    connecting = false
+                    PilotCore.isBotGatewayConnected = true
                     PilotCore.log("[ONLINE] $u | ${PilotCore.getCloud(ctx)} (${PilotCore.APP_VERSION})")
                 } else if (type == "MESSAGE_CREATE") onMessageCreate(d)
                 else if (type == "INTERACTION_CREATE") interactionExec.execute { onInteraction(d) }
@@ -4352,7 +4433,11 @@ class DiscordBot(private val ctx: Context) {
 }
 
 class PilotService : Service() {
-    companion object { var isRunning = false }
+    companion object {
+        @Volatile var isRunning = false
+        const val ACTION_START_REJOIN = "com.pilot.bot.ACTION_START_REJOIN"
+        const val ACTION_RECONNECT_BOT = "com.pilot.bot.ACTION_RECONNECT_BOT"
+    }
     private var bot: DiscordBot? = null
     private var wl: PowerManager.WakeLock? = null
     private val syncExec = Executors.newSingleThreadScheduledExecutor()
@@ -4361,7 +4446,33 @@ class PilotService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_RECONNECT_BOT -> {
+                Thread {
+                    runCatching { bot?.ensureConnected(forceReconnect = true) }
+                }.apply { isDaemon = true; start() }
+            }
+            ACTION_START_REJOIN -> {
+                Thread {
+                    runCatching {
+                        bot?.ensureConnected(forceReconnect = false)
+                        val cur = Rejoiner.loadConfig(this)
+                        if (!cur.enabled) Rejoiner.saveConfig(this, cur.copy(enabled = true))
+                        if (!Rejoiner.isRunning()) Rejoiner.start(this)
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+            else -> {
+                if (PilotCore.getToken(this).isNotEmpty()) {
+                    Thread {
+                        runCatching { bot?.ensureConnected(forceReconnect = false) }
+                    }.apply { isDaemon = true; start() }
+                }
+            }
+        }
+        return START_STICKY
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -4397,24 +4508,33 @@ class PilotService : Service() {
                 ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pilot::Lock")?.apply { acquire() }
         }
 
-        // Run heavy root/disk bootstrap off the main thread to prevent ANRs & startup crashes
-        Thread {
-            runCatching { PilotCore.enableSystemAdBlocker() }
-            runCatching { PilotCore.tryAutoSeedFromDisk(this) }
-            runCatching { PilotCore.startRootGuardian(this) }
-            runCatching { SuShell.exec("rm -f /sdcard/pilot_key_checkpoint.json >/dev/null 2>&1") }
-        }.apply { isDaemon = true; start() }
-
         bot = DiscordBot(this).apply { start() }
 
-        val cfg = Rejoiner.loadConfig(this)
-        val shouldStartRejoin = cfg.enabled || PilotCore.isRejoinArmedOnDisk()
-        if (shouldStartRejoin) {
-            if (!cfg.enabled) Rejoiner.saveConfig(this, cfg.copy(enabled = true))
-            Rejoiner.start(this)
-        } else {
-            PilotCore.log("[CORE] Discord bot connected — Auto-Rejoiner is OFF")
-        }
+        // Fast startup path: seed disk config, reconnect bot if token loaded, and start Rejoiner if armed
+        Thread {
+            runCatching {
+                if (PilotCore.tryAutoSeedFromDisk(this)) {
+                    bot?.ensureConnected(forceReconnect = false)
+                }
+            }
+            runCatching {
+                val cfg = Rejoiner.loadConfig(this)
+                val shouldStartRejoin = cfg.enabled || PilotCore.isRejoinArmedOnDisk()
+                if (shouldStartRejoin) {
+                    if (!cfg.enabled) Rejoiner.saveConfig(this, cfg.copy(enabled = true))
+                    Rejoiner.start(this)
+                } else {
+                    PilotCore.log("[CORE] Service ready — Auto-Rejoiner is OFF")
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        // Separate non-blocking background thread for system adblocker & root guardian
+        Thread {
+            runCatching { PilotCore.startRootGuardian(this) }
+            runCatching { PilotCore.enableSystemAdBlocker() }
+            runCatching { SuShell.exec("rm -f /sdcard/pilot_key_checkpoint.json >/dev/null 2>&1") }
+        }.apply { isDaemon = true; start() }
 
         syncExec.scheduleAtFixedRate({
             PilotCore.touchHeartbeat()
@@ -4422,6 +4542,7 @@ class PilotService : Service() {
 
         var last: List<AccInfo>? = null
         syncExec.scheduleAtFixedRate({
+            if (Rejoiner.isLaunching() || DeltaKeyWatcher.isFetching()) return@scheduleAtFixedRate
             val cur = PilotCore.scanRbx(this)
             if (cur != last) {
                 last = cur
@@ -4432,7 +4553,7 @@ class PilotService : Service() {
                     }
                 }
             }
-        }, 1, 10, TimeUnit.SECONDS)
+        }, 12, 25, TimeUnit.SECONDS)
 
         syncExec.scheduleAtFixedRate({
             AppUpdater.checkAndInstall(this, force = false)

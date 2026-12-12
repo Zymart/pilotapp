@@ -209,10 +209,15 @@ class MainActivity : Activity() {
                         }
                     }
                 }.apply { isDaemon = true; start() }
-                PilotCore.startService(this)
-            } else if (requestOverlay && !Settings.canDrawOverlays(this)) {
-                runCatching {
-                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                PilotCore.startService(this, PilotService.ACTION_RECONNECT_BOT)
+            } else {
+                if (!PilotCore.isBotGatewayConnected) {
+                    PilotCore.startService(this, PilotService.ACTION_RECONNECT_BOT)
+                }
+                if (requestOverlay && !Settings.canDrawOverlays(this)) {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                    }
                 }
             }
         }
@@ -686,17 +691,8 @@ class MainActivity : Activity() {
             autoRejoinSwitch.isChecked = true
             isPopulatingFields = false
             ensureBotAutoConnected(requestOverlay = true)
-            if (PilotCore.isRunning) {
-                Rejoiner.start(this)
-            } else {
-                uiHandler.postDelayed({
-                    if (cachedRjEnabled && PilotCore.isRunning && !Rejoiner.isRunning()) {
-                        Rejoiner.start(this)
-                    }
-                    syncPowerButton()
-                }, 700L)
-            }
-            toast("Auto-Rejoin started!")
+            PilotCore.startService(this, PilotService.ACTION_START_REJOIN)
+            toast("Starting Auto-Rejoin...")
             syncPowerButton()
         }
     }
@@ -1021,7 +1017,7 @@ class MainActivity : Activity() {
         titleStack.addView(blackHeaderStatsTv)
 
         val dockTopBtn = TextView(this).apply {
-            text = "Dock"
+            text = "Fix Pos"
             textSize = 11.5f
             setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -1031,7 +1027,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 Thread {
                     val n = Rejoiner.arrangeTopClones(this@MainActivity)
-                    uiHandler.post { toast("Docked $n clone(s) on top") }
+                    uiHandler.post { toast("Positioned $n clone(s)") }
                 }.apply { isDaemon = true; start() }
             }
         }
@@ -1189,11 +1185,12 @@ class MainActivity : Activity() {
 
     private fun syncPowerButton() {
         if (safeMode || !::blackConsoleContainer.isInitialized || !::chipAutoSsTv.isInitialized) return
-        val botOnline = PilotCore.isRunning
+        val svcRunning = PilotCore.isRunning
+        val botConnected = PilotCore.isBotGatewayConnected
         val hasToken = PilotCore.getToken(this).length >= 30
         val pillState = when {
-            botOnline -> 2
-            hasToken -> 1
+            botConnected -> 2
+            svcRunning && hasToken -> 1
             else -> 0
         }
         if (pillState != lastBotPillState) {
@@ -1205,7 +1202,7 @@ class MainActivity : Activity() {
                     statusPill.background = solidCardBg("#082E1E", "#22C55E", radiusDp = 20, strokeDp = 1f)
                 }
                 1 -> {
-                    statusPill.text = "● BOOTING"
+                    statusPill.text = "● CONNECTING"
                     statusPill.setTextColor(Color.parseColor("#38BDF8"))
                     statusPill.background = solidCardBg("#0B253E", "#38BDF8", radiusDp = 20, strokeDp = 1f)
                 }
@@ -1282,10 +1279,15 @@ class MainActivity : Activity() {
         // Update 3-chip status strip only when state changes
         val hasWebhook = PilotCore.getWebhookUrl(this).isNotBlank() || PilotCore.getSsChannel(this).isNotBlank()
         val autoSsOn = PilotCore.getAutoSsEnabled(this)
-        val chipSig = "$botOnline:$hasWebhook:$autoSsOn"
+        val chipSig = "$botConnected:$svcRunning:$hasToken:$hasWebhook:$autoSsOn"
         if (chipSig != lastChipSig) {
             lastChipSig = chipSig
-            styleChip(chipBotTv, if (botOnline) "● Bot Ready" else "○ Bot Idle", botOnline)
+            val botChipLabel = when {
+                botConnected -> "● Bot Online"
+                svcRunning && hasToken -> "● Connecting"
+                else -> "○ Bot Idle"
+            }
+            styleChip(chipBotTv, botChipLabel, botConnected || (svcRunning && hasToken))
             styleChip(chipWebhookTv, if (hasWebhook) "● Webhook" else "○ No Hook", hasWebhook)
             styleChip(chipAutoSsTv, if (autoSsOn) "● 5m SS On" else "○ 5m SS Off", autoSsOn)
         }

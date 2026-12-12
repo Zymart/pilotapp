@@ -45,7 +45,8 @@ data class CloneSlot(
     @Volatile var lastCpuTicks: Long = -1L,
     @Volatile var frozenTicks: Int = 0,
     @Volatile var notInGameChecks: Int = 0,
-    @Volatile var zeroFpsPings: Int = 0
+    @Volatile var zeroFpsPings: Int = 0,
+    @Volatile var targetBounds: Rect? = null
 )
 
 data class RejoinConfig(
@@ -78,9 +79,11 @@ object Rejoiner {
 
     val slots = ConcurrentHashMap<String, CloneSlot>()
     private val userIdCache = ConcurrentHashMap<String, Long>()
+    private val cookieCheckCache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val running = AtomicBoolean(false)
     private val pausedGlobal = AtomicBoolean(false)
     private val forceStopped = AtomicBoolean(false)
+    private val launchingNow = AtomicBoolean(false)
     private val sessionGeneration = AtomicLong(0L)
     private val launchGeneration = AtomicLong(0L)
     private val launchExec = Executors.newSingleThreadExecutor()
@@ -107,6 +110,7 @@ object Rejoiner {
 
     fun isRunning(): Boolean = running.get()
     fun isPaused(): Boolean = pausedGlobal.get()
+    fun isLaunching(): Boolean = launchingNow.get()
 
     fun setPaused(paused: Boolean) {
         pausedGlobal.set(paused)
@@ -229,28 +233,19 @@ object Rejoiner {
         SuShell.exec(pyOrSh)
     }
 
-    fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
-        val (rawW, rawH) = PilotCore.getDisplaySize()
-        val w = max(rawW, rawH)
-        val h = min(rawW, rawH)
+    private fun computeSmartRects(count: Int, w: Int, h: Int): List<Rect> {
+        if (count <= 0) return emptyList()
         val topOffset = 36
-
-        val activeClones = discoverClones()
-            .filter { !it.paused && hasLoggedInAccount(ctx, it.pkg) }
-            .sortedBy { it.pkg }
-            .take(4)
-        if (activeClones.isEmpty()) return 0
-
-        val rects: List<Rect> = when (activeClones.size) {
+        return when (count) {
             1 -> {
-                val left = (w * 0.14f).toInt()
-                val right = (w * 0.86f).toInt()
-                val bottom = (h * 0.68f).toInt().coerceAtLeast(280)
+                val left = (w * 0.08f).toInt()
+                val right = (w * 0.92f).toInt()
+                val bottom = (h * 0.72f).toInt().coerceAtLeast(280)
                 listOf(Rect(left, topOffset, right, bottom))
             }
             2 -> {
                 val halfW = w / 2
-                val bottom = (h * 0.66f).toInt().coerceAtLeast(260)
+                val bottom = (h * 0.72f).toInt().coerceAtLeast(260)
                 listOf(
                     Rect(0, topOffset, halfW, bottom),
                     Rect(halfW, topOffset, w, bottom)
@@ -258,7 +253,7 @@ object Rejoiner {
             }
             3 -> {
                 val halfW = w / 2
-                val areaBottom = (h * 0.74f).toInt().coerceAtLeast(320)
+                val areaBottom = (h * 0.78f).toInt().coerceAtLeast(320)
                 val midY = topOffset + ((areaBottom - topOffset) / 2)
                 val botLeft = (w * 0.25f).toInt()
                 val botRight = (w * 0.75f).toInt()
@@ -268,9 +263,9 @@ object Rejoiner {
                     Rect(botLeft, midY, botRight, areaBottom)
                 )
             }
-            else -> {
+            4 -> {
                 val halfW = w / 2
-                val areaBottom = (h * 0.74f).toInt().coerceAtLeast(320)
+                val areaBottom = (h * 0.78f).toInt().coerceAtLeast(320)
                 val midY = topOffset + ((areaBottom - topOffset) / 2)
                 listOf(
                     Rect(0, topOffset, halfW, midY),
@@ -279,14 +274,47 @@ object Rejoiner {
                     Rect(halfW, midY, w, areaBottom)
                 )
             }
+            else -> {
+                val cols = if (count <= 6) 3 else 4
+                val rows = (count + cols - 1) / cols
+                val cellW = (w / cols).coerceAtLeast(200)
+                val areaBottom = (h * 0.82f).toInt().coerceAtLeast(360)
+                val cellH = ((areaBottom - topOffset) / rows).coerceAtLeast(160)
+                (0 until count).map { i ->
+                    val r = i / cols
+                    val c = i % cols
+                    Rect(c * cellW, topOffset + r * cellH, (c + 1) * cellW, topOffset + (r + 1) * cellH)
+                }
+            }
         }
+    }
 
+    private fun applyBoundsToTaskShell(pkg: String, r: Rect) {
+        val taskId = PilotCore.findTaskId(pkg) ?: return
+        SuShell.exec(
+            "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
+                "am task resize $taskId ${r.left} ${r.top} ${r.right} ${r.bottom} >/dev/null 2>&1"
+        )
+    }
+
+    fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
+        val (rawW, rawH) = PilotCore.getDisplaySize()
+        val w = max(rawW, rawH)
+        val h = min(rawW, rawH)
+
+        val activeClones = discoverClones()
+            .filter { !it.paused && hasLoggedInAccount(ctx, it.pkg, fastCheck = true) }
+            .sortedBy { it.pkg }
+        if (activeClones.isEmpty()) return 0
+
+        val rects = computeSmartRects(activeClones.size, w, h)
         val batchCmd = StringBuilder()
         activeClones.forEachIndexed { idx, slot ->
             val r = rects[idx]
+            slot.targetBounds = r
             syncAppClonerBounds(slot.pkg, r)
             if (ensureLaunched) {
-                batchCmd.append("monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 0.35; ")
+                batchCmd.append("am start --windowingMode 5 -p ${slot.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 0.35; ")
             }
             val taskId = PilotCore.findTaskId(slot.pkg)
             if (taskId != null) {
@@ -385,16 +413,26 @@ object Rejoiner {
         return slot
     }
 
-    fun hasLoggedInAccount(ctx: Context, pkg: String): Boolean {
+    fun hasLoggedInAccount(ctx: Context, pkg: String, fastCheck: Boolean = false): Boolean {
         val slot = slots.getOrPut(pkg) { CloneSlot(pkg) }
         val hp = ctx.applicationContext.getSharedPreferences("pilot_hist", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
 
         val cookie = extractCookieWithWalFallback(pkg)
         val (diskUser, diskUid) = readDiskAccount(pkg)
         val histUser = hp.getString(pkg, "").orEmpty()
 
         if (cookie.length >= 40 || (diskUser.isNotEmpty() && diskUid > 0L)) {
-            val apiUser = if (cookie.length >= 40) SessionVault.validateCookie(cookie) else null
+            val cachedOk = cookie.length >= 40 && cookieCheckCache[pkg]?.let { (c, ts) ->
+                c == cookie && (now - ts) < 10 * 60_000L
+            } == true
+            val skipNet = cachedOk || (fastCheck && (diskUser.isNotEmpty() || histUser.isNotEmpty() || slot.username.isNotEmpty()))
+            val apiUser = if (!skipNet && cookie.length >= 40) {
+                SessionVault.validateCookie(cookie)?.also {
+                    cookieCheckCache[pkg] = cookie to now
+                }
+            } else null
+
             val resolvedUser = apiUser?.takeIf { it.isNotEmpty() }
                 ?: diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
 
@@ -643,12 +681,10 @@ object Rejoiner {
         PilotCore.clearLogs()
 
         watchdogThread = Thread {
-            // Heavy root work runs here (never on the UI thread -> no ANR on app open)
+            PilotCore.log("[REJOINER] Preparing bridge & verifying clone sessions...")
             runCatching { deployBridgeLua(ctx, cfg) }
             runCatching { restorePausedState(ctx) }
-            runCatching { PilotCore.scanRbx(ctx) }
-            PilotCore.log("[REJOINER] Started — verifying sessions & launching logged-in clones")
-            runCatching { killAllAndStaggeredRejoin(ctx, reason = "Auto-Rejoiner started") }
+            runCatching { killAllAndStaggeredRejoin(ctx, reason = "Auto-Rejoiner started", alreadyDeployedLua = true) }
 
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
@@ -899,7 +935,8 @@ object Rejoiner {
         expectedGen: Long = sessionGeneration.get(),
         expectedLaunchGen: Long = launchGeneration.get(),
         alreadyKilled: Boolean = false,
-        clearCache: Boolean = false
+        clearCache: Boolean = false,
+        skipAccountVerify: Boolean = false
     ) {
         if (pausedGlobal.get() || DeltaKeyWatcher.isFetching()) {
             slot.launchPending = false
@@ -914,12 +951,16 @@ object Rejoiner {
             try {
                 if (forceStopped.get() || pausedGlobal.get() || DeltaKeyWatcher.isFetching() || launchGeneration.get() != expectedLaunchGen) return@execute
                 if (running.get() && expectedGen != sessionGeneration.get()) return@execute
-                if (slot.paused || !hasLoggedInAccount(ctx, slot.pkg)) {
+                if (slot.paused || (!skipAccountVerify && !hasLoggedInAccount(ctx, slot.pkg, fastCheck = true))) {
                     PilotCore.log("[REJOINER] Skipped ${slot.username.ifBlank { slot.pkg }} (${slot.gameState})")
                     return@execute
                 }
 
                 val cfg = loadConfig(ctx)
+                val targetRect = slot.targetBounds
+                if (targetRect != null && !alreadyKilled) {
+                    syncAppClonerBounds(slot.pkg, targetRect)
+                }
                 PilotCore.log("[REJOINER] Launching ${slot.username} (${slot.pkg.removePrefix("com.roblox.")}) — $reason")
 
                 val deepLink = buildLaunchUri(cfg, slot)
@@ -929,14 +970,26 @@ object Rejoiner {
                     if (clearCache) {
                         launchCmd.append("rm -rf /data/data/${slot.pkg}/cache/* /data/data/${slot.pkg}/code_cache/* 2>/dev/null; ")
                     }
-                    launchCmd.append("sleep 0.6; ")
+                    launchCmd.append("sleep 0.4; ")
                 }
+                val modePrefix = if (targetRect != null) "--windowingMode 5 " else ""
                 if (deepLink.isNotBlank()) {
-                    launchCmd.append("am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1")
+                    launchCmd.append(
+                        "(am start ${modePrefix}-p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1 || " +
+                        "am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1)"
+                    )
                 } else {
-                    launchCmd.append("monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+                    launchCmd.append(
+                        "(am start ${modePrefix}-p ${slot.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
+                        "monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
+                    )
                 }
                 SuShell.exec(launchCmd.toString())
+
+                if (targetRect != null) {
+                    sleepWhileLaunchActive(450L, expectedLaunchGen)
+                    applyBoundsToTaskShell(slot.pkg, targetRect)
+                }
 
                 val launchedNow = System.currentTimeMillis()
                 slot.lastLaunchMs = launchedNow
@@ -954,67 +1007,97 @@ object Rejoiner {
                 slot.launchPendingSinceMs = 0L
             }
 
-            val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(2, 10)) * 1000L
+            val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(1, 10)) * 1000L
             sleepWhileLaunchActive(staggerMs, expectedLaunchGen)
         }
     }
 
-    fun killAllAndStaggeredRejoin(ctx: Context, reason: String = "Manual rejoin") {
+    fun killAllAndStaggeredRejoin(ctx: Context, reason: String = "Manual rejoin", alreadyDeployedLua: Boolean = false) {
         DeltaKeyWatcher.cancel()
         forceStopped.set(false)
-        val gen = sessionGeneration.get()
-        val lGen = launchGeneration.incrementAndGet()
+        launchingNow.set(true)
+        try {
+            val gen = sessionGeneration.get()
+            val lGen = launchGeneration.incrementAndGet()
 
-        deployBridgeLua(ctx, loadConfig(ctx))
-        val killedCount = killAllRobloxInstances()
-        PilotCore.scanRbx(ctx)
-
-        val allClones = discoverClones()
-        val eligible = mutableListOf<CloneSlot>()
-        for (s in allClones) {
-            if (s.paused) continue
-            if (hasLoggedInAccount(ctx, s.pkg)) {
-                eligible.add(s)
-            } else {
-                PilotCore.log("[REJOINER] Skipping ${s.username.ifBlank { s.pkg }} (${s.gameState})")
+            if (!alreadyDeployedLua) {
+                deployBridgeLua(ctx, loadConfig(ctx))
             }
-        }
+            val killedCount = killAllRobloxInstances()
 
-        PilotCore.log("[REJOINER] Killed $killedCount clone(s) -> launching ${eligible.size} logged-in account(s) ($reason)")
-        if (eligible.isEmpty()) return
-
-        val nowTs = System.currentTimeMillis()
-        eligible.forEach { slot ->
-            slot.launchPending = true
-            slot.launchPendingSinceMs = nowTs
-            slot.lastPingMs = 0L
-            slot.lastPresenceCheckMs = 0L
-            slot.lastCpuTicks = -1L
-            slot.frozenTicks = 0
-            slot.notInGameChecks = 0
-            slot.zeroFpsPings = 0
-            slot.reportedOnline = false
-            slot.gameState = "Queued"
-        }
-
-        if (!sleepWhileLaunchActive(400L, lGen)) {
-            eligible.forEach {
-                it.launchPending = false
-                it.launchPendingSinceMs = 0L
-            }
-            return
-        }
-
-        eligible.forEach { slot ->
-            queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = true)
-        }
-
-        launchExec.execute {
-            if (!forceStopped.get() && launchGeneration.get() == lGen) {
-                if (sleepWhileLaunchActive(1600L, lGen)) {
-                    arrangeSmartLayout(ctx, ensureLaunched = false)
+            val allClones = discoverClones().sortedBy { it.pkg }
+            val eligible = mutableListOf<CloneSlot>()
+            for (s in allClones) {
+                if (s.paused) continue
+                if (hasLoggedInAccount(ctx, s.pkg, fastCheck = true)) {
+                    eligible.add(s)
+                } else {
+                    PilotCore.log("[REJOINER] Skipping ${s.username.ifBlank { s.pkg }} (${s.gameState})")
                 }
             }
+
+            // Update PilotCore.cachedScan so !scan / status works immediately without re-scanning
+            PilotCore.cachedScan = allClones.map { s ->
+                val st = when {
+                    s.status == "ACTIVE" && s.username.isNotBlank() -> "ACTIVE"
+                    s.username.isNotBlank() -> "LOGGED OUT"
+                    else -> "EMPTY"
+                }
+                AccInfo(s.pkg, s.username.ifBlank { "Empty" }, st)
+            }
+
+            PilotCore.log("[REJOINER] Stopped $killedCount clone(s) -> launching ${eligible.size} account(s) ($reason)")
+            if (eligible.isEmpty()) return
+
+            // Pre-compute and write App Cloner freeform window bounds BEFORE any clone launches
+            val (rawW, rawH) = PilotCore.getDisplaySize()
+            val rects = computeSmartRects(eligible.size, max(rawW, rawH), min(rawW, rawH))
+            eligible.forEachIndexed { idx, slot ->
+                val r = rects[idx]
+                slot.targetBounds = r
+                syncAppClonerBounds(slot.pkg, r)
+            }
+
+            val nowTs = System.currentTimeMillis()
+            eligible.forEach { slot ->
+                slot.launchPending = true
+                slot.launchPendingSinceMs = nowTs
+                slot.lastPingMs = 0L
+                slot.lastPresenceCheckMs = 0L
+                slot.lastCpuTicks = -1L
+                slot.frozenTicks = 0
+                slot.notInGameChecks = 0
+                slot.zeroFpsPings = 0
+                slot.reportedOnline = false
+                slot.gameState = "Queued"
+            }
+
+            if (!sleepWhileLaunchActive(250L, lGen)) {
+                eligible.forEach {
+                    it.launchPending = false
+                    it.launchPendingSinceMs = 0L
+                }
+                return
+            }
+
+            eligible.forEach { slot ->
+                queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = true, skipAccountVerify = true)
+            }
+
+            launchExec.execute {
+                try {
+                    if (!forceStopped.get() && launchGeneration.get() == lGen) {
+                        if (sleepWhileLaunchActive(1800L, lGen)) {
+                            arrangeSmartLayout(ctx, ensureLaunched = false)
+                        }
+                    }
+                } finally {
+                    launchingNow.set(false)
+                }
+            }
+        } catch (t: Throwable) {
+            launchingNow.set(false)
+            throw t
         }
     }
 
