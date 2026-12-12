@@ -1281,7 +1281,9 @@ object DeltaKeyWatcher {
               [ -n "${'$'}found" ] && dir="${'$'}found"
             fi
             if [ -d "${'$'}dir" ]; then
-              lic=${'$'}(find "${'$'}dir" -maxdepth 1 -type f -iname 'license*' 2>/dev/null | head -n 1)
+              find "${'$'}dir" -maxdepth 1 -type f -iname '*.bak*' -delete 2>/dev/null
+              find /storage/emulated/0/Delta -type f -iname '*.bak*' -delete 2>/dev/null
+              lic=${'$'}(find "${'$'}dir" -maxdepth 1 -type f -iname 'license*' ! -iname '*.bak*' 2>/dev/null | head -n 1)
               target="${'$'}{lic:-${'$'}dir/license}"
               printf '%s' '$safeKey' > "${'$'}target" && chmod 666 "${'$'}target" 2>/dev/null && echo "WRITTEN:${'$'}target"
             else

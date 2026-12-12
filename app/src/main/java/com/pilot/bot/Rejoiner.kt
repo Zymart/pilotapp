@@ -1535,26 +1535,20 @@ object Rejoiner {
         }
 
         // Shared single `dumpsys window windows` pass every 3rd tick (6s):
-        // Checks for a REAL Roblox game/main window (ActivityNativeMain, MainGameActivity, ActivitySplash,
-        // or minimized floating icon) — IGNORING ghost `ActivityProtocolLaunch` trampolines!
+        // ONLY trust output if `Window #` blocks are actually present (never treat a truncated/failed
+        // dumpsys as "zero windows"!). Matches any real Roblox window or minimized overlay icon while
+        // ignoring ghost `ActivityProtocolLaunch` trampolines.
         val checkWindowsThisTick = (tickCount % 3 == 0)
         val liveWindowPkgs: Set<String>? = if (checkWindowsThisTick) {
             val winDump = SuShell.exec("dumpsys window windows 2>/dev/null")
-            if (winDump.isBlank()) null else {
+            if (winDump.length < 400 || !winDump.contains("Window #")) null else {
                 val found = HashSet<String>()
                 val pkgLineRx = Regex("""\b(com\.roblox\.clie[a-zA-Z0-9._]*)\b""")
                 for (block in winDump.split("Window #").drop(1)) {
                     val header = block.lineSequence().firstOrNull().orEmpty()
                     if (header.contains("ActivityProtocolLaunch")) continue
                     val m = pkgLineRx.find(header) ?: pkgLineRx.find(block) ?: continue
-                    val p = m.groupValues[1]
-                    val isRealGameWin = header.contains("$p/com.roblox.client.") ||
-                        block.contains("ty=BASE_APPLICATION") ||
-                        block.contains("ty=APPLICATION") ||
-                        block.contains("ty=1 ") ||
-                        block.contains("APPLICATION_OVERLAY") ||
-                        block.contains("ty=2038")
-                    if (isRealGameWin) found.add(p)
+                    found.add(m.groupValues[1])
                 }
                 found
             }
@@ -1658,20 +1652,29 @@ object Rejoiner {
                 continue
             }
 
-            // Missing-window / dead zombie detector: if after 45s a clone has NO real Roblox game
-            // window and NO minimized icon in `dumpsys window windows` for 3 checks (~18s),
-            // it's a dead persistentApp zombie or ghost ActivityProtocolLaunch -> kill & rejoin!
-            if (sinceLaunch >= 45_000L && slot.noWindowTicks >= 3) {
-                val reasonDesc = "Clone has no live window on screen (${slot.memMb}MB, zombie/closed)"
-                slot.status = "OFFLINE"
-                slot.gameState = "No Window"
-                slot.lastKickReason = reasonDesc
-                slot.reportedOnline = false
+            // Missing-window / dead zombie detector:
+            // ONLY triggers for true dead low-RAM zombies (< 320MB, NO Lua bridge pings, AND Roblox API
+            // confirms NOT in-game!). NEVER kills a live 400-2200MB in-game clone on screen!
+            val hasRecentBridgePing = slot.lastPingMs >= slot.lastLaunchMs &&
+                slot.lastPingMs > 0L && (now - slot.lastPingMs) < 180_000L
+            if (sinceLaunch >= 60_000L && slot.noWindowTicks >= 4 && !hasRecentBridgePing && slot.memMb < 320) {
+                val presCheck = checkRobloxPresence(slot)
+                if (presCheck == 2) {
+                    slot.noWindowTicks = 0
+                } else {
+                    val reasonDesc = "Clone has no live window on screen (${slot.memMb}MB, zombie/closed)"
+                    slot.status = "OFFLINE"
+                    slot.gameState = "No Window"
+                    slot.lastKickReason = reasonDesc
+                    slot.reportedOnline = false
+                    slot.noWindowTicks = 0
+                    PilotCore.log("[REJOINER] ${slot.username} missing from screen (${slot.memMb}MB, no live window) -> rejoining!")
+                    notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining missing clone")
+                    queueStaggeredLaunch(ctx, slot, "No Live Window", gen)
+                    continue
+                }
+            } else if (hasRecentBridgePing || slot.memMb >= 320) {
                 slot.noWindowTicks = 0
-                PilotCore.log("[REJOINER] ${slot.username} missing from screen (${slot.memMb}MB, no live window) -> rejoining!")
-                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining missing clone")
-                queueStaggeredLaunch(ctx, slot, "No Live Window", gen)
-                continue
             }
 
             // Per-PID logcat disconnect check (only after 35s, strictly this clone's exact PID!)
