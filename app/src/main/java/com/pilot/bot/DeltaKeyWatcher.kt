@@ -987,23 +987,36 @@ object DeltaKeyWatcher {
                     ?: cfgNow.targetPlaceId.trim().takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }?.let { "roblox://placeId=$it" }
                     ?: "roblox://placeId=$BASEPLATE_PLACE_ID"
 
-                val allAlreadyRunning = clones.all { it.pkg in runningPkgs } && !redoBaseplateActive
+                val wasRedoBaseplate = redoBaseplateActive
                 redoBaseplateActive = false
 
-                if (!allAlreadyRunning) {
-                    // Some clones were closed or running Baseplate from Redo:
-                    // Cleanly tile & launch ALL logged-in clones into the configured target game first!
-                    PilotCore.log("[DELTA-ACTIVATE] Launching all ${clones.size} clone(s) into target game in tiled positions...")
-                    Rejoiner.killAllRobloxInstances()
-                    runCatching { Thread.sleep(400L) }
-                    Rejoiner.purgeFreeformStacksAndTasks(clones.map { it.pkg })
+                // Compute exact tile rects for all logged-in clones, and ONLY launch clones that are
+                // NOT running (or were stuck on Baseplate from Redo). NEVER kill an already-keyed clone!
+                val info = Rejoiner.getLiveDisplayInfo(appCtx)
+                val rects = Rejoiner.computeSmartRects(clones.size, info.landW, info.landH, appCtx)
+                val clonesToLaunch = mutableListOf<Pair<CloneSlot, Rect>>()
+                clones.forEachIndexed { idx, slot ->
+                    val r = rects[idx]
+                    slot.targetBounds = r
+                    val isAlreadyKeyed = slot.lastPingMs > slot.lastLaunchMs && slot.lastPingMs > 0L
+                    val isRunning = slot.pkg in runningPkgs
+                    if (isAlreadyKeyed && isRunning) {
+                        PilotCore.log("[DELTA-ACTIVATE] Keeping ${slot.pkg.removePrefix("com.roblox.")} (${slot.username}) untouched — already keyed & running!")
+                    } else if (!isRunning || wasRedoBaseplate) {
+                        clonesToLaunch.add(slot to r)
+                    }
+                }
 
-                    val info = Rejoiner.getLiveDisplayInfo(appCtx)
-                    val rects = Rejoiner.computeSmartRects(clones.size, info.landW, info.landH, appCtx)
+                if (clonesToLaunch.isNotEmpty()) {
+                    PilotCore.log("[DELTA-ACTIVATE] Launching ${clonesToLaunch.size} unkeyed/closed clone(s) into target game without disturbing keyed clones...")
+                    if (wasRedoBaseplate) {
+                        // Only stop the non-keyed clones (e.g. Baseplate redo clone), NEVER kill already-keyed clones
+                        val stopCmd = clonesToLaunch.joinToString("; ") { "am force-stop ${it.first.pkg}; killall -9 ${it.first.pkg} 2>/dev/null" }
+                        if (stopCmd.isNotBlank()) SuShell.exec("$stopCmd; sleep 0.35")
+                    }
+                    Rejoiner.purgeFreeformStacksAndTasks(clonesToLaunch.map { it.first.pkg })
 
-                    clones.forEachIndexed { idx, slot ->
-                        val r = rects[idx]
-                        slot.targetBounds = r
+                    clonesToLaunch.forEach { (slot, r) ->
                         Rejoiner.syncAppClonerBounds(slot.pkg, r)
                         SuShell.exec(
                             "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p ${slot.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
