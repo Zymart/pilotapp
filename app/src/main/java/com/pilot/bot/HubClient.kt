@@ -315,11 +315,17 @@ class HubClient(private val ctx: Context) {
             "setup_sync" -> {
                 val ch = pkt.optString("channel_id", "")
                 val wh = pkt.optString("webhook_url", "")
-                val roles = pkt.optString("allowed_roles", "")
+                val roles = when (val rawRoles = pkt.opt("allowed_roles")) {
+                    is JSONArray -> (0 until rawRoles.length())
+                        .map { rawRoles.optString(it).trim() }
+                        .filter { it.isNotEmpty() }
+                        .joinToString(",")
+                    else -> rawRoles?.toString()?.trim().orEmpty()
+                }
                 if (ch.isNotBlank()) PilotCore.saveSsChannel(ctx, ch)
                 if (wh.isNotBlank()) PilotCore.saveWebhookUrl(ctx, wh)
                 if (pkt.has("auto_ss")) PilotCore.saveAutoSsEnabled(ctx, pkt.optBoolean("auto_ss", true))
-                if (roles.isNotBlank()) {
+                if (pkt.has("allowed_roles")) {
                     PilotCore.saveConfig(
                         ctx,
                         PilotCore.getCloud(ctx),
@@ -436,7 +442,7 @@ class HubClient(private val ctx: Context) {
             }
 
             "checkstatus" -> {
-                val query = args.optString("account").trim()
+                val query = args.optString("account").ifBlank { args.optString("target") }.trim()
                 val list = PilotCore.scanRbx(ctx)
                 val q = query.lowercase()
                 val candidates = linkedMapOf<String, AccInfo>()
@@ -534,7 +540,23 @@ class HubClient(private val ctx: Context) {
 
             "autorejoin" -> {
                 val prev = Rejoiner.loadConfig(ctx)
-                val enabled = if (args.has("enabled")) args.optBoolean("enabled") else prev.enabled
+                val action = args.optString("action").trim().lowercase()
+                if (action == "status") {
+                    reply(
+                        reqId, true,
+                        "🔁 Auto-Rejoin Status ($cl)",
+                        "• **Enabled:** `${prev.enabled}` (`Running=${Rejoiner.isRunning()}`, `Paused=${Rejoiner.isPaused()}`)\n" +
+                            "• **FPS Opt:** `${prev.fpsOptimization}`\n• **3D Render Off:** `${prev.render3dOff}`\n• **Target:** `${prev.privateServerLinks.ifBlank { prev.targetPlaceId }.ifBlank { "Auto" }}`",
+                        if (Rejoiner.isRunning()) 0x22C55E else 0x38BDF8
+                    )
+                    return
+                }
+                val enabled = when {
+                    action == "on" || action == "start" -> true
+                    action == "off" || action == "stop" -> false
+                    args.has("enabled") -> args.optBoolean("enabled")
+                    else -> prev.enabled
+                }
                 val fps = if (args.has("fps_opt")) args.optBoolean("fps_opt") else prev.fpsOptimization
                 val r3d = if (args.has("render_3d_off")) args.optBoolean("render_3d_off") else prev.render3dOff
                 val delta = if (args.has("auto_delta")) args.optBoolean("auto_delta") else prev.autoGetDeltaKey
@@ -566,7 +588,7 @@ class HubClient(private val ctx: Context) {
 
             "pause", "resume" -> {
                 val isPause = cmd == "pause"
-                val account = args.optString("account").trim()
+                val account = args.optString("account").ifBlank { args.optString("target") }.trim()
                 if (account.equals("all", true) || account.isEmpty()) {
                     Rejoiner.setPaused(isPause)
                     reply(reqId, true, if (isPause) "⏸️ Paused ($cl)" else "▶️ Resumed ($cl)", "Global Auto-Rejoiner ${if (isPause) "paused" else "resumed"}.", if (isPause) 0xF59E0B else 0x22C55E)
@@ -634,7 +656,7 @@ class HubClient(private val ctx: Context) {
                 val resolvedUser = match?.user ?: targetUser
                 val reqPath = args.optString("file_path").trim()
                 val cfgPath = if (reqPath.isNotEmpty()) reqPath else NousigiConfigManager.ensureDefaultConfig(ctx, resolvedUser)
-                val files = NousigiConfigManager.listUserFiles(resolvedUser)
+                val files = NousigiConfigManager.findAllUserJsonFiles(resolvedUser)
                 val settings = NousigiConfigManager.readSettings(cfgPath)
 
                 val sArr = JSONArray()
@@ -669,8 +691,8 @@ class HubClient(private val ctx: Context) {
             }
 
             "nousigi_toggle" -> {
-                val targetUser = args.optString("account").trim()
-                val settingKey = args.optString("setting_key").trim()
+                val targetUser = args.optString("account").ifBlank { args.optString("user") }.trim()
+                val settingKey = args.optString("setting_key").ifBlank { args.optString("key") }.trim()
                 val reqPath = args.optString("file_path").trim()
                 val cfgPath = reqPath.ifBlank { NousigiConfigManager.ensureDefaultConfig(ctx, targetUser) }
                 NousigiConfigManager.toggleBooleanSetting(ctx, cfgPath, settingKey)
@@ -678,8 +700,8 @@ class HubClient(private val ctx: Context) {
             }
 
             "nousigi_set" -> {
-                val targetUser = args.optString("account").trim()
-                val settingKey = args.optString("setting_key").trim()
+                val targetUser = args.optString("account").ifBlank { args.optString("user") }.trim()
+                val settingKey = args.optString("setting_key").ifBlank { args.optString("key") }.trim()
                 val newVal = args.optString("value", "")
                 val reqPath = args.optString("file_path").trim()
                 val cfgPath = reqPath.ifBlank { NousigiConfigManager.ensureDefaultConfig(ctx, targetUser) }
@@ -735,9 +757,9 @@ class HubClient(private val ctx: Context) {
             }
 
             "xfer_pack" -> {
-                val account = args.optString("account").trim()
+                val account = args.optString("account").ifBlank { args.optString("target") }.trim()
                 val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
-                val match = list.firstOrNull { it.user.equals(account, true) || it.pkg.equals(account, true) }
+                val match = list.firstOrNull { it.user.equals(account, true) || it.pkg.equals(account, true) || it.pkg.endsWith(".$account", true) }
                 if (match == null) {
                     reply(reqId, false, "⚠️ Account Not Found", "No slot matching `$account` on **$cl**.")
                     return
@@ -765,8 +787,8 @@ class HubClient(private val ctx: Context) {
             }
 
             "xfer_unpack" -> {
-                val user = args.optString("user").trim()
-                val dstSlot = args.optString("dst_slot").trim()
+                val user = args.optString("user").ifBlank { "Account" }.trim()
+                val dstSlot = args.optString("dst_slot").ifBlank { args.optString("target") }.trim()
                 val b64 = args.optString("bundle_b64")
                 val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
                 val targetPkg = list.firstOrNull {
@@ -804,7 +826,7 @@ class HubClient(private val ctx: Context) {
             }
 
             "pupdate" -> {
-                val apkUrl = args.optString("apk_url").trim()
+                val apkUrl = args.optString("apk_url").ifBlank { args.optString("url") }.trim()
                 if (apkUrl.isNotEmpty()) PilotCore.saveUpdateUrl(ctx, apkUrl)
                 val msg = AppUpdater.checkAndInstall(ctx, force = true)
                 val ok = msg.contains("Installing", true) || msg.contains("Already up to date", true)
