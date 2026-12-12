@@ -14,14 +14,20 @@ object SessionVault {
     private fun vaultDir(ctx: Context, pkg: String): File =
         File(ctx.filesDir, "session_vault/${pkg.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
 
-    /** Extracts the raw .ROBLOSECURITY cookie from a clone's WebView SQLite/Prefs. */
+    /** Extracts the raw .ROBLOSECURITY cookie from a clone's WebView SQLite/WAL files. */
     fun extractCookie(pkg: String): String {
         val cmd = """
-            for f in /data/data/$pkg/app_webview/Default/Cookies /data/data/$pkg/app_webview/Cookies; do
+            for f in \
+              /data/data/$pkg/app_webview/Default/Network/Cookies \
+              /data/data/$pkg/app_webview/Default/Network/Cookies-wal \
+              /data/data/$pkg/app_webview/Default/Cookies \
+              /data/data/$pkg/app_webview/Default/Cookies-wal \
+              /data/data/$pkg/app_webview/Cookies \
+              /data/data/$pkg/app_webview/Cookies-wal; do
               if [ -f "${'$'}f" ]; then
-                strings "${'$'}f" 2>/dev/null | grep -oE '_\|WARNING:-DO-NOT-SHARE-THIS\.\--[^[:space:]"'"'"']+' | head -n 1
+                grep -aoE '_\|WARNING:-DO-NOT-SHARE-THIS\.?--[A-Za-z0-9_.\-%]{40,}' "${'$'}f" 2>/dev/null | tail -n 1
               fi
-            done
+            done | tail -n 1
         """.trimIndent()
         return SuShell.exec(cmd).trim()
     }

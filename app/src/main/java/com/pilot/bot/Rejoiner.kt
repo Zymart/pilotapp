@@ -444,13 +444,7 @@ object Rejoiner {
     }
 
     fun extractCookieWithWalFallback(pkg: String): String {
-        val primary = SessionVault.extractCookie(pkg)
-        if (primary.length >= 40) return primary
-        val raw = SuShell.exec(
-            "grep -aoE '_\\|WARNING:-DO-NOT-SHARE-THIS--[A-Za-z0-9_.-]{40,}' " +
-            "'/data/data/$pkg/app_webview/Default/Cookies' '/data/data/$pkg/app_webview/Default/Cookies-wal' 2>/dev/null | tail -n 1"
-        ).trim()
-        return if (raw.length >= 40) raw else ""
+        return SessionVault.extractCookie(pkg)
     }
 
     fun readDiskAccount(pkg: String): Pair<String, Long> {
@@ -506,9 +500,10 @@ object Rejoiner {
         slot.pingMs = 0
         slot.lastKickReason = reason.take(160)
 
-        // Kill ONLY this clone without disturbing any other clone windows/processes
-        val pidOut = SuShell.exec("pidof $pkg 2>/dev/null").trim()
-        if (pidOut.isNotEmpty() || wasLiveOrRunning) {
+        // NEVER kill a clone unless Auto-Rejoiner is actively running (so users can freely open/log in manually when stopped)
+        val canKillClone = isRunning() && loadConfig(ctx).enabled && !pausedGlobal.get() && !DeltaKeyWatcher.isFetching()
+        val pidOut = if (canKillClone) SuShell.exec("pidof $pkg 2>/dev/null").trim() else ""
+        if (canKillClone && (pidOut.isNotEmpty() || wasLiveOrRunning)) {
             SuShell.exec("am force-stop $pkg >/dev/null 2>&1; killall -9 $pkg 2>/dev/null")
             val label = knownUser.ifBlank { pkg.removePrefix("com.roblox.") }
             PilotCore.log("[LOGOUT] $label ($reason) — killed ${pkg.removePrefix("com.roblox.")} & removed from console")
@@ -544,15 +539,16 @@ object Rejoiner {
         val cookie = extractCookieWithWalFallback(pkg)
         val (diskUser, diskUid) = readDiskAccount(pkg)
         val histUser = hp.getString(pkg, "").orEmpty()
+        val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
 
-        if (cookie.length >= 40) {
+        if (cookie.length >= 40 || hasDiskSession) {
             val cached = cookieCheckCache[pkg]
-            val cachedOk = cached != null && cached.first == cookie && (now - cached.third) < 15_000L
-            val skipNet = cachedOk || (fastCheck && cached != null && cached.first == cookie)
+            val cachedOk = cookie.length >= 40 && cached != null && cached.first == cookie && (now - cached.third) < 15_000L
+            val skipNet = cookie.length < 40 || cachedOk || (fastCheck && cached != null && cached.first == cookie)
 
             var explicitRevoked = false
             var netUser: String? = null
-            if (!skipNet) {
+            if (!skipNet && cookie.length >= 40) {
                 val outcome = SessionVault.validateCookieDetailed(cookie)
                 when (outcome.status) {
                     SessionVault.CookieStatus.VALID -> {
@@ -594,35 +590,40 @@ object Rejoiner {
                 if (prevStatus == "LOGGED_OUT" || prevStatus == "REVOKED" || prevStatus == "EMPTY") {
                     PilotCore.onSlotsChanged?.invoke()
                 }
-                SessionVault.snapshot(ctx, pkg, resolvedUser)
+                if (cookie.length >= 40) {
+                    SessionVault.snapshot(ctx, pkg, resolvedUser)
+                }
                 return true
             }
         } else {
             cookieCheckCache.remove(pkg)
         }
 
-        val (res, restoredUser) = SessionVault.tryRestore(ctx, pkg)
-        return when (res) {
-            SessionVault.RestoreResult.RESTORED -> {
-                slot.username = restoredUser
-                if (!slot.paused) slot.status = "ACTIVE"
-                if (slot.gameState == "Logged Out" || slot.gameState == "Empty") {
-                    slot.gameState = "Ready"
+        // Only attempt Vault restore when Auto-Rejoiner is running or if no active UI login is in progress
+        if (cookie.length < 40 && !hasDiskSession && isRunning() && !pausedGlobal.get() && !DeltaKeyWatcher.isFetching()) {
+            val (res, restoredUser) = SessionVault.tryRestore(ctx, pkg)
+            when (res) {
+                SessionVault.RestoreResult.RESTORED -> {
+                    slot.username = restoredUser
+                    if (!slot.paused) slot.status = "ACTIVE"
+                    if (slot.gameState == "Logged Out" || slot.gameState == "Empty") {
+                        slot.gameState = "Ready"
+                    }
+                    PilotCore.onSlotsChanged?.invoke()
+                    return true
                 }
-                PilotCore.onSlotsChanged?.invoke()
-                true
-            }
-            SessionVault.RestoreResult.REVOKED -> {
-                val knownUser = histUser.ifEmpty { diskUser }.ifEmpty { slot.username }
-                handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Session logged out / revoked")
-                false
-            }
-            SessionVault.RestoreResult.NO_BACKUP -> {
-                val knownUser = histUser.ifEmpty { diskUser }.ifEmpty { slot.username }
-                handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = knownUser.isEmpty(), reason = "Logged out (no session cookie)")
-                false
+                SessionVault.RestoreResult.REVOKED -> {
+                    val knownUser = histUser.ifEmpty { diskUser }.ifEmpty { slot.username }
+                    handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Session logged out / revoked")
+                    return false
+                }
+                SessionVault.RestoreResult.NO_BACKUP -> Unit
             }
         }
+
+        val knownUser = histUser.ifEmpty { diskUser }.ifEmpty { slot.username }
+        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = knownUser.isEmpty(), reason = "Logged out (no active session)")
+        return false
     }
 
     fun pickBestTestClone(ctx: Context): CloneSlot? {

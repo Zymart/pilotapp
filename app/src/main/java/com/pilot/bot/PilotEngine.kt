@@ -4727,7 +4727,7 @@ class PilotService : Service() {
 
         var last: List<AccInfo>? = null
         syncExec.scheduleAtFixedRate({
-            if (DeltaKeyWatcher.isFetching()) return@scheduleAtFixedRate
+            if (Rejoiner.isLaunching() || DeltaKeyWatcher.isFetching()) return@scheduleAtFixedRate
             val cur = PilotCore.scanRbx(this)
             if (cur != last) {
                 last = cur
