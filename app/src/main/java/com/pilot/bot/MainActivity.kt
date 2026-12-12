@@ -828,18 +828,22 @@ class MainActivity : Activity() {
                 Rejoiner.killAllRobloxInstances()
             }.apply { isDaemon = true; start() }
         } else {
-            if (!PilotCore.hasBotConnectionConfig(this)) {
-                switchTab(1)
-                toast("Configure Bot-Hosting Hub URL in Config first!")
-                return
-            }
+            // Auto-Rejoiner runs independently even if Bot-Hosting Hub is offline or unconfigured!
             cachedRjEnabled = true
             Rejoiner.saveConfig(this, Rejoiner.loadConfig(this).copy(enabled = true))
             isPopulatingFields = true
             autoRejoinSwitch.isChecked = true
             isPopulatingFields = false
-            ensureBotAutoConnected(requestOverlay = true)
+            if (PilotCore.hasBotConnectionConfig(this)) {
+                ensureBotAutoConnected(requestOverlay = true)
+            }
             PilotCore.startService(this, PilotService.ACTION_START_REJOIN)
+            // Also trigger Rejoiner immediately without waiting for Hub connection
+            Thread {
+                runCatching {
+                    if (!Rejoiner.isRunning()) Rejoiner.start(this@MainActivity)
+                }
+            }.apply { isDaemon = true; start() }
             toast("Starting Auto-Rejoin...")
             syncPowerButton()
         }
@@ -1374,7 +1378,6 @@ class MainActivity : Activity() {
         val rjPaused = Rejoiner.isPaused()
         val rjArmed = rjRunning || cachedRjEnabled
         val rjBtnState = when {
-            !hasBotCfg -> 0
             rjRunning && rjPaused -> 1
             rjRunning -> 2
             rjArmed -> 3
@@ -1448,7 +1451,7 @@ class MainActivity : Activity() {
             styleChip(chipAutoSsTv, if (autoSsOn) "● 5m SS On" else "○ 5m SS Off", autoSsOn)
         }
 
-        if (rjRunning || (rjArmed && hasBotCfg)) {
+        if (rjRunning || rjArmed) {
             if (blackConsoleContainer.visibility != View.VISIBLE) {
                 // Keep device in Landscape while Auto-Rejoiner is active so tapping Tae ni Tmaryz
                 // NEVER flips the display to Portrait (720px wide) and shoves tiled clones off-screen!
@@ -1507,7 +1510,7 @@ class MainActivity : Activity() {
                 s.status != "LOGGED_OUT" && s.status != "REVOKED" && s.status != "EMPTY" && s.username.isNotBlank()
             }
             val onlineDisplayCount = displaySlots.count { s ->
-                s.reportedOnline || (s.lastPingMs > 0L && (now - s.lastPingMs) < 60_000L)
+                s.memMb > 0 && (s.reportedOnline || (s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 60_000L))
             }
             val pauseSuffix = if (Rejoiner.isPaused()) "  ·  PAUSED" else ""
             blackHeaderStatsTv.text = "$onlineDisplayCount/${displaySlots.size} ONLINE  ·  RAM ${ramPctVal.toInt()}%$pauseSuffix"
@@ -1573,8 +1576,8 @@ class MainActivity : Activity() {
     private fun buildLiveSlotCard(s: CloneSlot, now: Long, isBlackout: Boolean): LinearLayout {
         val isLoggedOut = s.status == "LOGGED_OUT" || s.status == "REVOKED"
         val isEmpty = s.status == "EMPTY" && s.username.isBlank()
-        val isOnline = !isLoggedOut && !isEmpty &&
-            (s.reportedOnline || (s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L))
+        val isOnline = !isLoggedOut && !isEmpty && s.memMb > 0 &&
+            (s.reportedOnline || (s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L))
 
         val accentHex = when {
             isLoggedOut -> "#EF4444"

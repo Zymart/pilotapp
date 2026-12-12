@@ -44,31 +44,54 @@ object SuShell {
     private var proc: java.lang.Process? = null
     private var writer: BufferedWriter? = null
     private var reader: BufferedReader? = null
+    private val readExec = Executors.newCachedThreadPool()
 
     @Synchronized
-    fun exec(cmd: String): String {
+    fun exec(cmd: String, timeoutMs: Long = 15_000L): String {
         return runCatching {
             if (proc == null || !isAlive(proc!!)) {
-                runCatching { proc?.destroy() }
+                resetLocked()
                 val p = ProcessBuilder("su").redirectErrorStream(true).start()
                 proc = p
                 writer = p.outputStream.bufferedWriter()
                 reader = p.inputStream.bufferedReader()
             }
             val marker = "__PILOT_END_${System.nanoTime()}__"
+            val curReader = reader!!
             writer!!.write("$cmd\necho $marker\n")
             writer!!.flush()
-            val sb = StringBuilder()
-            while (true) {
-                val line = reader!!.readLine() ?: break
-                if (line.contains(marker)) break
-                sb.append(line).append('\n')
+
+            // Hard per-command timeout: prevents ANY hung root command (screencap/dumpsys/pm)
+            // from deadlocking the entire app for 10+ minutes!
+            val fut = readExec.submit<String> {
+                val sb = StringBuilder()
+                while (true) {
+                    val line = curReader.readLine() ?: break
+                    if (line.contains(marker)) break
+                    sb.append(line).append('\n')
+                }
+                sb.toString().trim()
             }
-            sb.toString().trim()
+            try {
+                fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                fut.cancel(true)
+                resetLocked()
+                ""
+            }
         }.getOrElse {
-            proc = null
+            resetLocked()
             ""
         }
+    }
+
+    private fun resetLocked() {
+        runCatching { writer?.close() }
+        runCatching { reader?.close() }
+        runCatching { proc?.destroy() }
+        writer = null
+        reader = null
+        proc = null
     }
 
     fun execLines(cmd: String): List<String> =
@@ -333,7 +356,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.6.4"
+    const val APP_VERSION = "v1.6.5"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -2277,6 +2300,7 @@ class BootReceiver : BroadcastReceiver() {
 
         val appCtx = context.applicationContext
         CrashGuard.install(appCtx)
+        // BootReceiver: ALWAYS start service if Hub configured OR Auto-Rejoiner is enabled/armed (works offline too!)
         val pending = goAsync()
         Thread {
             try {
@@ -2284,7 +2308,8 @@ class BootReceiver : BroadcastReceiver() {
                 runCatching { PilotCore.tryAutoSeedFromDisk(appCtx) }
                 runCatching { DeltaKeyWatcher.attach(appCtx) }
                 runCatching {
-                    if (PilotCore.hasBotConnectionConfig(appCtx) && PilotCore.shouldAutoStart(appCtx)) {
+                    val rejoinArmed = Rejoiner.loadConfig(appCtx).enabled || PilotCore.isRejoinArmedOnDisk()
+                    if (rejoinArmed || (PilotCore.hasBotConnectionConfig(appCtx) && PilotCore.shouldAutoStart(appCtx))) {
                         PilotCore.startService(appCtx)
                     }
                 }

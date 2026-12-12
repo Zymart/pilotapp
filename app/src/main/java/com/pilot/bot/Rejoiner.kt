@@ -281,8 +281,9 @@ object Rejoiner {
         PilotCore.runOffMain { deployBridgeLua(ctx, cfg) }
     }
 
+    // Auto-Rejoiner runs 100% independently — NEVER blocked or killed if Bot-Hosting Hub is offline!
     fun isBotActive(gen: Long? = null): Boolean {
-        if (forceStopped.get() || !PilotCore.isRunning) return false
+        if (forceStopped.get()) return false
         if (gen != null && gen != sessionGeneration.get()) return false
         return true
     }
@@ -353,7 +354,7 @@ object Rejoiner {
     fun killAllRobloxInstances(): Int {
         val all = discoverClones(forceRefresh = true)
         if (all.isEmpty()) return 0
-        SuShell.exec(all.joinToString("; ") { "am force-stop ${it.pkg}" })
+        SuShell.exec(all.joinToString("; ") { "am force-stop ${it.pkg}; killall -9 ${it.pkg} 2>/dev/null" })
         return all.size
     }
 
@@ -1398,12 +1399,9 @@ object Rejoiner {
     }
 
     fun start(ctx: Context) {
-        DeltaKeyWatcher.attach(ctx)
-        if (!PilotCore.isRunning) {
-            PilotCore.log("[REJOINER] Blocked — start Discord Bot first")
-            return
-        }
-        val cfg = loadConfig(ctx)
+        val appCtx = ctx.applicationContext
+        DeltaKeyWatcher.attach(appCtx)
+        val cfg = loadConfig(appCtx)
         if (!cfg.enabled) {
             PilotCore.log("[REJOINER] Disabled in CONFIG")
             return
@@ -1412,16 +1410,19 @@ object Rejoiner {
         pausedGlobal.set(false)
         pausedForDelta.set(false)
         pausedForDeltaSinceMs = 0L
+        launchingNow.set(false)
         val gen = sessionGeneration.incrementAndGet()
         if (!running.compareAndSet(false, true)) return
 
         PilotCore.clearLogs()
+        PilotCore.log("[REJOINER] ⚡ Starting Auto-Rejoiner (standalone + hub-independent)...")
+
+        // Deploy bridge Lua in background so clone launching starts in <1s without waiting!
+        Thread { runCatching { deployBridgeLua(appCtx, cfg) } }.apply { isDaemon = true; start() }
 
         watchdogThread = Thread {
-            PilotCore.log("[REJOINER] Preparing bridge & verifying clone sessions...")
-            runCatching { deployBridgeLua(ctx, cfg) }
-            runCatching { restorePausedState(ctx) }
-            runCatching { launchMissingAndAttachRunning(ctx, reason = "Auto-Rejoiner started", alreadyDeployedLua = true) }
+            runCatching { restorePausedState(appCtx) }
+            runCatching { launchMissingAndAttachRunning(appCtx, reason = "Auto-Rejoiner started", alreadyDeployedLua = true) }
 
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
@@ -1438,12 +1439,12 @@ object Rejoiner {
                     pausedForDeltaSinceMs > 0L && (nowLoop - pausedForDeltaSinceMs) > 15L * 60_000L
                 ) {
                     PilotCore.log("[SELF-HEAL] Delta-key pause timed out (15m) — auto-resuming watchdog!")
-                    DeltaKeyWatcher.clearPendingSentLink(ctx)
+                    DeltaKeyWatcher.clearPendingSentLink(appCtx)
                     setPausedForDelta(false)
                     PilotCore.onSlotsChanged?.invoke()
                 }
                 if (!isPaused() && !DeltaKeyWatcher.isFetching()) {
-                    runCatching { tickWatchdog(ctx, gen, tickCount++) }
+                    runCatching { tickWatchdog(appCtx, gen, tickCount++) }
                 }
             }
             PilotCore.log("[REJOINER] Stopped")
@@ -1455,6 +1456,8 @@ object Rejoiner {
         pausedGlobal.set(false)
         pausedForDelta.set(false)
         pausedForDeltaSinceMs = 0L
+        launchingNow.set(false)
+        lastAnyBridgePingMs = 0L
         sessionGeneration.incrementAndGet()
         launchGeneration.incrementAndGet()
         running.set(false)
@@ -1463,11 +1466,25 @@ object Rejoiner {
         watchdogThread = null
         slots.values.forEach {
             it.launchPending = false
+            it.launchPendingSinceMs = 0L
             it.reportedOnline = false
+            it.lastPingMs = 0L
+            it.lastLaunchMs = 0L
+            it.lastPresenceCheckMs = 0L
+            it.teleportGraceUntilMs = 0L
+            it.lastCpuTicks = -1L
+            it.frozenTicks = 0
+            it.noWindowTicks = 0
+            it.notInGameChecks = 0
+            it.zeroFpsPings = 0
             it.fps = 0
             it.pingMs = 0
             it.memMb = 0
+            if (it.status == "ACTIVE" || it.status == "OFFLINE") {
+                it.gameState = "Stopped"
+            }
         }
+        PilotCore.onSlotsChanged?.invoke()
         PilotCore.log("[REJOINER] Hard-stopped")
     }
 
@@ -1679,8 +1696,8 @@ object Rejoiner {
 
             // True hard OS freeze safeguard: ONLY when CPU is genuinely readable (lastCpuTicks > 0),
             // stayed completely deadlocked at 0 delta for 45+ ticks (~90s of literally 0 CPU),
-            // AND no live Lua bridge ping is arriving!
-            val hasFreshPing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
+            // AND no live Lua bridge ping is arriving AFTER this launch!
+            val hasFreshPing = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
             if (!hasFreshPing && slot.lastCpuTicks > 0L && slot.frozenTicks >= 45 && sinceLaunch >= startupGraceMs) {
                 val reasonDesc = "App hard-frozen (0 CPU activity for ${slot.frozenTicks * 2}s, ${slot.memMb}MB)"
                 slot.status = "OFFLINE"
