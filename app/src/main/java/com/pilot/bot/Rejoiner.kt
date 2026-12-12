@@ -288,16 +288,45 @@ object Rejoiner {
         }
     }
 
-    private fun buildResizeShellCmd(taskId: Int, r: Rect): String {
+    @Volatile private var freeformFlagsApplied = false
+
+    private fun ensureAndroid10FreeformEnabled() {
+        if (freeformFlagsApplied) return
+        freeformFlagsApplied = true
+        SuShell.exec(
+            "settings put global enable_freeform_support 1 >/dev/null 2>&1; " +
+                "settings put global force_resizable_activities 1 >/dev/null 2>&1"
+        )
+    }
+
+    private fun findFreeformStackId(): Int? {
+        val out = SuShell.exec("am stack list 2>/dev/null; cmd activity stack list 2>/dev/null")
+        if (out.isBlank()) return null
+        val idRx = Regex("""Stack\s+id=(\d+)""")
+        for (line in out.lines()) {
+            val m = idRx.find(line) ?: continue
+            if (line.contains("freeform", true) || line.contains("windowingMode=5") || line.contains("mode=5")) {
+                return m.groupValues[1].toIntOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun buildResizeShellCmd(taskId: Int, r: Rect, freeformStackId: Int? = findFreeformStackId()): String {
         val rectArgs = "${r.left} ${r.top} ${r.right} ${r.bottom}"
-        return "(cmd activity task set-windowing-mode $taskId 5 >/dev/null 2>&1 || " +
+        val moveCmd = if (freeformStackId != null) {
+            "(am stack move-task $taskId $freeformStackId true >/dev/null 2>&1 || true); "
+        } else ""
+        return "(am task resizeable $taskId 3 >/dev/null 2>&1 || am task resizeable $taskId 2 >/dev/null 2>&1 || true); " +
+            moveCmd +
+            "(cmd activity task set-windowing-mode $taskId 5 >/dev/null 2>&1 || " +
             "am task set-windowing-mode $taskId 5 >/dev/null 2>&1 || true); " +
-            "(am task resizeable $taskId 3 >/dev/null 2>&1 || true); " +
-            "sleep 0.12; " +
+            "sleep 0.15; " +
             "(am task resize $taskId $rectArgs 2>&1 || cmd activity task resize $taskId $rectArgs 2>&1)"
     }
 
     private fun applyBoundsToTaskShell(pkg: String, r: Rect): Boolean {
+        ensureAndroid10FreeformEnabled()
         var taskId = PilotCore.findTaskId(pkg)
         if (taskId == null) {
             runCatching { Thread.sleep(450L) }
@@ -312,6 +341,7 @@ object Rejoiner {
     }
 
     fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
+        ensureAndroid10FreeformEnabled()
         val (rawW, rawH) = PilotCore.getDisplaySize()
         val w = max(rawW, rawH)
         val h = min(rawW, rawH)
@@ -325,6 +355,7 @@ object Rejoiner {
 
         val rects = computeSmartRects(activeClones.size, w, h)
         var resizedCount = 0
+        var ffStackId = findFreeformStackId()
         activeClones.forEachIndexed { idx, slot ->
             val r = rects[idx]
             slot.targetBounds = r
@@ -344,7 +375,8 @@ object Rejoiner {
             }
 
             if (taskId != null) {
-                val out = SuShell.exec(buildResizeShellCmd(taskId, r)).trim()
+                if (ffStackId == null) ffStackId = findFreeformStackId()
+                val out = SuShell.exec(buildResizeShellCmd(taskId, r, ffStackId)).trim()
                 resizedCount++
                 if (out.contains("error", true) || out.contains("exception", true) || out.contains("unknown", true)) {
                     PilotCore.log("[ARRANGE] ${slot.pkg.removePrefix("com.roblox.")} (#$taskId): ${out.take(100)}")
@@ -1250,6 +1282,7 @@ object Rejoiner {
                 }
 
                 val cfg = loadConfig(ctx)
+                ensureAndroid10FreeformEnabled()
                 val targetRect = slot.targetBounds
                 if (targetRect != null && !alreadyKilled) {
                     syncAppClonerBounds(slot.pkg, targetRect)
