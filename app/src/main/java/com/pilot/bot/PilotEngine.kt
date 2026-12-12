@@ -413,7 +413,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.7.4"
+    const val APP_VERSION = "v1.7.5"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -2330,7 +2330,8 @@ class PilotService : Service() {
                 params["ping"]?.toIntOrNull() ?: 0,
                 params["mem"]?.toIntOrNull() ?: 0,
                 params["jobId"].orEmpty(),
-                params["state"].orEmpty()
+                params["state"].orEmpty(),
+                params["uid"]?.toLongOrNull() ?: 0L
             )
             "/teleport" -> {
                 Rejoiner.onBridgeTeleport(params["user"].orEmpty())

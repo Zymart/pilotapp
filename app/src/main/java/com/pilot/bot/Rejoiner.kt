@@ -842,7 +842,8 @@ object Rejoiner {
         if (slot.userId <= 0L) slot.userId = resolveUserId(slot.username)
         if (slot.userId <= 0L) return -1
 
-        val cookie = extractCookieWithWalFallback(slot.pkg)
+        val cachedCookie = cookieCheckCache[slot.pkg]?.first.orEmpty()
+        val cookie = if (cachedCookie.length >= 40) cachedCookie else extractCookieWithWalFallback(slot.pkg)
         if (requireAuth && cookie.length < 40) return -1
         return runCatching {
             val payload = JSONObject()
@@ -1133,7 +1134,8 @@ object Rejoiner {
         pingMs: Int = 0,
         memMb: Int = 0,
         jobId: String = "",
-        state: String = ""
+        state: String = "",
+        uid: Long = 0L
     ): String {
         val now = System.currentTimeMillis()
         lastAnyBridgePingMs = now
@@ -1150,10 +1152,15 @@ object Rejoiner {
         }
 
         val matched = slots.values.firstOrNull { it.username.equals(user, ignoreCase = true) }
+            ?: (if (uid > 0L) slots.values.firstOrNull { it.userId == uid } else null)
             ?: slots.values.firstOrNull { it.username.isBlank() }
+            // Fallback: if a running slot had a stale/DisplayName username and hasn't pinged yet, bind it instead of dropping pings!
+            ?: slots.values.filter { !it.paused && it.memMb >= 220 && (it.lastPingMs < it.lastLaunchMs || (now - it.lastPingMs) > 60_000L) }
+                .minByOrNull { it.pkg }
         if (matched != null) {
             val prevPlace = matched.placeId
             matched.username = user
+            if (uid > 0L) matched.userId = uid
             if (placeId.isNotBlank() && placeId != "0") {
                 if (prevPlace.isNotBlank() && prevPlace != "0" && prevPlace != placeId) {
                     matched.teleportGraceUntilMs = max(matched.teleportGraceUntilMs, now + 90_000L)
@@ -1772,13 +1779,13 @@ object Rejoiner {
             // -> NEVER check/click Receive Key on this clone!
             // -> If this clone NEVER sent even 1 ping since launch after 150s+, Delta failed to inject/load
             //    on this clone -> simply kill ONLY this clone and rejoin it!
-            if (anyCloneActivelyKeyed && slot.lastPingMs < slot.lastLaunchMs && sinceLaunch >= max(startupGraceMs, 150_000L)) {
+            if (anyCloneActivelyKeyed && slot.lastPingMs < slot.lastLaunchMs && sinceLaunch >= max(startupGraceMs, 180_000L)) {
                 val reasonDesc = "No executor ping after ${sinceLaunch / 1000L}s while sibling clone is keyed & active (${slot.memMb}MB)"
                 slot.status = "OFFLINE"
                 slot.reportedOnline = false
                 slot.gameState = "No Ping -> Rejoin"
                 slot.lastKickReason = reasonDesc.take(160)
-                PilotCore.log("[REJOINER] ${slot.username} didn't ping (${sinceLaunch / 1000L}s) while Delta is keyed -> killing & rejoining this clone!")
+                PilotCore.log("[REJOINER] ${slot.username} didn't ping (${sinceLaunch / 1000L}s) while Delta is keyed -> killing & rejoining ONLY this clone!")
                 notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining unpinged clone")
                 queueStaggeredLaunch(ctx, slot, "No Ping (Delta Keyed)", gen, clearCache = false)
                 continue
@@ -1786,23 +1793,26 @@ object Rejoiner {
 
             // ROBLOX API-FIRST HEALTH CHECK:
             // Check Roblox's own authenticated Presence API every 30s.
-            //   - presence == 2 (IN-GAME) -> healthy (even if Lua script stopped pinging after teleporting into a match!)
+            //   - presence == 2 (IN-GAME) -> healthy
+            //   - presence == 0 while RAM >= 950MB & active CPU -> account privacy hides online status (IN-GAME!)
             //   - presence == -1 (API unavailable) -> keep alive (NEVER false-rejoin!)
-            //   - presence == 0 or 1 (Offline/Home) -> warm nudge at 2/4, rejoin at 4/4!
+            //   - presence == 1 (Home) or presence == 0 with low RAM (< 950MB) -> warm nudge at 2/4, rejoin at 4/4!
             if ((now - slot.lastPresenceCheckMs) > 30_000L) {
                 slot.lastPresenceCheckMs = now
                 val presence = checkRobloxPresence(slot, requireAuth = true)
-                when (presence) {
-                    2 -> {
+                val looksLiveInGameDespiteZeroPresence = presence == 0 && slot.memMb >= 950 && slot.frozenTicks < 10
+                when {
+                    presence == 2 || looksLiveInGameDespiteZeroPresence -> {
                         slot.notInGameChecks = 0
                         slot.status = "ACTIVE"
                         slot.gameState = if (slot.lastPingMs > 0L) "In-Game (API)" else "In-Game (${slot.memMb}MB)"
                         if (!slot.reportedOnline) {
                             slot.reportedOnline = true
-                            PilotCore.log("Online Account - ${slot.username} (Roblox API In-Game, ${slot.memMb}MB)")
+                            val tag = if (presence == 2) "Roblox API In-Game" else "Active In-Game"
+                            PilotCore.log("Online Account - ${slot.username} ($tag, ${slot.memMb}MB)")
                         }
                         // ONLY check for Delta Welcome Back card when ZERO clones on this phone are keyed/pinging,
-                        // AFTER 120s+ grace AND Roblox API confirms IN-GAME (2)!
+                        // AFTER 120s+ grace AND clone is confirmed IN-GAME!
                         val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
                         if (!anyCloneActivelyKeyed &&
                             cfg.autoGetDeltaKey &&
@@ -1817,7 +1827,7 @@ object Rejoiner {
                             return
                         }
                     }
-                    0, 1 -> {
+                    presence == 0 || presence == 1 -> {
                         slot.notInGameChecks++
                         if (slot.notInGameChecks == 2) {
                             // WARM NUDGE FIRST (DO NOT KILL!): if Roblox dropped the cold-start deep link
@@ -2308,6 +2318,7 @@ object Rejoiner {
             pcall(function()
                 req({
                     Url = "http://127.0.0.1:8765/ping?user=" .. enc(lp.Name)
+                        .. "&uid=" .. enc(lp.UserId)
                         .. "&placeId=" .. enc(game.PlaceId)
                         .. "&jobId=" .. enc(game.JobId)
                         .. "&fps=60&ping=" .. initPing .. "&mem=" .. initMem .. "&state=In-Game",
@@ -2531,6 +2542,7 @@ object Rejoiner {
                     local ok, res = pcall(function()
                         return req({
                             Url = "http://127.0.0.1:8765/ping?user=" .. enc(lp.Name)
+                                .. "&uid=" .. enc(lp.UserId)
                                 .. "&placeId=" .. enc(game.PlaceId)
                                 .. "&jobId=" .. enc(game.JobId)
                                 .. "&fps=" .. fps
