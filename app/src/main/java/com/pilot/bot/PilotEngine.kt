@@ -330,7 +330,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.5.5"
+    const val APP_VERSION = "v1.5.6"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -528,55 +528,62 @@ object PilotCore {
         if (!guardianInstalledThisProcess.compareAndSet(false, true)) return
         touchHeartbeat()
         val myPid = android.os.Process.myPid()
+        // Android 10-compatible root guardian:
+        // 1. NEVER calls `am force-stop com.pilot.bot` (zero self-kill!).
+        // 2. Keeps `com.pilot.bot` at oom_score_adj=-1000 (immune to Android lmkd when 3 Roblox clones hit 3.5GB+ RAM).
+        // 3. Keeps active `com.roblox.clien*` main processes at oom_score_adj=0 so lmkd kills Chrome/cached apps FIRST.
+        // 4. Instantly revives `PilotService` if Android lmkd ever terminates `com.pilot.bot`.
         val guardSh = """
             #!/system/bin/sh
             trap '' HUP PIPE INT TERM
-            echo -900 > /proc/${'$'}$/oom_score_adj 2>/dev/null
+            echo -1000 > /proc/${'$'}$/oom_score_adj 2>/dev/null
             rm -f '$GUARDIAN_STOP_FLAG'
-            sleep 20
+            sleep 6
 
             while [ ! -f '$GUARDIAN_STOP_FLAG' ]; do
-              sleep 10
-              [ -f '$GUARDIAN_STOP_FLAG' ] && exit 0
-
-              pid=${'$'}(pidof com.pilot.bot)
+              pid=${'$'}(pidof com.pilot.bot 2>/dev/null)
               if [ -z "${'$'}pid" ]; then
-                rm -f '$HEARTBEAT_FILE' 2>/dev/null
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-                sleep 30
+                sleep 12
                 continue
               fi
 
-              echo -800 > /proc/${'$'}pid/oom_score_adj 2>/dev/null
-              hb=${'$'}(cat '$HEARTBEAT_FILE' 2>/dev/null | tr -dc '0-9')
-              [ -z "${'$'}hb" ] && continue
-              now=${'$'}(date +%s)
-              diff=${'$'}((now - hb))
-              # Only treat as frozen after 4 full minutes without any heartbeat
-              if [ "${'$'}diff" -gt 240 ]; then
-                am force-stop com.pilot.bot >/dev/null 2>&1
-                rm -f '$HEARTBEAT_FILE' 2>/dev/null
-                sleep 2
-                am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-                sleep 30
-              fi
+              for p in ${'$'}pid; do
+                echo -1000 > /proc/${'$'}p/oom_score_adj 2>/dev/null
+              done
+
+              # Protect live Roblox clones from background-cached OOM kills (keep at foreground adj=0)
+              for f in /proc/[0-9]*/cmdline; do
+                pkg=${'$'}(tr '\0' '\n' < "${'$'}f" 2>/dev/null | head -n 1)
+                case "${'$'}pkg" in com.roblox.clien*)
+                  rdir=${'$'}{f%/cmdline}
+                  echo 0 > "${'$'}rdir/oom_score_adj" 2>/dev/null
+                  ;;
+                esac
+              done
+
+              sleep 8
             done
         """.trimIndent()
         val local = File(c.cacheDir, "pilot_watchdog.sh")
         local.writeText(guardSh)
         suOneShot(
-            // Retire the legacy guardian (22s/90s force-stop) from older APKs for good
+            // Retire any legacy guardian (22s/90s force-stop) from older APKs for good
             "touch '$LEGACY_GUARDIAN_STOP_FLAG' 2>/dev/null; " +
             "pkill -f 'pilot_guardian[.]sh' 2>/dev/null; " +
             "rm -f '$LEGACY_GUARDIAN_SCRIPT' '$LEGACY_HEARTBEAT_FILE' 2>/dev/null; " +
             "pkill -f 'pilot_watchdog[.]sh' 2>/dev/null; " +
-            "echo -800 > /proc/$myPid/oom_score_adj 2>/dev/null; " +
+            "echo -1000 > /proc/$myPid/oom_score_adj 2>/dev/null; " +
             "rm -f '$GUARDIAN_STOP_FLAG'; " +
             "cp '${local.absolutePath}' '$GUARDIAN_SCRIPT' && chmod 755 '$GUARDIAN_SCRIPT'"
         )
         local.delete()
+        // Android 10 Toybox does NOT ship `setsid` — fall back cleanly to `nohup` or plain background sh!
         runCatching {
-            ProcessBuilder("su", "-c", "setsid sh '$GUARDIAN_SCRIPT' </dev/null >/dev/null 2>&1 &").start()
+            val launchSh = "if command -v setsid >/dev/null 2>&1; then setsid sh '$GUARDIAN_SCRIPT' </dev/null >/dev/null 2>&1 & " +
+                "elif command -v nohup >/dev/null 2>&1; then nohup sh '$GUARDIAN_SCRIPT' </dev/null >/dev/null 2>&1 & " +
+                "else (sh '$GUARDIAN_SCRIPT' </dev/null >/dev/null 2>&1 &); fi"
+            ProcessBuilder("su", "-c", launchSh).start()
         }
     }
 
