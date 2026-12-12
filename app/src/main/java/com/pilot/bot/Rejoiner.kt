@@ -1288,23 +1288,169 @@ object Rejoiner {
         "277", "278", "279", "280", "291", "292", "524", "529", "772", "773"
     )
 
-    private fun detectOnScreenErrorForSlot(pkg: String, pid: Int = 0): Pair<String, String>? {
+    private fun detectOnScreenErrorForSlot(pkg: String, pid: Int = 0, launchMs: Long = 0L): Pair<String, String>? {
         val resolvedPid = if (pid > 0) pid else {
             SuShell.exec("pidof $pkg 2>/dev/null").trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull() ?: 0
         }
-        if (resolvedPid <= 0) return null
-        val out = SuShell.exec(
-            "logcat -d --pid=$resolvedPid -t 80 2>/dev/null | grep -iE 'Error Code:|ErrorCode|TeleportInitFailed|Join Error|Disconnected' | tail -n 6"
-        )
-        if (out.isBlank()) return null
         val errCodeRx = Regex("""(?:Error\s*Code|ErrorCode)[:=\s]+(\d{3,4})""", RegexOption.IGNORE_CASE)
-        val hits = errCodeRx.findAll(out).toList()
-        val code = hits.lastOrNull()?.groupValues?.get(1).orEmpty()
-        if (code in REAL_DISCONNECT_CODES) {
-            val line = out.lines().lastOrNull { it.contains(code) }.orEmpty().take(160)
-            return code to line
+
+        // 1. Check per-PID Android logcat
+        if (resolvedPid > 0) {
+            val out = SuShell.exec(
+                "logcat -d --pid=$resolvedPid -t 120 2>/dev/null | grep -iE 'Error Code:|ErrorCode|TeleportInitFailed|Join Error|Disconnected|kicked|failed to load' | tail -n 8"
+            )
+            if (out.isNotBlank()) {
+                val code = errCodeRx.findAll(out).lastOrNull()?.groupValues?.get(1).orEmpty()
+                if (code in REAL_DISCONNECT_CODES) {
+                    val line = out.lines().lastOrNull { it.contains(code) }.orEmpty().take(160)
+                    return code to line
+                }
+            }
+        }
+
+        // 2. Check Roblox's own internal `.log` file (Roblox v2.747+ writes Error Code 267 /
+        // "Game failed to load, please rejoin!" / "Connection lost" here even when logcat is quiet!)
+        // Only inspect logs modified AFTER this clone launched so old sessions never false-trigger.
+        val launchEpochSec = if (launchMs > 0L) (launchMs / 1000L) else 0L
+        val logOut = SuShell.exec(
+            "f=\$(ls -t '/data/data/$pkg/files/appData/logs/'*.log '/storage/emulated/0/Android/data/$pkg/files/logs/'*.log 2>/dev/null | head -n 1); " +
+                "if [ -n \"\$f\" ]; then " +
+                "mt=\$(stat -c %Y \"\$f\" 2>/dev/null || echo 0); " +
+                "if [ \"\$mt\" -ge $launchEpochSec ]; then " +
+                "tail -n 60 \"\$f\" 2>/dev/null | grep -iE 'Error Code:|ErrorCode|kicked|failed to load|Connection lost|Disconnected|Lost connection' | tail -n 6; " +
+                "fi; fi"
+        )
+        if (logOut.isNotBlank()) {
+            val code = errCodeRx.findAll(logOut).lastOrNull()?.groupValues?.get(1).orEmpty()
+            if (code in REAL_DISCONNECT_CODES) {
+                val line = logOut.lines().lastOrNull { it.contains(code) }.orEmpty().take(160)
+                return code to line
+            }
+            if (logOut.contains("failed to load", ignoreCase = true) ||
+                logOut.contains("You have been kicked", ignoreCase = true)
+            ) {
+                val line = logOut.lines().lastOrNull().orEmpty().take(160)
+                return "267" to line
+            }
         }
         return null
+    }
+
+    /**
+     * Live visual detector for Roblox's centered gray "Disconnected" modal (`#393B3D`) with a
+     * solid bright-white `[ Leave ]` or `[ Reconnect ]` button (catches Error 267 "Game failed
+     * to load", Error 277/278/279/524/529 EVEN when `pilot_bridge.lua` never loaded!).
+     * Empirically verified on real screenshots: Disconnected modal scores gray=0.90, whiteMax=1.00;
+     * healthy in-game & Delta Welcome Back clones score gray=0.00-0.01, whiteMax=0.00.
+     */
+    private fun detectDisconnectedModalInBitmap(bmp: android.graphics.Bitmap, box: Rect): Boolean {
+        val bL = box.left.coerceIn(0, bmp.width - 2)
+        val bT = box.top.coerceIn(0, bmp.height - 2)
+        val bR = box.right.coerceIn(bL + 2, bmp.width)
+        val bB = box.bottom.coerceIn(bT + 2, bmp.height)
+        val bW = bR - bL
+        val bH = bB - bT
+        if (bW < 180 || bH < 100) return false
+
+        val step = if (bW >= 700 || bH >= 400) 4 else 2
+        val cx1 = bL + (bW * 0.25f).toInt()
+        val cx2 = bL + (bW * 0.75f).toInt()
+        val cy1 = bT + (bH * 0.14f).toInt()
+        val cy2 = bT + (bH * 0.68f).toInt()
+        var grayCount = 0
+        var grayTot = 0
+        var y = cy1
+        while (y <= cy2) {
+            var x = cx1
+            while (x <= cx2) {
+                val px = bmp.getPixel(x, y)
+                val r = android.graphics.Color.red(px)
+                val g = android.graphics.Color.green(px)
+                val b = android.graphics.Color.blue(px)
+                grayTot++
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                if (r in 44..80 && (maxC - minC) <= 10) grayCount++
+                x += step
+            }
+            y += step
+        }
+        val grayRatio = if (grayTot > 0) grayCount.toFloat() / grayTot.toFloat() else 0f
+        if (grayRatio < 0.48f) return false
+
+        val wy1 = bT + (bH * 0.66f).toInt()
+        val wy2 = (bT + (bH * 0.94f).toInt()).coerceAtMost(bB - 1)
+        val wx1 = bL + (bW * 0.24f).toInt()
+        val wx2 = bL + (bW * 0.76f).toInt()
+        val rx1 = bL + (bW * 0.50f).toInt()
+        val rx2 = bL + (bW * 0.75f).toInt()
+
+        var whiteRows = 0
+        var bestFullWhite = 0f
+        var bestRightWhite = 0f
+        var wy = wy1
+        while (wy <= wy2) {
+            var wFull = 0
+            var tFull = 0
+            var wRight = 0
+            var tRight = 0
+            var wx = wx1
+            while (wx <= wx2) {
+                val px = bmp.getPixel(wx, wy)
+                val isWhite = android.graphics.Color.red(px) >= 215 &&
+                    android.graphics.Color.green(px) >= 215 &&
+                    android.graphics.Color.blue(px) >= 215
+                tFull++
+                if (isWhite) wFull++
+                if (wx in rx1..rx2) {
+                    tRight++
+                    if (isWhite) wRight++
+                }
+                wx += 2
+            }
+            val fullFrac = if (tFull > 0) wFull.toFloat() / tFull.toFloat() else 0f
+            val rightFrac = if (tRight > 0) wRight.toFloat() / tRight.toFloat() else 0f
+            if (fullFrac > bestFullWhite) bestFullWhite = fullFrac
+            if (rightFrac > bestRightWhite) bestRightWhite = rightFrac
+            if (fullFrac >= 0.72f || rightFrac >= 0.72f) whiteRows++
+            wy += 2
+        }
+        val totalScanRows = max(1, (wy2 - wy1) / 2)
+        val whiteRowFrac = whiteRows.toFloat() / totalScanRows.toFloat()
+        return (bestFullWhite >= 0.75f || bestRightWhite >= 0.72f) && whiteRowFrac >= 0.10f
+    }
+
+    /** Captures ONE shared screen bitmap and returns the set of clone packages showing a Disconnected popup. */
+    private fun scanClonesShowingDisconnectedModal(ctx: Context, candidates: List<CloneSlot>): Set<String> {
+        if (candidates.isEmpty()) return emptySet()
+        val ts = System.nanoTime()
+        val tmpPath = "/data/local/tmp/pilot_dcscan_$ts.png"
+        val localFile = File(ctx.cacheDir, "dcscan_$ts.png")
+        try {
+            SuShell.exec(
+                "rm -f '$tmpPath'; (screencap -p '$tmpPath' 2>/dev/null || screencap -p > '$tmpPath' 2>/dev/null); " +
+                    "if [ -s '$tmpPath' ]; then cp '$tmpPath' '${localFile.absolutePath}' && chmod 666 '${localFile.absolutePath}'; fi; " +
+                    "rm -f '$tmpPath'"
+            )
+            if (!localFile.exists() || localFile.length() < 1024L) return emptySet()
+            val bmp = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath) ?: return emptySet()
+            try {
+                val hits = HashSet<String>()
+                for (slot in candidates) {
+                    val box = PilotCore.findLiveActivityWindowBounds(slot.pkg) ?: slot.targetBounds ?: continue
+                    if (detectDisconnectedModalInBitmap(bmp, box)) {
+                        hits.add(slot.pkg)
+                    }
+                }
+                return hits
+            } finally {
+                bmp.recycle()
+            }
+        } catch (_: Throwable) {
+            return emptySet()
+        } finally {
+            runCatching { localFile.delete() }
+        }
     }
 
     private fun notifyDisconnectAlert(ctx: Context, slot: CloneSlot, reasonText: String, actionTaken: String) {
@@ -1586,6 +1732,19 @@ object Rejoiner {
             s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 180_000L
         }
 
+        // Shared visual Disconnected-modal check every 8th tick (~16s) across ALL live running clones:
+        // Catches Error 267 ("Game failed to load, please rejoin!"), Error 277/278/279/524/529 EVEN if
+        // Delta never loaded `pilot_bridge.lua` and even while RAM is still > 1,000 MB!
+        val visualDcPkgs: Set<String> = if (tickCount % 8 == 0) {
+            val scanTargets = list.filter { s ->
+                !s.paused && !s.launchPending &&
+                    liveMemMap.containsKey(s.pkg) &&
+                    (now - s.lastLaunchMs) >= 25_000L &&
+                    now >= s.teleportGraceUntilMs
+            }
+            if (scanTargets.isNotEmpty()) scanClonesShowingDisconnectedModal(ctx, scanTargets) else emptySet()
+        } else emptySet()
+
         val startupGraceMs = cfg.startupGraceSec.coerceIn(120, 360) * 1000L
         val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(180, 600) * 1000L
 
@@ -1703,12 +1862,20 @@ object Rejoiner {
                 slot.noWindowTicks = 0
             }
 
-            // Per-PID logcat disconnect check (only after 35s, strictly this clone's exact PID!)
-            if (tickCount % 5 == 0 && sinceLaunch >= 35_000L && now >= slot.teleportGraceUntilMs) {
-                val pidErr = detectOnScreenErrorForSlot(slot.pkg, pidNow)
+            // Visual Disconnected-modal OR per-PID/log-file disconnect check (runs after just 25s so
+            // Error 267 "Game failed to load, please rejoin!" is caught immediately even during startup grace!)
+            val visualDcHit = slot.pkg in visualDcPkgs
+            val runLogErrCheck = visualDcHit || (tickCount % 5 == 0 && sinceLaunch >= 25_000L && now >= slot.teleportGraceUntilMs)
+            if (runLogErrCheck) {
+                val pidErr = detectOnScreenErrorForSlot(slot.pkg, pidNow, slot.lastLaunchMs)
+                    ?: if (visualDcHit) ("267" to "Disconnected popup detected on screen (Leave / Reconnect dialog)") else null
                 if (pidErr != null) {
                     val code = pidErr.first
-                    val reasonDesc = describeDisconnectReason(code, pidErr.second)
+                    val reasonDesc = if (visualDcHit && pidErr.second.startsWith("Disconnected popup")) {
+                        "Disconnected popup on screen (Error 267 / Kicked / Lost Connection)"
+                    } else {
+                        describeDisconnectReason(code, pidErr.second)
+                    }
                     if (code == "273") {
                         slot.paused = true
                         slot.status = "PAUSED"
@@ -1718,7 +1885,7 @@ object Rejoiner {
                     } else if (code == "268") {
                         slot.cooldownUntilMs = now + 600_000L
                         slot.status = "COOLDOWN"
-                        SuShell.exec("am force-stop ${slot.pkg} && rm -rf /data/data/${slot.pkg}/cache/* 2>/dev/null")
+                        SuShell.exec(buildExactStopPackageCmd(slot.pkg) + "; rm -rf /data/data/${slot.pkg}/cache/* 2>/dev/null")
                         notifyDisconnectAlert(ctx, slot, reasonDesc, "Paused slot for 10m cooldown + cleared cache.")
                         continue
                     } else {
@@ -1726,9 +1893,9 @@ object Rejoiner {
                         slot.gameState = "Disconnected ($code)"
                         slot.lastKickReason = reasonDesc.take(160)
                         slot.reportedOnline = false
-                        PilotCore.log("[REJOINER] ${slot.username} error code $code -> instant rejoin!")
-                        notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
-                        queueStaggeredLaunch(ctx, slot, "Error $code", gen, clearCache = true)
+                        PilotCore.log("[REJOINER] ${slot.username} disconnected ($code${if (visualDcHit) ", visual modal" else ""}) -> rejoining ONLY this clone!")
+                        notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining ONLY this clone (cache cleared)")
+                        queueStaggeredLaunch(ctx, slot, "Disconnected ($code)", gen, clearCache = true)
                         continue
                     }
                 }
