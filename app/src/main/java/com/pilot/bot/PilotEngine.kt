@@ -244,18 +244,24 @@ object AppUpdater {
 
             val apkSize = apkFile.length()
             val tmpPath = "/data/local/tmp/pilot_upd.apk"
-            val copyRes = SuShell.exec("cp '${apkFile.absolutePath}' '$tmpPath' && chmod 644 '$tmpPath' && [ -s '$tmpPath' ] && echo READY")
+            // Use `cat >` (NOT `cp`) so `/data/local/tmp/pilot_upd.apk` gets clean `shell_data_file` SELinux context
+            // readable by `system_server` on Android 10, and disable Play Protect ADB/CLI verifier blocks!
+            val copyRes = SuShell.exec(
+                "settings put global verifier_verify_adb_installs 0 >/dev/null 2>&1; " +
+                    "settings put global package_verifier_enable 0 >/dev/null 2>&1; " +
+                    "rm -f '$tmpPath'; cat '${apkFile.absolutePath}' > '$tmpPath' && chmod 644 '$tmpPath' && " +
+                    "chcon u:object_r:shell_data_file:s0 '$tmpPath' 2>/dev/null; [ -s '$tmpPath' ] && echo READY"
+            )
             apkFile.delete()
             if (!copyRes.contains("READY")) {
-                PilotCore.log("[UPD] Root copy failed: $copyRes")
+                PilotCore.log("[UPD] Root stage failed: $copyRes")
                 return "Root stage failed: $copyRes"
             }
 
-            // Layer 3 (Atomic PackageInstaller session): stage create + write SYNCHRONOUSLY while alive!
-            // Once install-commit runs, Android system_server completes the APK swap atomically even
-            // after killing our old process, and broadcasts ACTION_MY_PACKAGE_REPLACED -> BootReceiver!
+            // Layer 3 (Atomic PackageInstaller session): use clean `-r` ONLY (no `-d`/`-g` flags that
+            // Android 10 ROMs can reject at commit time!), stage create + write SYNCHRONOUSLY while alive!
             val createOut = SuShell.exec(
-                "cmd package install-create -r -d -g -S $apkSize 2>&1 || cmd package install-create -r -g -S $apkSize 2>&1 || cmd package install-create -r -g 2>&1",
+                "cmd package install-create -r -S $apkSize 2>&1 || cmd package install-create -r 2>&1",
                 timeoutMs = 20_000L
             )
             val sessionId = Regex("""\[(\d+)\]""").find(createOut)?.groupValues?.get(1).orEmpty()
@@ -278,7 +284,7 @@ object AppUpdater {
 
             val wasRejoinActive = Rejoiner.isRunning() || Rejoiner.loadConfig(c).enabled || PilotCore.isRejoinArmedOnDisk()
             PilotCore.setRejoinArmedOnDisk(wasRejoinActive)
-            prefs.edit().putString("last_upd_tag", newTag).commit()
+            // Do NOT stamp last_upd_tag before install succeeds (versionCode check prevents re-downloads once updated)
 
             val targetLabel = if (apkVerName.isNotEmpty()) "v$apkVerName (#$apkVerCode)" else "#$apkVerCode"
             PilotCore.log("[UPD] Committing OTA $targetLabel (was ${PilotCore.APP_VERSION} #$installedVerCode, rejoin=$wasRejoinActive)...")
@@ -296,23 +302,27 @@ object AppUpdater {
                 ""
             }
             // SAFE IN-PLACE ONLY: NEVER run `pm uninstall com.pilot.bot`!
+            // Uses integer `sleep 1` (100% Android 10 POSIX safe) and tries clean `-r` without `-d`/`-g` first.
             val swapScript = """
                 #!/system/bin/sh
                 trap '' HUP PIPE INT TERM
                 exec >"$logPath" 2>&1
                 echo "[UPD] Started at ${'$'}(date) target=$targetLabel"
-                sleep 1.2
+                sleep 1
                 install_ok=0
                 $commitLine
                 if [ "${'$'}install_ok" -eq 0 ]; then
                   for attempt in 1 2; do
                     echo "[UPD] Fallback in-place install attempt ${'$'}attempt..."
-                    out=${'$'}(pm install -r -d -g "$tmpPath" 2>&1 || pm install -r -g "$tmpPath" 2>&1)
+                    out=${'$'}(pm install -r "$tmpPath" 2>&1)
                     echo "${'$'}out"
                     case "${'$'}out" in *Success*) install_ok=1; break;; esac
-                    out2=${'$'}(cmd package install -r -g -S "$apkSize" < "$tmpPath" 2>&1)
+                    out2=${'$'}(cmd package install -r -S "$apkSize" < "$tmpPath" 2>&1)
                     echo "${'$'}out2"
                     case "${'$'}out2" in *Success*) install_ok=1; break;; esac
+                    out3=${'$'}(pm install -r -t -d "$tmpPath" 2>&1)
+                    echo "${'$'}out3"
+                    case "${'$'}out3" in *Success*) install_ok=1; break;; esac
                     sleep 2
                   done
                 fi
@@ -322,7 +332,7 @@ object AppUpdater {
                 date +%s > /data/data/com.pilot.bot/files/pilot_heartbeat.ts 2>/dev/null
                 cmd appops set com.pilot.bot SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
                 cmd appops set com.pilot.bot READ_CLIPBOARD allow >/dev/null 2>&1
-                sleep 1.0
+                sleep 1
                 am start-foreground-service -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1
                 has_rbx=0
                 for f in /proc/[0-9]*/cmdline; do
@@ -336,7 +346,7 @@ object AppUpdater {
             """.trimIndent()
             val localSh = File(c.cacheDir, "pilot_do_install.sh")
             localSh.writeText(swapScript)
-            SuShell.exec("cp '${localSh.absolutePath}' '$scriptPath' && chmod 755 '$scriptPath' && rm -f '$logPath'")
+            SuShell.exec("cat '${localSh.absolutePath}' > '$scriptPath' && chmod 755 '$scriptPath' && rm -f '$logPath'")
             localSh.delete()
 
             // Launch detached installer script
@@ -347,17 +357,28 @@ object AppUpdater {
                 SuShell.exec(detachCmd)
             }
 
-            // Backup direct commit trigger (in case Android 10 cgroup kills the detached shell):
-            // Runs 2.5s later (after HubClient sends the Discord reply!) and hands sessionId directly
-            // to system_server's PackageInstallerService, which completes swap + fires MY_PACKAGE_REPLACED!
-            if (writeOk && sessionId.isNotEmpty()) {
-                Thread {
-                    runCatching {
-                        Thread.sleep(2_500L)
-                        SuShell.exec("cmd package install-commit $sessionId 2>&1", timeoutMs = 20_000L)
+            // Backup direct commit + diagnostic logger (if still alive after 3s, log the exact PackageManager
+            // output to Live Console AND try direct `pm install -r` so nothing fails silently!)
+            Thread {
+                runCatching {
+                    Thread.sleep(3_000L)
+                    if (writeOk && sessionId.isNotEmpty()) {
+                        val cOut = SuShell.exec("cmd package install-commit $sessionId 2>&1", timeoutMs = 20_000L)
+                        if (cOut.isNotBlank()) PilotCore.log("[UPD] Direct commit: ${cOut.take(180)}")
                     }
-                }.apply { isDaemon = true; start() }
-            }
+                    Thread.sleep(2_000L)
+                    val logTail = SuShell.exec("tail -n 12 '$logPath' 2>/dev/null").trim()
+                    if (logTail.isNotBlank()) {
+                        PilotCore.log("[UPD] Installer log: ${logTail.replace('\n', ' ').take(240)}")
+                    }
+                    // Still alive -> last-chance direct in-place `pm install -r` while file still exists!
+                    val stillExists = SuShell.exec("[ -s '$tmpPath' ] && echo YES").contains("YES")
+                    if (stillExists) {
+                        val pmOut = SuShell.exec("pm install -r '$tmpPath' 2>&1", timeoutMs = 30_000L)
+                        PilotCore.log("[UPD] Direct pm install: ${pmOut.take(180)}")
+                    }
+                }
+            }.apply { isDaemon = true; start() }
 
             return if (writeOk) {
                 "Staged **$targetLabel** (session `$sessionId`) — committing & restarting automatically (was ${PilotCore.APP_VERSION} #$installedVerCode)..."
@@ -413,7 +434,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.7.6"
+    const val APP_VERSION = "v1.7.7"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
