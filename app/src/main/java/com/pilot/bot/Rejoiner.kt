@@ -643,7 +643,7 @@ object Rejoiner {
         }.getOrDefault(0L)
     }
 
-    private fun checkRobloxPresence(slot: CloneSlot): Int {
+    internal fun checkRobloxPresence(slot: CloneSlot): Int {
         if (slot.username.isBlank()) return -1
         if (slot.userId <= 0L) slot.userId = resolveUserId(slot.username)
         if (slot.userId <= 0L) return -1

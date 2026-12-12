@@ -827,21 +827,70 @@ object DeltaKeyWatcher {
         return null
     }
 
+    private fun getCloneMemMb(pkg: String): Int {
+        val out = SuShell.exec(
+            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
+                "if [ \"\$p\" = '$pkg' ]; then d=\${f%/cmdline}; awk '/VmRSS:/ {print int(\$2/1024)}' \"\$d/status\" 2>/dev/null; fi; done | sort -rn | head -n 1"
+        ).trim()
+        return out.toIntOrNull() ?: 0
+    }
+
     /**
-     * Brings `clone` to the foreground (so Chrome or other windows can never cover it),
-     * enters `safeShellKey` ONCE into Delta's "Enter key" box, and presses "Continue".
+     * Waits until `clone` is actually IN-GAME (not on Roblox Home!) so Delta's "Welcome Back!"
+     * key prompt is rendered before we tap Enter key + Continue. If the clone is sitting on
+     * Roblox Home, sends the game VIEW deep-link (NEVER ACTION_MAIN!) so it joins the game first.
+     */
+    private fun waitUntilCloneInGameForKey(clone: CloneSlot, targetUri: String) {
+        val slotLabel = clone.pkg.removePrefix("com.roblox.")
+        var sentDeepLink = false
+        val start = System.currentTimeMillis()
+        val deadline = start + 50_000L
+
+        while (System.currentTimeMillis() < deadline) {
+            // Already pinging Lua bridge -> already keyed and in-game!
+            if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) return
+
+            val mem = getCloneMemMb(clone.pkg)
+            val presence = Rejoiner.checkRobloxPresence(clone)
+            val elapsedSec = (System.currentTimeMillis() - start) / 1000L
+
+            if (presence == 2 && mem >= 260) {
+                PilotCore.log("[DELTA-ACTIVATE] $slotLabel is IN-GAME (${mem}MB, ${elapsedSec}s) -> waiting 5s for Delta UI...")
+                runCatching { Thread.sleep(5_000L) }
+                return
+            }
+
+            // If clone is on Roblox Home (presence == 1) or low RAM after 10s, push VIEW deep-link so it joins the game!
+            if (!sentDeepLink && (presence == 1 || (elapsedSec >= 10L && mem in 1..320))) {
+                sentDeepLink = true
+                PilotCore.log("[DELTA-ACTIVATE] $slotLabel is on Home (${mem}MB, presence=$presence) -> joining game via deep-link...")
+                SuShell.exec(
+                    "(am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
+                        "am start -p ${clone.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1)"
+                )
+                runCatching { Thread.sleep(4_000L) }
+                continue
+            }
+
+            // Fallback if Presence API is rate-limited (-1) but RAM confirms game loaded (>= 450MB)
+            if (presence < 0 && mem >= 450 && elapsedSec >= 18L) {
+                PilotCore.log("[DELTA-ACTIVATE] $slotLabel loaded (${mem}MB) -> waiting 4s for Delta UI...")
+                runCatching { Thread.sleep(4_000L) }
+                return
+            }
+
+            runCatching { Thread.sleep(3_000L) }
+        }
+        PilotCore.log("[DELTA-ACTIVATE] $slotLabel wait timeout -> proceeding to enter key")
+    }
+
+    /**
+     * Focuses `clone` via its own tiled window (NEVER sending ACTION_MAIN which kicks Roblox
+     * back to the Home screen!), enters `safeShellKey` ONCE into Delta's "Enter key" box,
+     * and presses "Continue".
      */
     private fun enterKeyAndContinueInClone(appCtx: Context, clone: CloneSlot, safeShellKey: String) {
         val slotLabel = clone.pkg.removePrefix("com.roblox.")
-
-        // Bring this specific clone to front without restarting it (restores it above Chrome / other clones!)
-        SuShell.exec(
-            "am force-stop com.android.chrome >/dev/null 2>&1; " +
-                "(am start -p ${clone.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER --activity-reorder-to-front --activity-single-top >/dev/null 2>&1 || " +
-                "monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
-        )
-        runCatching { Thread.sleep(850L) }
-
         val box = resolveBestCloneContentBox(appCtx, clone.pkg, clone.targetBounds)
         val contentTop = box.top
         val contentW = box.width().coerceAtLeast(240)
@@ -849,7 +898,7 @@ object DeltaKeyWatcher {
 
         PilotCore.log("[DELTA-ACTIVATE] Entering key in $slotLabel (${clone.username}) box=[${box.left},${box.top},${box.right},${box.bottom}]")
 
-        // 0. Focus this clone safely by pressing the "Welcome Back!" header
+        // 0. Focus this tiled clone safely by pressing its "Welcome Back!" header (does NOT kick to Roblox Home!)
         val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
         val focusY = (contentTop + (contentH * 0.210f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
         pressScreen(focusX, focusY, holdMs = 90)
@@ -933,6 +982,11 @@ object DeltaKeyWatcher {
                     "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
                 ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
 
+                val cfgNow = Rejoiner.loadConfig(appCtx)
+                val targetUri = cfgNow.privateServerLinks.split(",", "\n").map { it.trim() }.firstOrNull { it.startsWith("http", true) }
+                    ?: cfgNow.targetPlaceId.trim().takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }?.let { "roblox://placeId=$it" }
+                    ?: "roblox://placeId=$BASEPLATE_PLACE_ID"
+
                 val allAlreadyRunning = clones.all { it.pkg in runningPkgs } && !redoBaseplateActive
                 redoBaseplateActive = false
 
@@ -946,10 +1000,6 @@ object DeltaKeyWatcher {
 
                     val info = Rejoiner.getLiveDisplayInfo(appCtx)
                     val rects = Rejoiner.computeSmartRects(clones.size, info.landW, info.landH, appCtx)
-                    val cfg = Rejoiner.loadConfig(appCtx)
-                    val targetUri = cfg.privateServerLinks.split(",", "\n").map { it.trim() }.firstOrNull { it.startsWith("http", true) }
-                        ?: cfg.targetPlaceId.trim().takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }?.let { "roblox://placeId=$it" }
-                        ?: "roblox://placeId=$BASEPLATE_PLACE_ID"
 
                     clones.forEachIndexed { idx, slot ->
                         val r = rects[idx]
@@ -962,20 +1012,23 @@ object DeltaKeyWatcher {
                         )
                         slot.lastLaunchMs = System.currentTimeMillis()
                         slot.lastPingMs = 0L
-                        runCatching { Thread.sleep(1_400L) }
+                        runCatching { Thread.sleep(2_000L) }
                         Rejoiner.ensureCloneTaskFullscreen(slot.pkg)
                     }
 
-                    // Wait for Roblox + Delta "Welcome Back!" panel to load across all launched clones
-                    PilotCore.log("[DELTA-ACTIVATE] Waiting 18s for Delta key panel to load on all ${clones.size} clone(s)...")
-                    runCatching { Thread.sleep(18_000L) }
+                    // Initial settle wait before per-clone IN-GAME readiness check
+                    runCatching { Thread.sleep(10_000L) }
                 }
 
-                // Enter the Delta key ONCE + click Continue in EVERY logged-in clone!
+                // Wait for EACH clone to actually be IN-GAME (not on Roblox Home!), then enter key ONCE + Continue!
                 for (clone in clones) {
-                    // Skip a clone only if it is already actively pinging Lua bridge (already keyed!)
                     if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
                         PilotCore.log("[DELTA-ACTIVATE] ${clone.pkg.removePrefix("com.roblox.")} already keyed & running bridge — skipping")
+                        keyedCount++
+                        continue
+                    }
+                    waitUntilCloneInGameForKey(clone, targetUri)
+                    if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
                         keyedCount++
                         continue
                     }
