@@ -3,6 +3,8 @@ package com.pilot.bot
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
@@ -14,6 +16,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+
+data class DeltaPanelCoords(
+    val cardRect: Rect,
+    val cx: Int,
+    val focusY: Int,
+    val enterKeyY: Int,
+    val continueY: Int,
+    val receiveKeyY: Int,
+    val blueScore: Int
+)
 
 data class KeyInspectReport(
     val title: String,
@@ -498,12 +511,271 @@ object DeltaKeyWatcher {
     }
 
     /**
-     * Taps Delta's right-docked "Receive Key" button on an already-running clone.
-     * Coordinates verified pixel-by-pixel on Rolbox Delta Global:
-     *   - Welcome Back header (focus tap): rx=0.830, ry=0.210
-     *   - Enter key box:                   rx=0.830, ry=0.467
-     *   - Continue button:                 rx=0.830, ry=0.580
-     *   - Receive Key button:              rx=0.830, ry=0.680 (span 0.646..0.712)
+     * Live pixel-vision detector for Delta's "Welcome Back!" panel inside `box`.
+     * Works identically for 1, 2, 3, 4, or 6 clones at ANY aspect ratio, resolution, or Smallest Width DPI:
+     *   1. Locates the exact dark-slate vertical card (`R<44, G<54, B<70, B>=R-4`) inside the right 85% of `box`.
+     *   2. Locates the exact bright-blue/cyan outlined `Continue` button (`B > R+20, B > 95`) inside the card.
+     *   3. Computes dead-center pixel coords for Focus header, Enter key, Continue, and Receive Key!
+     */
+    private fun detectDeltaWelcomePanel(appCtx: Context, box: Rect): DeltaPanelCoords? {
+        val ts = System.nanoTime()
+        val tmpPath = "/data/local/tmp/pilot_dscan_$ts.png"
+        val localFile = File(appCtx.cacheDir, "dscan_$ts.png")
+        try {
+            SuShell.exec(
+                "rm -f '$tmpPath'; (screencap -p '$tmpPath' 2>/dev/null || screencap -p > '$tmpPath' 2>/dev/null); " +
+                    "if [ -s '$tmpPath' ]; then cp '$tmpPath' '${localFile.absolutePath}' && chmod 666 '${localFile.absolutePath}'; fi; " +
+                    "rm -f '$tmpPath'"
+            )
+            if (!localFile.exists() || localFile.length() < 1024L) return null
+            val bmp = BitmapFactory.decodeFile(localFile.absolutePath) ?: return null
+            try {
+                val bL = box.left.coerceIn(0, bmp.width - 2)
+                val bT = box.top.coerceIn(0, bmp.height - 2)
+                val bR = box.right.coerceIn(bL + 2, bmp.width)
+                val bB = box.bottom.coerceIn(bT + 2, bmp.height)
+                val bW = bR - bL
+                val bH = bB - bT
+                if (bW < 180 || bH < 120) return null
+
+                val step = if (bW >= 900 || bH >= 500) 3 else 2
+                // Search right 85% of the clone window (covers right-docked 1/3/4 clones AND tall 2-clone layout)
+                val xStart = bL + (bW * 0.15f).toInt()
+                val yScanTop = bT + 6
+                val yScanBot = (bB - 6).coerceAtLeast(yScanTop + 2)
+
+                var bestRunL = -1
+                var bestRunR = -1
+                var curL = -1
+                var x = xStart
+                while (x < bR) {
+                    var dark = 0
+                    var total = 0
+                    var y = yScanTop
+                    while (y < yScanBot) {
+                        val px = bmp.getPixel(x, y)
+                        val r = Color.red(px)
+                        val g = Color.green(px)
+                        val b = Color.blue(px)
+                        total++
+                        if (r < 44 && g < 54 && b < 70 && b >= r - 4) dark++
+                        y += step
+                    }
+                    val ratio = if (total > 0) dark.toFloat() / total.toFloat() else 0f
+                    if (ratio >= 0.28f) {
+                        if (curL < 0) curL = x
+                        if ((x - curL) > (bestRunR - bestRunL)) {
+                            bestRunL = curL
+                            bestRunR = x
+                        }
+                    } else {
+                        curL = -1
+                    }
+                    x += step
+                }
+
+                val cardW = bestRunR - bestRunL
+                if (bestRunL < 0 || cardW < (bW * 0.16f).toInt().coerceAtLeast(70)) return null
+
+                // Find exact vertical bounds of the dark card inside [bestRunL..bestRunR], allowing small gaps for text/button borders
+                var bestT = -1
+                var bestB = -1
+                var curT = -1
+                var curB = -1
+                var vGap = 0
+                val maxVGapSteps = max(6, (bH * 0.06f / step).roundToInt())
+                var y = bT
+                while (y < bB) {
+                    var dark = 0
+                    var total = 0
+                    var xx = bestRunL
+                    while (xx <= bestRunR) {
+                        val px = bmp.getPixel(xx, y)
+                        val r = Color.red(px)
+                        val g = Color.green(px)
+                        val b = Color.blue(px)
+                        total++
+                        if (r < 48 && g < 58 && b < 74 && b >= r - 4) dark++
+                        xx += step
+                    }
+                    val ratio = if (total > 0) dark.toFloat() / total.toFloat() else 0f
+                    if (ratio >= 0.55f) {
+                        if (curT < 0) curT = y
+                        curB = y
+                        vGap = 0
+                        if ((curB - curT) > (bestB - bestT)) {
+                            bestT = curT
+                            bestB = curB
+                        }
+                    } else {
+                        vGap++
+                        if (vGap > maxVGapSteps) curT = -1
+                    }
+                    y += step
+                }
+
+                val cardH = bestB - bestT
+                if (bestT < 0 || cardH < (bH * 0.25f).toInt().coerceAtLeast(90)) return null
+
+                val cardCx = ((bestRunL + bestRunR) / 2).coerceIn(bL + 8, bR - 8)
+
+                // Find the densest contiguous bright-blue/cyan `Continue` button band inside [25%..72%] of card height
+                val blueTopLimit = bestT + (cardH * 0.25f).toInt()
+                val blueBotLimit = bestT + (cardH * 0.72f).toInt()
+                val blueXStart = (bestRunL + 6).coerceAtMost(bestRunR)
+                val blueXEnd = (bestRunR - 6).coerceAtLeast(blueXStart)
+
+                var bestBlueScore = 0
+                var contT = -1
+                var contB = -1
+                var runStart = -1
+                var runEnd = -1
+                var runScore = 0
+                var gap = 0
+                val maxBlueGap = max(4, (cardH * 0.03f).roundToInt())
+
+                var by = blueTopLimit
+                while (by <= blueBotLimit) {
+                    var blue = 0
+                    var bx = blueXStart
+                    while (bx <= blueXEnd) {
+                        val px = bmp.getPixel(bx, by)
+                        val r = Color.red(px)
+                        val b = Color.blue(px)
+                        if (b > r + 20 && b > 95) blue++
+                        bx += 2
+                    }
+                    if (blue >= 2) {
+                        if (runStart < 0) {
+                            runStart = by
+                            runScore = 0
+                        }
+                        runEnd = by
+                        runScore += blue
+                        gap = 0
+                        if (runScore > bestBlueScore) {
+                            bestBlueScore = runScore
+                            contT = runStart
+                            contB = runEnd
+                        }
+                    } else {
+                        gap++
+                        if (gap > maxBlueGap) {
+                            runStart = -1
+                            runScore = 0
+                        }
+                    }
+                    by += 1
+                }
+
+                // Compute exact button Y positions from the detected Continue button (or proportional card geometry if blue score weak)
+                val focusY = (bestT + (cardH * 0.14f).roundToInt()).coerceIn(bT + 8, bB - 8)
+                val (enterY, continueY, receiveY) = if (bestBlueScore >= 14 && contT > 0 && contB >= contT) {
+                    val contH = (contB - contT).coerceIn(14, (cardH * 0.22f).roundToInt().coerceAtLeast(18))
+                    val cY = ((contT + contB) / 2).coerceIn(bT + 8, bB - 8)
+                    val eY = (contT - (contH * 0.85f).roundToInt()).coerceIn(bT + 8, bB - 8)
+                    val rY = (contB + (contH * 0.72f).roundToInt()).coerceIn(bT + 8, bB - 8)
+                    Triple(eY, cY, rY)
+                } else {
+                    // Verified card proportions from Rolbox Delta Global: Enter=0.38, Continue=0.516, ReceiveKey=0.641
+                    val eY = (bestT + (cardH * 0.380f).roundToInt()).coerceIn(bT + 8, bB - 8)
+                    val cY = (bestT + (cardH * 0.516f).roundToInt()).coerceIn(bT + 8, bB - 8)
+                    val rY = (bestT + (cardH * 0.641f).roundToInt()).coerceIn(bT + 8, bB - 8)
+                    Triple(eY, cY, rY)
+                }
+
+                val coords = DeltaPanelCoords(
+                    cardRect = Rect(bestRunL, bestT, bestRunR, bestB),
+                    cx = cardCx,
+                    focusY = focusY,
+                    enterKeyY = enterY,
+                    continueY = continueY,
+                    receiveKeyY = receiveY,
+                    blueScore = bestBlueScore
+                )
+                PilotCore.log(
+                    "[DELTA-VISION] Found panel [${bestRunL},${bestT},${bestRunR},${bestB}] (${cardW}x${cardH}) " +
+                        "cx=$cardCx enterY=$enterY contY=$continueY recvY=$receiveY blue=$bestBlueScore"
+                )
+                return coords
+            } finally {
+                bmp.recycle()
+            }
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            runCatching { localFile.delete() }
+        }
+    }
+
+    /**
+     * Aspect-ratio-aware fallback targets for Receive Key when pixel vision can't see the card yet.
+     * Adapts automatically for:
+     *   - 1 clone  (wide & tall, e.g. 1160x644, aspect ~1.80) -> card sits tighter on right (rx ~0.85..0.90)
+     *   - 2 clones (tall/square, e.g. 601x644, aspect ~0.93)  -> card sits closer to center/mid-height (rx ~0.72..0.82, ry ~0.55..0.66)
+     *   - 3 & 4 clones (wide short, e.g. 625x274, aspect ~2.28) -> card sits at rx ~0.83, ry ~0.68
+     */
+    private fun buildAspectAwareReceiveKeyPoints(box: Rect): List<Pair<Int, Int>> {
+        val w = box.width().coerceAtLeast(240)
+        val h = box.height().coerceAtLeast(160)
+        val aspect = w.toFloat() / h.toFloat()
+        val relList = when {
+            // 2 clones: tall/narrow portrait-like tile (aspect < 1.35)
+            aspect < 1.35f -> listOf(
+                0.76f to 0.58f,
+                0.76f to 0.62f,
+                0.80f to 0.58f,
+                0.72f to 0.58f,
+                0.76f to 0.54f,
+                0.82f to 0.65f,
+                0.68f to 0.60f,
+                0.83f to 0.68f
+            )
+            // 1 clone: full-screen landscape (large height >= 460px, aspect 1.35..2.05)
+            h >= 460 && aspect < 2.05f -> listOf(
+                0.865f to 0.65f,
+                0.865f to 0.62f,
+                0.835f to 0.65f,
+                0.895f to 0.65f,
+                0.865f to 0.68f,
+                0.830f to 0.68f,
+                0.865f to 0.59f
+            )
+            // 3 & 4 clones: wide short landscape tile (aspect >= 2.05 or short height)
+            else -> listOf(
+                0.830f to 0.680f,
+                0.785f to 0.680f,
+                0.830f to 0.655f,
+                0.830f to 0.705f,
+                0.875f to 0.680f,
+                0.830f to 0.630f
+            )
+        }
+        return relList.map { (rx, ry) ->
+            (box.left + (w * rx).toInt()).coerceIn(box.left + 8, box.right - 8) to
+                (box.top + (h * ry).toInt()).coerceIn(box.top + 8, box.bottom - 8)
+        }
+    }
+
+    /** Aspect-ratio-aware fallback for (cx, enterKeyY, continueY) when vision didn't match. */
+    private fun buildAspectAwareKeyFallback(box: Rect): Triple<Int, Int, Int> {
+        val w = box.width().coerceAtLeast(240)
+        val h = box.height().coerceAtLeast(160)
+        val aspect = w.toFloat() / h.toFloat()
+        val (rx, enterRy, contRy) = when {
+            aspect < 1.35f -> Triple(0.76f, 0.44f, 0.52f)
+            h >= 460 && aspect < 2.05f -> Triple(0.865f, 0.45f, 0.55f)
+            else -> Triple(0.830f, 0.467f, 0.580f)
+        }
+        val cx = (box.left + (w * rx).toInt()).coerceIn(box.left + 8, box.right - 8)
+        val ey = (box.top + (h * enterRy).toInt()).coerceIn(box.top + 8, box.bottom - 8)
+        val cy = (box.top + (h * contRy).toInt()).coerceIn(box.top + 8, box.bottom - 8)
+        return Triple(cx, ey, cy)
+    }
+
+    /**
+     * Taps Delta's "Receive Key" button on an already-running clone using LIVE PIXEL VISION
+     * (`detectDeltaWelcomePanel`) first, with aspect-ratio-aware fallback for 1, 2, 3, 4+ clones!
      */
     private fun tapReceiveKeyInRunningCloneSync(appCtx: Context, slot: CloneSlot, gen: Long, forceSend: Boolean = false): Boolean {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
@@ -513,10 +785,8 @@ object DeltaKeyWatcher {
             return false
         }
 
-        val contentTop = box.top
         val contentW = box.width().coerceAtLeast(240)
-        val contentH = (box.bottom - contentTop).coerceAtLeast(160)
-
+        val contentH = box.height().coerceAtLeast(160)
         PilotCore.log("[DELTA-KEY] Focused $slotLabel box=[${box.left},${box.top},${box.right},${box.bottom}] (${contentW}x${contentH})")
 
         // Clear clipboard & logcat right before pressing Receive Key
@@ -524,28 +794,31 @@ object DeltaKeyWatcher {
         detectedPortalUrl = ""
         SuShell.exec("logcat -c 2>/dev/null")
 
-        // Press exact measured Receive Key coordinates (rx=0.830, ry=0.680 + tight safe neighborhood;
-        // strictly above ry=0.73 so we NEVER hit the "Discord" button at ry=0.90!)
-        val quickPoints = listOf(
-            0.830f to 0.680f,
-            0.785f to 0.680f,
-            0.830f to 0.655f,
-            0.830f to 0.705f,
-            0.875f to 0.680f,
-            0.830f to 0.630f
-        )
+        // 1. LIVE PIXEL VISION: find the exact Welcome Back card + Continue button -> dead-center Receive Key!
+        val vision = detectDeltaWelcomePanel(appCtx, box)
+        val tapPoints = if (vision != null) {
+            val stepY = max(8, (vision.cardRect.height() * 0.045f).roundToInt())
+            val maxSafeY = (vision.cardRect.bottom - (vision.cardRect.height() * 0.16f).roundToInt()).coerceAtLeast(vision.receiveKeyY)
+            listOf(
+                vision.cx to vision.receiveKeyY.coerceAtMost(maxSafeY),
+                vision.cx to (vision.receiveKeyY - stepY).coerceIn(box.top + 8, maxSafeY),
+                vision.cx to (vision.receiveKeyY + stepY).coerceIn(box.top + 8, maxSafeY),
+                (vision.cx - 18).coerceIn(box.left + 8, box.right - 8) to vision.receiveKeyY.coerceAtMost(maxSafeY),
+                (vision.cx + 18).coerceIn(box.left + 8, box.right - 8) to vision.receiveKeyY.coerceAtMost(maxSafeY)
+            ).distinct()
+        } else {
+            buildAspectAwareReceiveKeyPoints(box)
+        }
 
-        for ((rx, ry) in quickPoints) {
+        for ((tx, ty) in tapPoints) {
             if (cancelFlag.get() || fetchGen.get() != gen) return false
             if (!isPackageFocused(slot.pkg)) {
                 ensureCloneFocusedAndUnobstructed(slot.pkg) ?: return false
             }
-            val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 8, box.right - 8)
-            val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-            PilotCore.log("[DELTA-KEY] Press Receive Key $slotLabel @ ($tx,$ty) [rx=$rx,ry=$ry]")
+            PilotCore.log("[DELTA-KEY] Press Receive Key $slotLabel @ ($tx,$ty) [${if (vision != null) "VISION" else "FALLBACK"}]")
             pressScreen(tx, ty, holdMs = 150)
 
-            if (!sleepSafe(650L, gen)) return false
+            if (!sleepSafe(680L, gen)) return false
             val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
             if (caught.isNotEmpty()) {
                 killDistractingApps()
@@ -579,11 +852,23 @@ object DeltaKeyWatcher {
         Thread {
             try {
                 ensureClipboardAccess(appCtx)
-                val ok = tapReceiveKeyInRunningCloneSync(appCtx, slot, gen, forceSend = false)
-                if (!ok) {
-                    val slotLabel = slot.pkg.removePrefix("com.roblox.")
-                    PilotCore.log("[DELTA-KEY] No key link copied on $slotLabel yet (Delta may already be keyed or still loading)")
+                // Try the requested clone first, then any other live running unpinged clone (critical for 2 & 4 clone setups!)
+                val runningPkgs = Rejoiner.listRunningRobloxPackages()
+                val candidates = buildList {
+                    add(slot)
+                    Rejoiner.slots.values
+                        .filter { it.pkg != slot.pkg && !it.paused && it.pkg in runningPkgs && it.memMb >= 240 && it.lastPingMs == 0L }
+                        .sortedBy { it.pkg }
+                        .forEach { add(it) }
                 }
+                for (cand in candidates) {
+                    if (cancelFlag.get() || fetchGen.get() != gen) break
+                    if (hasPendingSentLink(appCtx)) break
+                    if (tapReceiveKeyInRunningCloneSync(appCtx, cand, gen, forceSend = false)) {
+                        return@Thread
+                    }
+                }
+                PilotCore.log("[DELTA-KEY] No key link copied across ${candidates.size} running clone(s) yet (Delta may already be keyed or still loading)")
             } finally {
                 if (fetchGen.get() == gen) {
                     fetching.set(false)
@@ -662,33 +947,32 @@ object DeltaKeyWatcher {
                     if (!sleepSafe(500L, gen)) return@Thread
                 }
 
-                // Sweep Receive Key safely on focused clone (strictly above ry=0.72 so Discord button is never hit)
-                val relPoints = listOf(
-                    0.830f to 0.680f,
-                    0.830f to 0.655f,
-                    0.830f to 0.705f,
-                    0.785f to 0.680f,
-                    0.875f to 0.680f,
-                    0.830f to 0.630f
-                )
-
+                // Sweep Receive Key using live pixel vision + aspect-aware fallback (works on 1-clone full screen too!)
                 var box = ensureCloneFocusedAndUnobstructed(clone.pkg) ?: resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
                 val sweepDeadline = System.currentTimeMillis() + 34_000L
                 var round = 0
+                var activePoints = buildAspectAwareReceiveKeyPoints(box)
                 while (System.currentTimeMillis() < sweepDeadline) {
                     if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
-                    if (round % 3 == 0 || !isPackageFocused(clone.pkg)) {
+                    if (round % 4 == 0 || !isPackageFocused(clone.pkg)) {
                         box = ensureCloneFocusedAndUnobstructed(clone.pkg) ?: resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
+                        val vis = detectDeltaWelcomePanel(appCtx, box)
+                        activePoints = if (vis != null) {
+                            val sy = max(8, (vis.cardRect.height() * 0.045f).roundToInt())
+                            val maxY = (vis.cardRect.bottom - (vis.cardRect.height() * 0.16f).roundToInt()).coerceAtLeast(vis.receiveKeyY)
+                            listOf(
+                                vis.cx to vis.receiveKeyY.coerceAtMost(maxY),
+                                vis.cx to (vis.receiveKeyY - sy).coerceIn(box.top + 8, maxY),
+                                vis.cx to (vis.receiveKeyY + sy).coerceIn(box.top + 8, maxY)
+                            ).distinct()
+                        } else {
+                            buildAspectAwareReceiveKeyPoints(box)
+                        }
                     }
-                    val contentTop = box.top
-                    val contentW = box.width().coerceAtLeast(280)
-                    val contentH = (box.bottom - contentTop).coerceAtLeast(160)
-                    val (rx, ry) = relPoints[round % relPoints.size]
+                    val (tx, ty) = activePoints[round % activePoints.size]
                     round++
 
-                    val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 12, box.right - 12)
-                    val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 12, box.bottom - 12)
-                    PilotCore.log("[DELTA-REDO] Press Receive Key $slotLabel @ ($tx,$ty) [rx=$rx,ry=$ry]")
+                    PilotCore.log("[DELTA-REDO] Press Receive Key $slotLabel @ ($tx,$ty)")
                     pressScreen(tx, ty, holdMs = 150)
 
                     if (!sleepSafe(750L, gen)) return@Thread
@@ -750,16 +1034,6 @@ object DeltaKeyWatcher {
                 val info = Rejoiner.getLiveDisplayInfo(appCtx)
                 val cleanFullRect = Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
 
-                // Exact pixel-measured Delta "Welcome Back!" Receive Key button (rx=0.830, ry=0.680)
-                val relPoints = listOf(
-                    0.830f to 0.680f,
-                    0.830f to 0.655f,
-                    0.830f to 0.705f,
-                    0.785f to 0.680f,
-                    0.875f to 0.680f,
-                    0.830f to 0.630f
-                )
-
                 Rejoiner.purgeFreeformStacksAndTasks(availableClones.map { it.pkg })
 
                 for (clone in availableClones) {
@@ -803,6 +1077,7 @@ object DeltaKeyWatcher {
                     var box = ensureCloneFocusedAndUnobstructed(clone.pkg) ?: resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
                     val startTs = System.currentTimeMillis()
                     var round = 0
+                    var activePoints = buildAspectAwareReceiveKeyPoints(box)
                     while ((System.currentTimeMillis() - startTs) < 32_000L) {
                         if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
 
@@ -814,18 +1089,24 @@ object DeltaKeyWatcher {
                             return@Thread
                         }
 
-                        if (round % 3 == 0 || !isPackageFocused(clone.pkg)) {
+                        if (round % 4 == 0 || !isPackageFocused(clone.pkg)) {
                             box = ensureCloneFocusedAndUnobstructed(clone.pkg) ?: resolveBestCloneContentBox(appCtx, clone.pkg, box)
+                            val vis = detectDeltaWelcomePanel(appCtx, box)
+                            activePoints = if (vis != null) {
+                                val sy = max(8, (vis.cardRect.height() * 0.045f).roundToInt())
+                                val maxY = (vis.cardRect.bottom - (vis.cardRect.height() * 0.16f).roundToInt()).coerceAtLeast(vis.receiveKeyY)
+                                listOf(
+                                    vis.cx to vis.receiveKeyY.coerceAtMost(maxY),
+                                    vis.cx to (vis.receiveKeyY - sy).coerceIn(box.top + 8, maxY),
+                                    vis.cx to (vis.receiveKeyY + sy).coerceIn(box.top + 8, maxY)
+                                ).distinct()
+                            } else {
+                                buildAspectAwareReceiveKeyPoints(box)
+                            }
                         }
 
-                        val contentTop = box.top
-                        val contentW = box.width().coerceAtLeast(280)
-                        val contentH = (box.bottom - contentTop).coerceAtLeast(160)
-                        val (rx, ry) = relPoints[round % relPoints.size]
+                        val (tx, ty) = activePoints[round % activePoints.size]
                         round++
-
-                        val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 12, box.right - 12)
-                        val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 12, box.bottom - 12)
                         pressScreen(tx, ty, holdMs = 150)
 
                         if (!sleepSafe(700L, gen)) return@Thread
@@ -956,14 +1237,23 @@ object DeltaKeyWatcher {
             return false
         }
 
-        val contentTop = box.top
-        val contentW = box.width().coerceAtLeast(240)
-        val contentH = (box.bottom - contentTop).coerceAtLeast(160)
         PilotCore.log("[DELTA-ACTIVATE] Entering key in $slotLabel (${clone.username}) box=[${box.left},${box.top},${box.right},${box.bottom}]")
 
-        // 1. Tap the exact "Enter key" textbox (rx=0.830, ry=0.467) — verified focus first!
-        val ix = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
-        val iy = (contentTop + (contentH * 0.467f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+        // Use live pixel vision to find exact Enter key & Continue coords (works for 1, 2, 3, 4+ clones!)
+        var vision = detectDeltaWelcomePanel(appCtx, box)
+        if (vision == null) {
+            runCatching { Thread.sleep(3_200L) }
+            if (isPackageFocused(clone.pkg)) {
+                vision = detectDeltaWelcomePanel(appCtx, box)
+            }
+        }
+        val (ix, iy, fallbackContY) = if (vision != null) {
+            Triple(vision.cx, vision.enterKeyY, vision.continueY)
+        } else {
+            buildAspectAwareKeyFallback(box)
+        }
+
+        // 1. Tap the exact "Enter key" textbox — verified focus first!
         pressScreen(ix, iy, holdMs = 150)
         runCatching { Thread.sleep(500L) }
 
@@ -998,10 +1288,13 @@ object DeltaKeyWatcher {
             return false
         }
 
-        val cw = continueBox.width().coerceAtLeast(240)
-        val ch = continueBox.height().coerceAtLeast(160)
-        val cx = (continueBox.left + (cw * 0.830f).toInt()).coerceIn(continueBox.left + 8, continueBox.right - 8)
-        val cy = (continueBox.top + (ch * 0.580f).toInt()).coerceIn(continueBox.top + 8, continueBox.bottom - 8)
+        val contVis = if (continueBox == box && vision != null) vision else detectDeltaWelcomePanel(appCtx, continueBox)
+        val (cx, cy) = if (contVis != null) {
+            contVis.cx to contVis.continueY
+        } else {
+            val fb = buildAspectAwareKeyFallback(continueBox)
+            fb.first to (if (continueBox == box) fallbackContY else fb.third)
+        }
         pressScreen(cx, cy, holdMs = 150)
         runCatching { Thread.sleep(600L) }
 

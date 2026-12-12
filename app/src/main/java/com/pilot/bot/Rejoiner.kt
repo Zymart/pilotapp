@@ -1737,7 +1737,7 @@ object Rejoiner {
                         sinceLaunch >= 35_000L &&
                         !DeltaKeyWatcher.isFetching() &&
                         !DeltaKeyWatcher.hasPendingSentLink(ctx) &&
-                        (now - lastAutoDeltaCheckMs) >= 120_000L
+                        (now - lastAutoDeltaCheckMs) >= 45_000L
                     ) {
                         lastAutoDeltaCheckMs = now
                         PilotCore.log("[DELTA-KEY] ${slot.username} running (${sinceLaunch / 1000L}s, ${slot.memMb}MB) with no Lua ping -> auto-clicking Receive Key!")
