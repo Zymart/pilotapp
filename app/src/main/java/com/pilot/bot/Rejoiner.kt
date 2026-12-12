@@ -59,8 +59,8 @@ data class RejoinConfig(
     val nousigiKeyPath: String = "",
     val autoGetDeltaKey: Boolean = false,
     val deltaPlatoUrl: String = "",
-    val startupGraceSec: Int = 55,
-    val pingTimeoutSec: Int = 45,
+    val startupGraceSec: Int = 110,
+    val pingTimeoutSec: Int = 90,
     val staggerDelaySec: Int = 3
 )
 
@@ -130,8 +130,8 @@ object Rejoiner {
             nousigiKeyPath = p.getString("rj_nousigi_key_path", "").orEmpty(),
             autoGetDeltaKey = p.getBoolean("rj_auto_delta", false),
             deltaPlatoUrl = p.getString("rj_delta_url", "").orEmpty(),
-            startupGraceSec = p.getInt("rj_startup_grace", 55).coerceIn(35, 180),
-            pingTimeoutSec = p.getInt("rj_ping_timeout", 45).coerceIn(25, 180),
+            startupGraceSec = p.getInt("rj_startup_grace", 110).coerceIn(90, 240),
+            pingTimeoutSec = p.getInt("rj_ping_timeout", 90).coerceIn(75, 240),
             staggerDelaySec = p.getInt("rj_stagger_sec", 3).coerceIn(2, 10)
         )
     }
@@ -566,7 +566,10 @@ object Rejoiner {
 
     fun onBridgeTeleport(user: String) {
         val slot = slots.values.firstOrNull { it.username.equals(user, ignoreCase = true) } ?: return
-        slot.teleportGraceUntilMs = System.currentTimeMillis() + 45_000L
+        slot.teleportGraceUntilMs = System.currentTimeMillis() + 90_000L
+        slot.frozenTicks = 0
+        slot.zeroFpsPings = 0
+        slot.notInGameChecks = 0
         slot.gameState = "Teleporting"
     }
 
@@ -755,8 +758,8 @@ object Rejoiner {
             }
         }
 
-        val startupGraceMs = cfg.startupGraceSec.coerceIn(35, 180) * 1000L
-        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(25, 180) * 1000L
+        val startupGraceMs = cfg.startupGraceSec.coerceIn(90, 240) * 1000L
+        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(75, 240) * 1000L
 
         for (slot in list) {
             if (!isBotActive(gen) || pausedGlobal.get() || DeltaKeyWatcher.isFetching()) return
@@ -801,9 +804,9 @@ object Rejoiner {
                 val cpu = liveCpuMap[slot.pkg] ?: 0L
                 val cpuDelta = if (slot.lastCpuTicks >= 0L && cpu >= slot.lastCpuTicks) cpu - slot.lastCpuTicks else -1L
                 slot.lastCpuTicks = cpu
-                if (cpuDelta in 0L..2L) {
+                if (cpuDelta in 0L..1L) {
                     slot.frozenTicks++
-                } else if (cpuDelta > 2L) {
+                } else if (cpuDelta > 1L) {
                     slot.frozenTicks = 0
                 }
             } else {
@@ -812,7 +815,7 @@ object Rejoiner {
                 slot.frozenTicks = 0
             }
 
-            if (sinceLaunch < 15_000L) continue
+            if (sinceLaunch < 20_000L) continue
 
             if (!hasProcess) {
                 slot.status = "OFFLINE"
@@ -827,24 +830,31 @@ object Rejoiner {
 
             val hasFreshPing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
             if (hasFreshPing) {
-                if (slot.zeroFpsPings >= 8) {
-                    slot.status = "OFFLINE"
-                    slot.gameState = "Frozen (0 FPS)"
-                    slot.reportedOnline = false
-                    PilotCore.log("[REJOINER] ${slot.username} render frozen (0 FPS for ${slot.zeroFpsPings * 2}s) -> rejoining")
-                    queueStaggeredLaunch(ctx, slot, "Render frozen (0 FPS)", gen, clearCache = true)
-                    continue
+                // Only suspect 0-FPS freeze after 50s+ of 0 FPS when 3D render isn't disabled, and confirm server isn't In-Game
+                if (!cfg.render3dOff && slot.zeroFpsPings >= 25) {
+                    val presence = checkRobloxPresence(slot)
+                    slot.lastPresenceCheckMs = now
+                    if (presence == 2) {
+                        slot.zeroFpsPings = 0
+                    } else if (presence == 0 || presence == 1) {
+                        slot.status = "OFFLINE"
+                        slot.gameState = "Frozen (0 FPS)"
+                        slot.reportedOnline = false
+                        PilotCore.log("[REJOINER] ${slot.username} render frozen (0 FPS, presence=$presence) -> rejoining")
+                        queueStaggeredLaunch(ctx, slot, "Render frozen (0 FPS)", gen, clearCache = true)
+                        continue
+                    }
                 }
-                // Safety net: even if Lua keeps pinging on a Disconnected screen (Error 256/773),
-                // verify Roblox Presence every 35s and force-rejoin if server says not In-Game.
-                if ((now - slot.lastPresenceCheckMs) > 35_000L && sinceLaunch >= startupGraceMs) {
+                // Safety net: verify Roblox Presence every 45s in case Lua ping stayed alive on a Disconnected screen.
+                // Require 3 consecutive non-InGame checks (45s*3) so server teleports never false-trigger.
+                if ((now - slot.lastPresenceCheckMs) > 45_000L && sinceLaunch >= startupGraceMs) {
                     slot.lastPresenceCheckMs = now
                     val presence = checkRobloxPresence(slot)
                     if (presence == 2) {
                         slot.notInGameChecks = 0
                     } else if (presence == 0 || presence == 1) {
                         slot.notInGameChecks++
-                        if (slot.notInGameChecks >= 2) {
+                        if (slot.notInGameChecks >= 3) {
                             slot.status = "OFFLINE"
                             slot.gameState = "Disconnected"
                             slot.reportedOnline = false
@@ -861,39 +871,86 @@ object Rejoiner {
                 continue
             }
 
-            // Previously had active bridge pings, now silent past pingTimeoutSec -> frozen / black screen / hung
+            // Previously had active bridge pings, now silent past pingTimeoutSec (e.g. lag spike, teleport, or hang):
+            // NEVER kill if Roblox Presence API says account is still In-Game (presence == 2)!
             if (slot.lastPingMs > 0L && (now - slot.lastPingMs) >= pingTimeoutMs) {
-                val silentSec = (now - slot.lastPingMs) / 1000L
-                slot.status = "OFFLINE"
-                slot.gameState = "Frozen (${silentSec}s)"
-                slot.reportedOnline = false
-                PilotCore.log("[REJOINER] ${slot.username} froze / lost ping (${silentSec}s, ${slot.memMb}MB) -> rejoining")
-                queueStaggeredLaunch(ctx, slot, "Frozen / Ping timeout (${silentSec}s)", gen, clearCache = true)
+                if ((now - slot.lastPresenceCheckMs) > 15_000L) {
+                    slot.lastPresenceCheckMs = now
+                    val presence = checkRobloxPresence(slot)
+                    when (presence) {
+                        2 -> {
+                            // Still online in-game (lag spike or executor bridge paused) — refresh ping grace!
+                            slot.notInGameChecks = 0
+                            slot.frozenTicks = 0
+                            slot.lastPingMs = now - (pingTimeoutMs / 2L)
+                            slot.status = "ACTIVE"
+                            slot.gameState = "In-Game (Lag/Late)"
+                            continue
+                        }
+                        0, 1 -> {
+                            slot.notInGameChecks++
+                            if (slot.notInGameChecks >= 2) {
+                                val silentSec = (now - slot.lastPingMs) / 1000L
+                                slot.status = "OFFLINE"
+                                slot.gameState = "Frozen (${silentSec}s)"
+                                slot.reportedOnline = false
+                                PilotCore.log("[REJOINER] ${slot.username} lost ping & offline (${silentSec}s, presence=$presence) -> rejoining")
+                                queueStaggeredLaunch(ctx, slot, "Frozen / Ping timeout (${silentSec}s)", gen, clearCache = true)
+                                continue
+                            }
+                        }
+                        else -> {
+                            // Presence unavailable: only rejoin if ping has been silent for 2x timeout AND CPU is idle
+                            if ((now - slot.lastPingMs) >= pingTimeoutMs * 2L && slot.frozenTicks >= 10) {
+                                val silentSec = (now - slot.lastPingMs) / 1000L
+                                slot.status = "OFFLINE"
+                                slot.gameState = "Frozen (${silentSec}s)"
+                                slot.reportedOnline = false
+                                PilotCore.log("[REJOINER] ${slot.username} froze / lost ping (${silentSec}s, ${slot.memMb}MB) -> rejoining")
+                                queueStaggeredLaunch(ctx, slot, "Frozen / Ping timeout (${silentSec}s)", gen, clearCache = true)
+                                continue
+                            }
+                        }
+                    }
+                }
                 continue
             }
 
-            // Never pinged since launch: detect early ANR/freeze or post-startupGrace black screen / stuck home
-            if (sinceLaunch >= 25_000L && slot.frozenTicks >= 5) {
-                val presence = checkRobloxPresence(slot)
-                slot.lastPresenceCheckMs = now
-                if (presence != 2 || sinceLaunch >= startupGraceMs) {
-                    slot.status = "OFFLINE"
-                    slot.gameState = "Black Screen / Frozen"
-                    slot.reportedOnline = false
-                    PilotCore.log("[REJOINER] ${slot.username} frozen/black screen (CPU idle ${slot.frozenTicks * 4}s, ${slot.memMb}MB) -> rejoining")
-                    queueStaggeredLaunch(ctx, slot, "Frozen / Black screen", gen, clearCache = true)
-                    continue
+            // Never pinged since launch (e.g. late autoexec / slow device / teleporting):
+            // Wait until startupGraceSec (default 110s) unless CPU completely deadlocked past 75s AND server confirms not In-Game.
+            if (sinceLaunch >= 75_000L && slot.frozenTicks >= 12) {
+                if ((now - slot.lastPresenceCheckMs) > 15_000L) {
+                    slot.lastPresenceCheckMs = now
+                    val presence = checkRobloxPresence(slot)
+                    if (presence == 2) {
+                        slot.frozenTicks = 0
+                        slot.notInGameChecks = 0
+                        slot.status = "ACTIVE"
+                        slot.gameState = "In-Game (No Bridge)"
+                        if (!slot.reportedOnline) {
+                            slot.reportedOnline = true
+                            PilotCore.log("Online Account - ${slot.username} (In-Game)")
+                        }
+                    } else if ((presence == 0 || presence == 1) && sinceLaunch >= startupGraceMs) {
+                        slot.status = "OFFLINE"
+                        slot.gameState = "Black Screen / Frozen"
+                        slot.reportedOnline = false
+                        PilotCore.log("[REJOINER] ${slot.username} frozen/black screen (CPU idle ${slot.frozenTicks * 4}s, presence=$presence) -> rejoining")
+                        queueStaggeredLaunch(ctx, slot, "Frozen / Black screen", gen, clearCache = true)
+                        continue
+                    }
                 }
             }
 
             if (sinceLaunch < startupGraceMs) continue
 
-            if ((now - slot.lastPresenceCheckMs) > 15_000L) {
+            if ((now - slot.lastPresenceCheckMs) > 18_000L) {
                 slot.lastPresenceCheckMs = now
                 val presence = checkRobloxPresence(slot)
                 when (presence) {
                     2 -> {
                         slot.notInGameChecks = 0
+                        slot.frozenTicks = 0
                         slot.status = "ACTIVE"
                         slot.gameState = "In-Game"
                         if (!slot.reportedOnline) {
@@ -903,18 +960,20 @@ object Rejoiner {
                     }
                     0, 1 -> {
                         slot.notInGameChecks++
-                        slot.reportedOnline = false
-                        slot.gameState = if (presence == 1) "Stuck on Home" else "Black Screen / Offline"
-                        if (slot.notInGameChecks >= 2 || sinceLaunch >= startupGraceMs + 25_000L) {
+                        if (slot.notInGameChecks >= 3) {
                             slot.status = "OFFLINE"
+                            slot.reportedOnline = false
+                            slot.gameState = if (presence == 1) "Stuck on Home" else "Black Screen / Offline"
                             PilotCore.log("[REJOINER] ${slot.username} ${slot.gameState} (${sinceLaunch / 1000L}s since launch, ${slot.memMb}MB) -> rejoining")
                             queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = true)
                             continue
+                        } else {
+                            slot.gameState = if (presence == 1) "Loading / Joining..." else "Checking..."
                         }
                     }
                     else -> {
-                        // Presence API unavailable: fall back to low-memory / prolonged black-screen heuristic
-                        if (slot.memMb in 1..130 && sinceLaunch >= startupGraceMs + 20_000L) {
+                        // Presence API unavailable & no bridge ping: only rejoin on truly dead low-memory shell after prolonged wait
+                        if (slot.memMb in 1..120 && slot.frozenTicks >= 12 && sinceLaunch >= startupGraceMs + 45_000L) {
                             slot.status = "OFFLINE"
                             slot.gameState = "Black Screen"
                             slot.reportedOnline = false
@@ -1281,7 +1340,11 @@ object Rejoiner {
                     cycle += 1
                     local errCode, errMsg = detectDisconnectError()
                     if errCode ~= "" then
-                        notifyKick(errCode, errMsg)
+                        task.wait(1.5)
+                        local c2, m2 = detectDisconnectError()
+                        if c2 ~= "" then
+                            notifyKick(c2, m2)
+                        end
                         continue
                     end
                     local nowClock = os.clock()
