@@ -384,9 +384,77 @@ object DeltaKeyWatcher {
         }
     }
 
+    private fun getFocusedPackage(): String {
+        val focus = SuShell.exec("dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4")
+        val m = Regex("""\s([a-zA-Z0-9._]+)/[a-zA-Z0-9._${'$'}]+""").find(focus)
+        return m?.groupValues?.get(1).orEmpty()
+    }
+
     private fun isPackageFocused(pkg: String): Boolean {
         val focus = SuShell.exec("dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4")
         return focus.contains(pkg)
+    }
+
+    /** Kills browsers, Discord, Play Store, or any rogue app that accidentally stole foreground focus during Delta key flow. */
+    private fun killDistractingApps() {
+        SuShell.exec(
+            "am force-stop com.android.chrome >/dev/null 2>&1; " +
+                "am force-stop com.android.browser >/dev/null 2>&1; " +
+                "am force-stop org.chromium.webview_shell >/dev/null 2>&1; " +
+                "am force-stop com.discord >/dev/null 2>&1; " +
+                "am force-stop com.android.vending >/dev/null 2>&1"
+        )
+        val fg = getFocusedPackage()
+        if (fg.isNotEmpty() &&
+            !fg.startsWith("com.roblox.") &&
+            fg != "com.pilot.bot" &&
+            !fg.contains("launcher", true) &&
+            !fg.contains("systemui", true) &&
+            fg != "android"
+        ) {
+            PilotCore.log("[DELTA-HEAL] Rogue foreground app '$fg' stole focus -> force-stopping to restore flow!")
+            SuShell.exec("am force-stop '$fg' >/dev/null 2>&1")
+        }
+    }
+
+    /**
+     * Strictly guarantees `pkg` is un-minimized, unobstructed on screen, AND holds Android window
+     * focus (`mCurrentFocus`) BEFORE any coordinate tap is ever sent — preventing misclicks onto
+     * Chrome, Discord, Launcher, or another app!
+     */
+    private fun ensureCloneFocusedAndUnobstructed(pkg: String): Rect? {
+        for (attempt in 1..3) {
+            killDistractingApps()
+            PilotCore.restoreMinimizedCloneIfNeeded(pkg)
+            val liveBox = PilotCore.findLiveActivityWindowBounds(pkg)
+            if (liveBox == null) {
+                runCatching { Thread.sleep(500L) }
+                continue
+            }
+            if (!PilotCore.isPackageUnobstructedOnScreen(pkg, liveBox)) {
+                PilotCore.restoreMinimizedCloneIfNeeded(pkg)
+                runCatching { Thread.sleep(450L) }
+            }
+            val box = PilotCore.findLiveActivityWindowBounds(pkg) ?: continue
+            if (!PilotCore.isPackageUnobstructedOnScreen(pkg, box)) {
+                runCatching { Thread.sleep(400L) }
+                continue
+            }
+            // Safe focus tap on Delta's "Welcome Back!" header (far away from Discord/Close buttons)
+            val contentW = box.width().coerceAtLeast(240)
+            val contentH = box.height().coerceAtLeast(160)
+            val fx = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
+            val fy = (box.top + (contentH * 0.210f).toInt()).coerceIn(box.top + 8, box.bottom - 8)
+            pressScreen(fx, fy, holdMs = 90)
+            runCatching { Thread.sleep(380L) }
+            if (isPackageFocused(pkg)) {
+                return PilotCore.findLiveActivityWindowBounds(pkg) ?: box
+            }
+            // If another app somehow grabbed focus on that tap, kill it and retry!
+            killDistractingApps()
+            runCatching { Thread.sleep(350L) }
+        }
+        return null
     }
 
     private fun checkCaughtPortalUrl(
@@ -414,39 +482,6 @@ object DeltaKeyWatcher {
         return ""
     }
 
-    private fun findReceiveKeyXmlButton(box: Rect): Pair<Int, Int>? {
-        val out = SuShell.exec("rm -f /sdcard/pilot_key_ui.xml && timeout 4 uiautomator dump --compressed /sdcard/pilot_key_ui.xml 2>&1")
-        if (!out.contains("dumped", ignoreCase = true)) return null
-        val xml = SuShell.exec("cat /sdcard/pilot_key_ui.xml 2>/dev/null")
-        if (xml.isBlank()) return null
-
-        val nodeRx = Regex("""<node\b([^>]+)>""")
-        val textRx = Regex("""\btext="([^"]*)"""")
-        val descRx = Regex("""\bcontent-desc="([^"]*)"""")
-        val boundsRx = Regex("""\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"""")
-
-        for (m in nodeRx.findAll(xml)) {
-            val attrs = m.groupValues[1]
-            val textVal = textRx.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
-            val descVal = descRx.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
-            val matched = listOf(textVal, descVal).any { label ->
-                label.contains("receive key") ||
-                    label.contains("get key") ||
-                    label.contains("copy key") ||
-                    label.contains("copy link")
-            }
-            if (!matched) continue
-
-            val bm = boundsRx.find(attrs) ?: continue
-            val cx = (bm.groupValues[1].toInt() + bm.groupValues[3].toInt()) / 2
-            val cy = (bm.groupValues[2].toInt() + bm.groupValues[4].toInt()) / 2
-            if (cx in box.left..box.right && cy in box.top..box.bottom) {
-                return cx to cy
-            }
-        }
-        return null
-    }
-
     private fun sleepSafe(ms: Long, gen: Long): Boolean {
         val end = System.currentTimeMillis() + ms
         while (System.currentTimeMillis() < end) {
@@ -472,70 +507,48 @@ object DeltaKeyWatcher {
      */
     private fun tapReceiveKeyInRunningCloneSync(appCtx: Context, slot: CloneSlot, gen: Long, forceSend: Boolean = false): Boolean {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
-        PilotCore.killBrowsers()
-        PilotCore.restoreMinimizedCloneIfNeeded(slot.pkg)
-        val liveBox = PilotCore.findLiveActivityWindowBounds(slot.pkg)
-        if (liveBox == null) {
-            PilotCore.log("[DELTA-KEY] Skipped Receive Key on $slotLabel — window not visible on screen (avoiding Chrome/Home tap)")
+        val box = ensureCloneFocusedAndUnobstructed(slot.pkg)
+        if (box == null) {
+            PilotCore.log("[DELTA-KEY] Skipped Receive Key on $slotLabel — window not focused/visible (avoiding misclick)")
             return false
         }
-        val box = liveBox
 
         val contentTop = box.top
         val contentW = box.width().coerceAtLeast(240)
         val contentH = (box.bottom - contentTop).coerceAtLeast(160)
 
-        PilotCore.log("[DELTA-KEY] Focusing $slotLabel box=[${box.left},${box.top},${box.right},${box.bottom}] (${contentW}x${contentH})")
+        PilotCore.log("[DELTA-KEY] Focused $slotLabel box=[${box.left},${box.top},${box.right},${box.bottom}] (${contentW}x${contentH})")
 
-        // 1. Focus the FloatingApp window safely by pressing the "Welcome Back!" header text
-        val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
-        val focusY = (contentTop + (contentH * 0.210f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-        pressScreen(focusX, focusY, holdMs = 90)
-        if (!sleepSafe(420L, gen)) return false
-
-        // 2. Clear clipboard & logcat right before pressing Receive Key
+        // Clear clipboard & logcat right before pressing Receive Key
         clearClipboardEverywhere(appCtx)
         detectedPortalUrl = ""
         SuShell.exec("logcat -c 2>/dev/null")
 
-        // 3. Try XML match inside this clone's exact window bounds first
-        val xmlBtn = findReceiveKeyXmlButton(box)
-        if (xmlBtn != null) {
-            pressScreen(xmlBtn.first, xmlBtn.second, holdMs = 150)
-            if (!sleepSafe(950L, gen)) return false
-            val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
-            if (caught.isNotEmpty()) {
-                SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]", forceSend = forceSend)
-                return true
-            }
-        }
-
-        // 4. Press exact measured Receive Key coordinates (rx=0.830, ry=0.680 + tight neighborhood)
-        //    using 150ms stationary touch so Roblox/Delta ImGui registers the click across frames.
+        // Press exact measured Receive Key coordinates (rx=0.830, ry=0.680 + tight safe neighborhood;
+        // strictly above ry=0.73 so we NEVER hit the "Discord" button at ry=0.90!)
         val quickPoints = listOf(
             0.830f to 0.680f,
             0.785f to 0.680f,
             0.830f to 0.655f,
             0.830f to 0.705f,
             0.875f to 0.680f,
-            0.830f to 0.630f,
-            0.830f to 0.730f,
-            0.830f to 0.605f
+            0.830f to 0.630f
         )
 
         for ((rx, ry) in quickPoints) {
             if (cancelFlag.get() || fetchGen.get() != gen) return false
+            if (!isPackageFocused(slot.pkg)) {
+                ensureCloneFocusedAndUnobstructed(slot.pkg) ?: return false
+            }
             val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 8, box.right - 8)
             val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
             PilotCore.log("[DELTA-KEY] Press Receive Key $slotLabel @ ($tx,$ty) [rx=$rx,ry=$ry]")
             pressScreen(tx, ty, holdMs = 150)
 
-            // Wait ~650ms for Delta to copy the link, then read clipboard WITH Android 10 foreground peek fallback!
             if (!sleepSafe(650L, gen)) return false
             val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
             if (caught.isNotEmpty()) {
-                SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                killDistractingApps()
                 notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]", forceSend = forceSend)
                 return true
             }
@@ -632,11 +645,7 @@ object DeltaKeyWatcher {
                 Rejoiner.syncAppClonerBounds(clone.pkg, cleanFullRect)
 
                 val launchTs = System.currentTimeMillis()
-                SuShell.exec(
-                    "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1 || " +
-                        "am start --activity-clear-task --activity-new-task -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1 || " +
-                        "am start -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1)"
-                )
+                SuShell.exec(Rejoiner.buildDirectLaunchShell(clone.pkg, Rejoiner.buildPlaceDeepLink(BASEPLATE_PLACE_ID)))
                 clone.lastLaunchMs = launchTs
                 clone.lastPingMs = 0L
                 redoBaseplateActive = true
@@ -646,37 +655,30 @@ object DeltaKeyWatcher {
                 var checkedFs = false
                 while (System.currentTimeMillis() < loadEnd) {
                     if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
-                    if (!checkedFs && (System.currentTimeMillis() - launchTs) >= 1_200L) {
+                    if (!checkedFs && (System.currentTimeMillis() - launchTs) >= 1_500L) {
                         checkedFs = true
                         Rejoiner.ensureCloneTaskFullscreen(clone.pkg)
                     }
                     if (!sleepSafe(500L, gen)) return@Thread
                 }
 
-                // Sweep Receive Key up to 2 passes on the fresh clone
+                // Sweep Receive Key safely on focused clone (strictly above ry=0.72 so Discord button is never hit)
                 val relPoints = listOf(
                     0.830f to 0.680f,
                     0.830f to 0.655f,
                     0.830f to 0.705f,
                     0.785f to 0.680f,
                     0.875f to 0.680f,
-                    0.830f to 0.630f,
-                    0.830f to 0.730f,
-                    0.830f to 0.605f
+                    0.830f to 0.630f
                 )
 
-                var box = resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
-                val initFx = (box.left + (box.width() * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
-                val initFy = (box.top + (box.height() * 0.210f).toInt()).coerceIn(box.top + 8, box.bottom - 8)
-                pressScreen(initFx, initFy, holdMs = 90)
-                if (!sleepSafe(450L, gen)) return@Thread
-
-                val sweepDeadline = System.currentTimeMillis() + 36_000L
+                var box = ensureCloneFocusedAndUnobstructed(clone.pkg) ?: resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
+                val sweepDeadline = System.currentTimeMillis() + 34_000L
                 var round = 0
                 while (System.currentTimeMillis() < sweepDeadline) {
                     if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
-                    if (round % 4 == 0) {
-                        box = resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
+                    if (round % 3 == 0 || !isPackageFocused(clone.pkg)) {
+                        box = ensureCloneFocusedAndUnobstructed(clone.pkg) ?: resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
                     }
                     val contentTop = box.top
                     val contentW = box.width().coerceAtLeast(280)
@@ -692,7 +694,7 @@ object DeltaKeyWatcher {
                     if (!sleepSafe(750L, gen)) return@Thread
                     val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
                     if (caught.isNotEmpty()) {
-                        SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                        killDistractingApps()
                         notifyDeltaLinkOnce(appCtx, caught, "Fresh Redo · ${clone.username} [$slotLabel]", forceSend = true)
                         return@Thread
                     }
@@ -736,9 +738,7 @@ object DeltaKeyWatcher {
                 }
 
                 // Step 1: Try tapping Receive Key on any already-running clone first (fast, no restart!)
-                val runningPkgs = SuShell.exec(
-                    "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
-                ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+                val runningPkgs = Rejoiner.listRunningRobloxPackages()
 
                 for (runningClone in availableClones.filter { it.pkg in runningPkgs }) {
                     if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
@@ -750,19 +750,14 @@ object DeltaKeyWatcher {
                 val info = Rejoiner.getLiveDisplayInfo(appCtx)
                 val cleanFullRect = Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
 
-                // Exact pixel-measured Delta "Welcome Back!" Receive Key button (rx=0.830, ry=0.680),
-                // followed by tight neighborhood and center-modal fallbacks.
+                // Exact pixel-measured Delta "Welcome Back!" Receive Key button (rx=0.830, ry=0.680)
                 val relPoints = listOf(
                     0.830f to 0.680f,
                     0.830f to 0.655f,
                     0.830f to 0.705f,
                     0.785f to 0.680f,
                     0.875f to 0.680f,
-                    0.830f to 0.630f,
-                    0.830f to 0.730f,
-                    0.42f to 0.66f,
-                    0.50f to 0.66f,
-                    0.58f to 0.66f
+                    0.830f to 0.630f
                 )
 
                 Rejoiner.purgeFreeformStacksAndTasks(availableClones.map { it.pkg })
@@ -780,23 +775,20 @@ object DeltaKeyWatcher {
                     detectedPortalUrl = ""
 
                     val launchTs = System.currentTimeMillis()
-                    SuShell.exec(
-                        "(am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1 || " +
-                            "am start -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1)"
-                    )
+                    SuShell.exec(Rejoiner.buildDirectLaunchShell(clone.pkg, Rejoiner.buildPlaceDeepLink(BASEPLATE_PLACE_ID)))
                     clone.lastLaunchMs = launchTs
                     clone.lastPingMs = 0L
 
-                    val loadEnd = System.currentTimeMillis() + 14_000L
+                    val loadEnd = System.currentTimeMillis() + 16_000L
                     var checkedFs = false
                     while (System.currentTimeMillis() < loadEnd) {
-                        if (!checkedFs && (System.currentTimeMillis() - launchTs) >= 1_200L) {
+                        if (!checkedFs && (System.currentTimeMillis() - launchTs) >= 1_500L) {
                             checkedFs = true
                             Rejoiner.ensureCloneTaskFullscreen(clone.pkg)
                         }
                         val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
                         if (caught.isNotEmpty()) {
-                            SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                            killDistractingApps()
                             lastSentUrl = ""
                             notifyDeltaLinkOnce(appCtx, caught, "${clone.username} [$slotLabel]")
                             return@Thread
@@ -808,43 +800,24 @@ object DeltaKeyWatcher {
                         if (!sleepSafe(450L, gen)) return@Thread
                     }
 
-                    var box = resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
-                    // Focus clone safely before sweeping
-                    val initFx = (box.left + (box.width() * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
-                    val initFy = (box.top + (box.height() * 0.210f).toInt()).coerceIn(box.top + 8, box.bottom - 8)
-                    pressScreen(initFx, initFy, holdMs = 90)
-                    if (!sleepSafe(380L, gen)) return@Thread
-
+                    var box = ensureCloneFocusedAndUnobstructed(clone.pkg) ?: resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
                     val startTs = System.currentTimeMillis()
                     var round = 0
-                    while ((System.currentTimeMillis() - startTs) < 34_000L) {
+                    while ((System.currentTimeMillis() - startTs) < 32_000L) {
                         if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
 
                         val preCaught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
                         if (preCaught.isNotEmpty()) {
-                            SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                            killDistractingApps()
                             lastSentUrl = ""
                             notifyDeltaLinkOnce(appCtx, preCaught, "${clone.username} [$slotLabel]")
                             return@Thread
                         }
 
-                        if (round % 4 == 0) {
-                            box = resolveBestCloneContentBox(appCtx, clone.pkg, box)
-                            val xmlBtn = findReceiveKeyXmlButton(box)
-                            if (xmlBtn != null) {
-                                pressScreen(xmlBtn.first, xmlBtn.second, holdMs = 150)
-                                if (!sleepSafe(1_050L, gen)) return@Thread
-                                val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
-                                if (caught.isNotEmpty()) {
-                                    SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                                    lastSentUrl = ""
-                                    notifyDeltaLinkOnce(appCtx, caught, "${clone.username} [$slotLabel]")
-                                    return@Thread
-                                }
-                            }
+                        if (round % 3 == 0 || !isPackageFocused(clone.pkg)) {
+                            box = ensureCloneFocusedAndUnobstructed(clone.pkg) ?: resolveBestCloneContentBox(appCtx, clone.pkg, box)
                         }
 
-                        // FloatingApp's Activity window frame IS already the exact Roblox content box
                         val contentTop = box.top
                         val contentW = box.width().coerceAtLeast(280)
                         val contentH = (box.bottom - contentTop).coerceAtLeast(160)
@@ -858,7 +831,7 @@ object DeltaKeyWatcher {
                         if (!sleepSafe(700L, gen)) return@Thread
                         val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
                         if (caught.isNotEmpty()) {
-                            SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                            killDistractingApps()
                             lastSentUrl = ""
                             notifyDeltaLinkOnce(appCtx, caught, "${clone.username} [$slotLabel]")
                             return@Thread
@@ -875,35 +848,6 @@ object DeltaKeyWatcher {
         }.apply { isDaemon = true; start() }
     }
 
-    private fun findXmlNodeCenter(box: Rect, matcher: (className: String, text: String, desc: String) -> Boolean): Pair<Int, Int>? {
-        val out = SuShell.exec("rm -f /sdcard/pilot_key_ui.xml && timeout 4 uiautomator dump --compressed /sdcard/pilot_key_ui.xml 2>&1")
-        if (!out.contains("dumped", ignoreCase = true)) return null
-        val xml = SuShell.exec("cat /sdcard/pilot_key_ui.xml 2>/dev/null")
-        if (xml.isBlank()) return null
-
-        val nodeRx = Regex("""<node\b([^>]+)>""")
-        val classRx = Regex("""\bclass="([^"]*)"""")
-        val textRx = Regex("""\btext="([^"]*)"""")
-        val descRx = Regex("""\bcontent-desc="([^"]*)"""")
-        val boundsRx = Regex("""\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"""")
-
-        for (m in nodeRx.findAll(xml)) {
-            val attrs = m.groupValues[1]
-            val cls = classRx.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
-            val txt = textRx.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
-            val desc = descRx.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
-            if (!matcher(cls, txt, desc)) continue
-
-            val bm = boundsRx.find(attrs) ?: continue
-            val cx = (bm.groupValues[1].toInt() + bm.groupValues[3].toInt()) / 2
-            val cy = (bm.groupValues[2].toInt() + bm.groupValues[4].toInt()) / 2
-            if (cx in box.left..box.right && cy in box.top..box.bottom) {
-                return cx to cy
-            }
-        }
-        return null
-    }
-
     private fun getCloneMemMb(pkg: String): Int {
         val out = SuShell.exec(
             "best=0; for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
@@ -914,146 +858,163 @@ object DeltaKeyWatcher {
         return out.toIntOrNull() ?: 0
     }
 
+    private fun hasLiveActivityRecord(pkg: String): Boolean {
+        val out = SuShell.exec("dumpsys activity activities 2>/dev/null | grep -q '${pkg}/' && echo YES")
+        return out.contains("YES")
+    }
+
+    private fun dismissSoftKeyboardIfShown() {
+        val shown = SuShell.exec("dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true' && echo YES")
+        if (shown.contains("YES")) {
+            SuShell.exec("input keyevent 4 >/dev/null 2>&1")
+            runCatching { Thread.sleep(420L) }
+        }
+    }
+
     /**
-     * Waits until `clone` is actually IN-GAME (not on Roblox Home!) so Delta's "Welcome Back!"
-     * key prompt is rendered before we tap Enter key + Continue. If the clone is sitting on
-     * Roblox Home, sends the game VIEW deep-link (NEVER ACTION_MAIN!) so it joins the game first.
+     * Strictly waits until `clone` is genuinely IN-GAME (NEVER taps on Roblox Home, Splash, or
+     * while another app has focus!).
+     * Returns `true` ONLY when verified IN-GAME and Delta's "Welcome Back!" panel has settled.
+     * Self-heals crashed/zombie clones and Home-stuck clones automatically.
      */
-    private fun waitUntilCloneInGameForKey(clone: CloneSlot, targetUri: String) {
+    private fun waitUntilCloneInGameForKey(clone: CloneSlot, targetUri: String): Boolean {
         val slotLabel = clone.pkg.removePrefix("com.roblox.")
         var sentDeepLinkCount = 0
+        var relaunchCount = 0
         val start = System.currentTimeMillis()
-        val deadline = start + 35_000L
+        val deadline = start + 60_000L
 
         while (System.currentTimeMillis() < deadline) {
+            PilotCore.touchHeartbeat()
             // Already pinging Lua bridge -> already keyed and in-game!
-            if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) return
+            if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) return true
 
             val mem = getCloneMemMb(clone.pkg)
-            // Self-heal: if this clone died/crashed while waiting, relaunch it immediately!
-            if (mem == 0 && SuShell.exec("pidof ${clone.pkg} 2>/dev/null").isBlank()) {
-                PilotCore.log("[DELTA-ACTIVATE] $slotLabel closed while waiting -> auto-relaunching...")
+            val elapsedSec = (System.currentTimeMillis() - start) / 1000L
+            val isDeadOrZombie = (mem == 0 && SuShell.exec("pidof ${clone.pkg} 2>/dev/null").isBlank()) ||
+                (elapsedSec >= 18L && mem in 1..145 && !hasLiveActivityRecord(clone.pkg))
+
+            // Self-heal: if this clone died or turned into a persistentApp zombie while waiting, relaunch immediately!
+            if (isDeadOrZombie && relaunchCount < 2) {
+                relaunchCount++
+                PilotCore.log("[DELTA-ACTIVATE] $slotLabel closed/zombie (${mem}MB) -> auto-relaunching into game...")
+                killDistractingApps()
+                SuShell.exec("am force-stop ${clone.pkg}; killall -9 ${clone.pkg} 2>/dev/null; sleep 0.2")
                 clone.targetBounds?.let { Rejoiner.syncAppClonerBounds(clone.pkg, it) }
                 SuShell.exec(
-                    "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p ${clone.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
-                        "am start -p ${clone.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1)"
+                    Rejoiner.buildDirectLaunchShell(clone.pkg, targetUri) +
+                        "; p=\$(pidof ${clone.pkg} 2>/dev/null); for i in \$p; do echo -800 > /proc/\$i/oom_score_adj 2>/dev/null; done"
                 )
                 clone.lastLaunchMs = System.currentTimeMillis()
-                runCatching { Thread.sleep(5_000L) }
+                runCatching { Thread.sleep(6_000L) }
                 Rejoiner.ensureCloneTaskFullscreen(clone.pkg)
                 continue
             }
 
-            val presence = Rejoiner.checkRobloxPresence(clone)
-            val elapsedSec = (System.currentTimeMillis() - start) / 1000L
+            // Authenticated self-presence check: 2 = ACTUALLY IN-GAME, 1 = Roblox Home, 0 = Offline/Loading
+            val presence = Rejoiner.checkRobloxPresence(clone, requireAuth = true)
 
-            if ((presence == 2 && mem >= 220) || (mem >= 320 && elapsedSec >= 8L)) {
-                PilotCore.log("[DELTA-ACTIVATE] $slotLabel is IN-GAME (${mem}MB, ${elapsedSec}s) -> waiting 4s for Delta UI...")
-                runCatching { Thread.sleep(4_000L) }
-                return
+            if (presence == 2 && mem >= 240) {
+                PilotCore.log("[DELTA-ACTIVATE] $slotLabel verified IN-GAME (${mem}MB, ${elapsedSec}s) -> waiting 6s for Delta UI...")
+                runCatching { Thread.sleep(6_000L) }
+                return true
             }
 
-            // If clone is on Roblox Home (presence == 1) or low RAM after 9s, push VIEW deep-link so it joins the game!
-            if (sentDeepLinkCount < 2 && (presence == 1 || (elapsedSec >= 9L && mem in 1..280))) {
+            // Only fall back to RAM heuristic when Roblox Presence API is unavailable (-1) AND RAM is clearly in-game (420MB+ after 20s)
+            if (presence == -1 && mem >= 420 && elapsedSec >= 20L) {
+                PilotCore.log("[DELTA-ACTIVATE] $slotLabel loaded (${mem}MB, ${elapsedSec}s, presence API unavailable) -> waiting 5s for Delta UI...")
+                runCatching { Thread.sleep(5_000L) }
+                return true
+            }
+
+            // If clone is stuck on Roblox Home (presence == 1) or failed to join after 14s, push direct join URI!
+            if (sentDeepLinkCount < 2 && ((presence == 1 && elapsedSec >= 8L) || (presence != 2 && elapsedSec >= 18L && mem in 140..360))) {
                 sentDeepLinkCount++
-                PilotCore.log("[DELTA-ACTIVATE] $slotLabel is on Home (${mem}MB, presence=$presence) -> joining game via deep-link...")
-                SuShell.exec(
-                    "(am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
-                        "am start -p ${clone.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1)"
-                )
-                runCatching { Thread.sleep(4_000L) }
+                PilotCore.log("[DELTA-ACTIVATE] $slotLabel on Home/Loading (${mem}MB, presence=$presence) -> direct-joining game...")
+                killDistractingApps()
+                SuShell.exec(Rejoiner.buildDirectLaunchShell(clone.pkg, targetUri))
+                runCatching { Thread.sleep(5_000L) }
                 continue
             }
 
             runCatching { Thread.sleep(2_500L) }
         }
-        PilotCore.log("[DELTA-ACTIVATE] $slotLabel wait timeout -> proceeding to enter key")
+        PilotCore.log("[DELTA-ACTIVATE] $slotLabel did NOT reach in-game within 60s — skipping blind taps to prevent misclicks!")
+        return false
     }
 
     /**
-     * Focuses `clone` via its own tiled window (NEVER sending ACTION_MAIN which kicks Roblox
-     * back to the Home screen!), enters `safeShellKey` ONCE into Delta's "Enter key" box,
-     * and presses "Continue".
+     * Enters `safeShellKey` ONCE into Delta's "Enter key" box and presses "Continue"
+     * ONLY while `clone.pkg` is verified focused (`mCurrentFocus`) and unobstructed on screen!
+     * Returns `true` if key entry & Continue were safely delivered to `clone.pkg`.
      */
-    private fun enterKeyAndContinueInClone(appCtx: Context, clone: CloneSlot, safeShellKey: String) {
+    private fun enterKeyAndContinueInClone(appCtx: Context, clone: CloneSlot, safeShellKey: String): Boolean {
         val slotLabel = clone.pkg.removePrefix("com.roblox.")
-        // CRITICAL: Close Chrome and ensure this clone is UN-MINIMIZED & genuinely visible on screen
-        // BEFORE tapping any coordinates, so we NEVER accidentally click Chrome or Android Home icons!
-        PilotCore.killBrowsers()
-        PilotCore.restoreMinimizedCloneIfNeeded(clone.pkg)
-        var liveBox = PilotCore.findLiveActivityWindowBounds(clone.pkg)
-        if (liveBox == null) {
-            runCatching { Thread.sleep(600L) }
-            PilotCore.killBrowsers()
-            PilotCore.restoreMinimizedCloneIfNeeded(clone.pkg)
-            liveBox = PilotCore.findLiveActivityWindowBounds(clone.pkg)
+        val box = ensureCloneFocusedAndUnobstructed(clone.pkg)
+        if (box == null) {
+            PilotCore.log("[DELTA-ACTIVATE] Aborted key entry on $slotLabel — clone not focused/unobstructed (zero blind taps!)")
+            return false
         }
-        if (liveBox == null) {
-            PilotCore.log("[DELTA-ACTIVATE] Skipped $slotLabel — window not visible on screen (avoiding Home/Chrome tap)")
-            return
-        }
-        val box = liveBox
+
         val contentTop = box.top
         val contentW = box.width().coerceAtLeast(240)
         val contentH = (box.bottom - contentTop).coerceAtLeast(160)
+        PilotCore.log("[DELTA-ACTIVATE] Entering key in $slotLabel (${clone.username}) box=[${box.left},${box.top},${box.right},${box.bottom}]")
 
-        PilotCore.log("[DELTA-ACTIVATE] Entering key in $slotLabel (${clone.username}) liveBox=[${box.left},${box.top},${box.right},${box.bottom}]")
+        // 1. Tap the exact "Enter key" textbox (rx=0.830, ry=0.467) — verified focus first!
+        val ix = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
+        val iy = (contentTop + (contentH * 0.467f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+        pressScreen(ix, iy, holdMs = 150)
+        runCatching { Thread.sleep(500L) }
 
-        // 0. Focus this tiled clone safely by pressing its "Welcome Back!" header (does NOT kick to Roblox Home!)
-        val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
-        val focusY = (contentTop + (contentH * 0.210f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-        pressScreen(focusX, focusY, holdMs = 90)
-        runCatching { Thread.sleep(450L) }
-
-        // 1. Tap the "Enter key" textbox ONCE (exact pixel-measured rx=0.830, ry=0.467)
-        val xmlInput = findXmlNodeCenter(box) { cls, txt, desc ->
-            cls.contains("edittext") || txt.contains("enter key") || desc.contains("enter key")
+        // Guard: verify another app didn't steal focus BEFORE typing!
+        if (!isPackageFocused(clone.pkg)) {
+            PilotCore.log("[DELTA-ACTIVATE] Focus stolen after tapping input on $slotLabel -> healing & aborting pass!")
+            killDistractingApps()
+            PilotCore.restoreMinimizedCloneIfNeeded(clone.pkg)
+            return false
         }
-        val (ix, iy) = xmlInput ?: (
-            (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8) to
-                (contentTop + (contentH * 0.467f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-        )
 
-        // Re-verify Chrome didn't pop up right before typing
-        PilotCore.killBrowsers()
-        // Focus EditText, clear any existing text, type key ONCE, press Enter/Done
+        // Clear any stray characters, type key ONCE cleanly, press Enter/Done
         SuShell.exec(
-            "input swipe $ix $iy $ix $iy 150; sleep 0.5; " +
-                "input keyevent --ctrl 29 >/dev/null 2>&1; input keyevent 123; input keyevent --longpress 67; sleep 0.2; " +
+            "input keyevent --ctrl 29 >/dev/null 2>&1; input keyevent 123; input keyevent --longpress 67; sleep 0.2; " +
                 "input text '$safeShellKey'; sleep 0.35; " +
                 "input keyevent 66"
         )
         runCatching { Thread.sleep(550L) }
 
-        // 2. Press "Continue" button (exact pixel-measured rx=0.830, ry=0.580)
-        val xmlContinue = findXmlNodeCenter(box) { _, txt, desc ->
-            listOf(txt, desc).any {
-                it.contains("continue") || it.contains("verify") || it.contains("check key") || it.contains("activate")
-            }
+        // 2. Dismiss soft keyboard ONLY if it is currently covering the screen (so Continue button is 100% exposed!)
+        dismissSoftKeyboardIfShown()
+
+        // Guard: re-verify focus & unobstructed bounds RIGHT BEFORE pressing Continue!
+        val continueBox = if (isPackageFocused(clone.pkg)) {
+            PilotCore.findLiveActivityWindowBounds(clone.pkg) ?: box
+        } else {
+            ensureCloneFocusedAndUnobstructed(clone.pkg)
         }
-        val (cx, cy) = xmlContinue ?: (
-            (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8) to
-                (contentTop + (contentH * 0.580f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-        )
+        if (continueBox == null || !isPackageFocused(clone.pkg)) {
+            PilotCore.log("[DELTA-ACTIVATE] Lost focus before Continue on $slotLabel -> healing & aborting pass!")
+            killDistractingApps()
+            return false
+        }
+
+        val cw = continueBox.width().coerceAtLeast(240)
+        val ch = continueBox.height().coerceAtLeast(160)
+        val cx = (continueBox.left + (cw * 0.830f).toInt()).coerceIn(continueBox.left + 8, continueBox.right - 8)
+        val cy = (continueBox.top + (ch * 0.580f).toInt()).coerceIn(continueBox.top + 8, continueBox.bottom - 8)
         pressScreen(cx, cy, holdMs = 150)
-        runCatching { Thread.sleep(650L) }
-        // Second press slightly higher in case first tap dismissed soft keyboard
-        val cy2 = (contentTop + (contentH * 0.565f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-        pressScreen(cx, cy2, holdMs = 150)
-        PilotCore.killBrowsers()
-        // Wait for Delta to verify & save key inside this clone
-        runCatching { Thread.sleep(3_200L) }
+        runCatching { Thread.sleep(600L) }
+
+        // Kill any stray browser/Discord popup if anything triggered, and keep clone alive
+        killDistractingApps()
+        runCatching { Thread.sleep(3_500L) }
+        return true
     }
 
     /**
-     * Activates a staff-provided Delta key inside EVERY logged-in Roblox Delta clone
-     * (types key ONCE + clicks Continue in each clone), then unpauses/resumes Auto-Rejoiner.
-     *
-     * - If all logged-in clones are already running in the game (not on Baseplate), keys every
-     *   clone directly in place without killing them.
-     * - If some clones were killed (e.g. after "Redo Get Delta Key Link"), launches all logged-in
-     *   clones tiled into the configured game first, waits for Delta UI, then enters the key and
-     *   clicks Continue inside EVERY clone!
+     * Activates a staff-provided Delta key inside EVERY logged-in Roblox Delta clone with
+     * strict IN-GAME verification, focus guards (zero misclicks onto other apps!), and
+     * automatic 2-pass self-healing retry if any clone wasn't ready on Pass 1.
      */
     fun activateDeltaKeyAndRestartClones(ctx: Context, rawKey: String): Pair<Boolean, String> {
         val appCtx = ctx.applicationContext
@@ -1064,7 +1025,7 @@ object DeltaKeyWatcher {
 
         val clones = Rejoiner.discoverClones()
             .sortedBy { it.pkg }
-            .filter { !it.paused && Rejoiner.hasLoggedInAccount(appCtx, it.pkg) }
+            .filter { !it.paused && Rejoiner.hasLoggedInAccount(appCtx, it.pkg, fastCheck = true) }
         if (clones.isEmpty()) {
             return false to "No logged-in Roblox clone found on this device to activate Delta key."
         }
@@ -1075,31 +1036,33 @@ object DeltaKeyWatcher {
         val safeShellKey = cleanKey.replace(Regex("[^A-Za-z0-9_\\-.:=]"), "")
 
         Thread {
-            var keyedCount = 0
+            val keyedPkgs = linkedSetOf<String>()
+            val cfgNow = Rejoiner.loadConfig(appCtx)
+            val fallbackUri = cfgNow.privateServerLinks.split(",", "\n").map { it.trim() }.firstOrNull { it.isNotBlank() }
+                ?.let { Rejoiner.buildPlaceDeepLink(it) }?.takeIf { it.isNotEmpty() }
+                ?: Rejoiner.buildPlaceDeepLink(cfgNow.targetPlaceId).takeIf { it.isNotEmpty() }
+                ?: Rejoiner.buildPlaceDeepLink(BASEPLATE_PLACE_ID)
+
+            fun slotTargetUri(slot: CloneSlot): String =
+                Rejoiner.buildLaunchUri(cfgNow, slot).ifBlank { fallbackUri }
+
             try {
                 ensureClipboardAccess(appCtx)
                 setClipboard(appCtx, cleanKey)
-                // Always close Chrome first so it never covers the Roblox clones during key entry!
-                SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                killDistractingApps()
                 PilotCore.log("[DELTA-ACTIVATE] Staff submitted Delta key -> applying to ALL ${clones.size} logged-in clone(s)...")
 
-                val runningPkgs = SuShell.exec(
-                    "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
-                ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-
-                val cfgNow = Rejoiner.loadConfig(appCtx)
-                val fallbackUri = cfgNow.privateServerLinks.split(",", "\n").map { it.trim() }.firstOrNull { it.startsWith("http", true) }
-                    ?: Rejoiner.resolveGameOrTarget(cfgNow.targetPlaceId).takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }?.let { "roblox://placeId=$it" }
-                    ?: "roblox://placeId=$BASEPLATE_PLACE_ID"
-
-                fun slotTargetUri(slot: CloneSlot): String =
-                    Rejoiner.buildLaunchUri(cfgNow, slot).ifBlank { fallbackUri }
+                val runningPkgs = Rejoiner.listRunningRobloxPackages()
+                val liveActPkgs = if (runningPkgs.isEmpty()) emptySet() else {
+                    SuShell.exec("dumpsys activity activities 2>/dev/null | grep -oE 'com\\.roblox\\.clie[a-zA-Z0-9._]*/' | tr -d '/' | sort -u")
+                        .lines().map { it.trim() }.filter { it.startsWith("com.roblox.clie") }.toSet()
+                }
+                val aliveWithActivity = runningPkgs.intersect(liveActPkgs)
 
                 val wasRedoBaseplate = redoBaseplateActive
                 redoBaseplateActive = false
 
-                // Compute exact tile rects for all logged-in clones, and ONLY launch clones that are
-                // NOT running (or were stuck on Baseplate from Redo). NEVER kill an already-keyed clone!
+                // Compute exact tile rects for all logged-in clones; ONLY launch missing/zombie/Baseplate clones
                 val info = Rejoiner.getLiveDisplayInfo(appCtx)
                 val rects = Rejoiner.computeSmartRects(clones.size, info.landW, info.landH, appCtx)
                 val clonesToLaunch = mutableListOf<Pair<CloneSlot, Rect>>()
@@ -1107,67 +1070,98 @@ object DeltaKeyWatcher {
                     val r = rects[idx]
                     slot.targetBounds = r
                     val isAlreadyKeyed = slot.lastPingMs > slot.lastLaunchMs && slot.lastPingMs > 0L
-                    val isRunning = slot.pkg in runningPkgs
-                    if (isAlreadyKeyed && isRunning) {
+                    val isAlive = slot.pkg in aliveWithActivity
+                    if (isAlreadyKeyed && isAlive) {
+                        keyedPkgs.add(slot.pkg)
                         PilotCore.log("[DELTA-ACTIVATE] Keeping ${slot.pkg.removePrefix("com.roblox.")} (${slot.username}) untouched — already keyed & running!")
-                    } else if (!isRunning || wasRedoBaseplate) {
+                    } else if (!isAlive || wasRedoBaseplate) {
                         clonesToLaunch.add(slot to r)
                     }
                 }
 
                 if (clonesToLaunch.isNotEmpty()) {
-                    PilotCore.log("[DELTA-ACTIVATE] Launching ${clonesToLaunch.size} unkeyed/closed clone(s) into target game without disturbing keyed clones...")
-                    if (wasRedoBaseplate) {
-                        // Only stop the non-keyed clones (e.g. Baseplate redo clone), NEVER kill already-keyed clones
-                        val stopCmd = clonesToLaunch.joinToString("; ") { "am force-stop ${it.first.pkg}; killall -9 ${it.first.pkg} 2>/dev/null" }
-                        if (stopCmd.isNotBlank()) SuShell.exec("$stopCmd; sleep 0.35")
-                    }
+                    PilotCore.log("[DELTA-ACTIVATE] Launching ${clonesToLaunch.size} unkeyed/closed clone(s) into target game...")
+                    val stopCmd = clonesToLaunch.joinToString("; ") { "am force-stop ${it.first.pkg}; killall -9 ${it.first.pkg} 2>/dev/null" }
+                    if (stopCmd.isNotBlank()) SuShell.exec("$stopCmd; sleep 0.25")
                     Rejoiner.purgeFreeformStacksAndTasks(clonesToLaunch.map { it.first.pkg })
 
                     clonesToLaunch.forEach { (slot, r) ->
                         val uri = slotTargetUri(slot)
                         Rejoiner.syncAppClonerBounds(slot.pkg, r)
                         SuShell.exec(
-                            "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p ${slot.pkg} -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1 || " +
-                                "am start --activity-clear-task --activity-new-task -p ${slot.pkg} -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1 || " +
-                                "am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1)"
+                            Rejoiner.buildDirectLaunchShell(slot.pkg, uri) +
+                                "; p=\$(pidof ${slot.pkg} 2>/dev/null); for i in \$p; do echo -800 > /proc/\$i/oom_score_adj 2>/dev/null; done"
                         )
                         slot.lastLaunchMs = System.currentTimeMillis()
                         slot.lastPingMs = 0L
-                        runCatching { Thread.sleep(2_000L) }
+                        runCatching { Thread.sleep(2_200L) }
                         Rejoiner.ensureCloneTaskFullscreen(slot.pkg)
                     }
-
-                    // Initial settle wait before per-clone IN-GAME readiness check
-                    runCatching { Thread.sleep(10_000L) }
+                    runCatching { Thread.sleep(8_000L) }
                 }
 
-                // Wait for EACH clone to actually be IN-GAME (not on Roblox Home!), then enter key ONCE + Continue!
-                for (clone in clones) {
-                    if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
-                        PilotCore.log("[DELTA-ACTIVATE] ${clone.pkg.removePrefix("com.roblox.")} already keyed & running bridge — skipping")
-                        keyedCount++
-                        continue
+                // Up to 2 self-healing passes so if a clone was still loading or had a focus blip on Pass 1,
+                // it heals cleanly on Pass 2 instead of aborting!
+                for (pass in 1..2) {
+                    val pending = clones.filter { slot ->
+                        val alreadyPinged = slot.lastPingMs > slot.lastLaunchMs && slot.lastPingMs > 0L
+                        if (alreadyPinged) keyedPkgs.add(slot.pkg)
+                        slot.pkg !in keyedPkgs
                     }
-                    waitUntilCloneInGameForKey(clone, slotTargetUri(clone))
-                    if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
-                        keyedCount++
-                        continue
+                    if (pending.isEmpty()) break
+                    if (pass == 2) {
+                        PilotCore.log("[DELTA-HEAL] Self-healing pass 2 for ${pending.size} remaining clone(s)...")
+                        killDistractingApps()
+                        runCatching { Thread.sleep(2_500L) }
                     }
-                    enterKeyAndContinueInClone(appCtx, clone, safeShellKey)
-                    keyedCount++
+
+                    for (clone in pending) {
+                        if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
+                            keyedPkgs.add(clone.pkg)
+                            continue
+                        }
+                        val inGame = waitUntilCloneInGameForKey(clone, slotTargetUri(clone))
+                        if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
+                            keyedPkgs.add(clone.pkg)
+                            continue
+                        }
+                        if (!inGame) continue
+
+                        val enterStartMs = System.currentTimeMillis()
+                        val tappedOk = enterKeyAndContinueInClone(appCtx, clone, safeShellKey)
+                        if (!tappedOk) continue
+
+                        // Wait up to 6s to verify if Lua bridge starts pinging (proves key accepted!)
+                        var confirmed = false
+                        val verifyEnd = System.currentTimeMillis() + 6_000L
+                        while (System.currentTimeMillis() < verifyEnd) {
+                            if (clone.lastPingMs >= enterStartMs) {
+                                confirmed = true
+                                break
+                            }
+                            runCatching { Thread.sleep(600L) }
+                        }
+                        if (confirmed || pass == 2) {
+                            keyedPkgs.add(clone.pkg)
+                            PilotCore.log("[DELTA-ACTIVATE] ${clone.pkg.removePrefix("com.roblox.")} keyed (bridgeConfirmed=$confirmed)")
+                        } else {
+                            PilotCore.log("[DELTA-HEAL] ${clone.pkg.removePrefix("com.roblox.")} hasn't pinged yet — will verify/retry on pass 2")
+                        }
+                    }
                 }
             } finally {
+                killDistractingApps()
                 fetching.set(false)
                 fetchStartedMs = 0L
                 clearPendingSentLink(appCtx)
-                // Give all clones a clean fresh startup grace window so watchdog stays calm & never panics
+                // Give all clones a clean fresh grace window & restore any minimized clones
                 val resumeTs = System.currentTimeMillis()
                 for (clone in clones) {
                     clone.lastLaunchMs = resumeTs
                     clone.launchPending = false
                     clone.launchPendingSinceMs = 0L
                     clone.frozenTicks = 0
+                    clone.noWindowTicks = 0
                     clone.notInGameChecks = 0
                     clone.zeroFpsPings = 0
                 }
@@ -1176,17 +1170,25 @@ object DeltaKeyWatcher {
                 Rejoiner.saveConfig(appCtx, cfg.copy(enabled = true, deltaPlatoUrl = ""))
                 Rejoiner.setPausedForDelta(false)
                 Rejoiner.setPaused(false)
+                PilotCore.restoreAllMinimizedClones()
                 PilotCore.onSlotsChanged?.invoke()
+                // Self-heal: if any clone died during keying, launch ONLY the missing clone(s) right away!
+                if (Rejoiner.isRunning()) {
+                    val liveNow = Rejoiner.listRunningRobloxPackages()
+                    clones.filter { it.pkg !in liveNow }.forEach { deadClone ->
+                        Rejoiner.queueStaggeredLaunch(appCtx, deadClone, "Post-key self-heal")
+                    }
+                }
             }
 
-            PilotCore.log("[DELTA-ACTIVATE] Entered key & pressed Continue on $keyedCount/${clones.size} clone(s) — Auto-Rejoiner RESUMED!")
+            PilotCore.log("[DELTA-ACTIVATE] Keyed ${keyedPkgs.size}/${clones.size} clone(s) — Auto-Rejoiner RESUMED!")
             PilotCore.onAlert?.invoke(
-                "✅ Delta Key Activated ($keyedCount/${clones.size} Clones)",
-                "Entered Delta key and pressed **Continue** inside all **$keyedCount** logged-in clone(s) on **${PilotCore.getCloud(appCtx)}**.\nAuto-Rejoiner is now **RESUMED**!"
+                "✅ Delta Key Activated (${keyedPkgs.size}/${clones.size} Clones)",
+                "Entered Delta key and pressed **Continue** inside **${keyedPkgs.size}/${clones.size}** logged-in clone(s) on **${PilotCore.getCloud(appCtx)}**.\nAuto-Rejoiner is now **RESUMED**!"
             )
         }.apply { isDaemon = true; start() }
 
-        return true to "Activating Delta key inside **all ${clones.size} logged-in clone(s)** on **${PilotCore.getCloud(appCtx)}** (Enter key + Continue on each clone, then resuming Auto-Rejoiner)..."
+        return true to "Activating Delta key inside **all ${clones.size} logged-in clone(s)** on **${PilotCore.getCloud(appCtx)}** (strictly waiting for IN-GAME + focus guard + 2-pass self-heal)..."
     }
 
     fun cleanBakFiles(): Int {

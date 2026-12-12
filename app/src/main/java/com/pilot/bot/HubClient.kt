@@ -1010,7 +1010,7 @@ class HubClient(private val ctx: Context) {
                 val next3d = if (args.has("render_3d_off")) args.optBoolean("render_3d_off") else cur.render3dOff
                 val nextAfk = if (args.has("anti_afk")) args.optBoolean("anti_afk") else cur.antiAfk
                 val nextDelta = if (args.has("auto_delta")) args.optBoolean("auto_delta") else cur.autoGetDeltaKey
-                val nextGrace = if (args.has("startup_grace_sec")) args.optInt("startup_grace_sec", cur.startupGraceSec).coerceIn(150, 360) else cur.startupGraceSec
+                val nextGrace = if (args.has("startup_grace_sec")) args.optInt("startup_grace_sec", cur.startupGraceSec).coerceIn(60, 360) else cur.startupGraceSec
                 val nextPing = if (args.has("ping_timeout_sec")) args.optInt("ping_timeout_sec", cur.pingTimeoutSec).coerceIn(120, 360) else cur.pingTimeoutSec
                 val nextKeyPath = if (args.has("nousigi_key_path")) {
                     val raw = args.optString("nousigi_key_path", "").trim()

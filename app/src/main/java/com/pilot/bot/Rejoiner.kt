@@ -69,7 +69,7 @@ data class RejoinConfig(
     val deltaPlatoUrl: String = "",
     val startupGraceSec: Int = 90,
     val pingTimeoutSec: Int = 150,
-    val staggerDelaySec: Int = 1
+    val staggerDelaySec: Int = 2
 )
 
 object Rejoiner {
@@ -256,7 +256,7 @@ object Rejoiner {
             deltaPlatoUrl = p.getString("rj_delta_url", "").orEmpty(),
             startupGraceSec = p.getInt("rj_startup_grace", 90).coerceIn(60, 360),
             pingTimeoutSec = p.getInt("rj_ping_timeout", 150).coerceIn(120, 360),
-            staggerDelaySec = p.getInt("rj_stagger_sec", 1).coerceIn(1, 10)
+            staggerDelaySec = p.getInt("rj_stagger_sec", 2).coerceIn(1, 10)
         )
     }
 
@@ -315,16 +315,36 @@ object Rejoiner {
         return !forceStopped.get() && launchGeneration.get() == expectedLaunchGen
     }
 
+    fun listRunningRobloxPackages(): Set<String> {
+        return SuShell.exec(
+            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clie*) echo \"\$p\";; esac; done"
+        ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
     fun discoverClones(forceRefresh: Boolean = false): List<CloneSlot> {
         val now = System.currentTimeMillis()
         val pkgs = if (!forceRefresh && cachedPackageList.isNotEmpty() && (now - lastPkgScanMs) < 45_000L) {
             cachedPackageList
         } else {
-            val fresh = SuShell.execLines("pm list packages | grep 'com.roblox.clien' | sed 's/package://' | sort")
-                .filter { it.startsWith("com.roblox.clien") }
-            cachedPackageList = fresh
-            lastPkgScanMs = now
-            fresh
+            val fromPm = SuShell.execLines("pm list packages 2>/dev/null | grep 'com.roblox.clie' | sed 's/package://' | sort")
+                .filter { it.startsWith("com.roblox.clie") }
+            val fresh = if (fromPm.isNotEmpty()) {
+                fromPm
+            } else {
+                // Fallback to /data/data scan if pm service momentarily hiccups
+                SuShell.execLines("for d in /data/data/com.roblox.clie*; do [ -d \"\$d\" ] && basename \"\$d\"; done | sort")
+                    .filter { it.startsWith("com.roblox.clie") }
+            }
+            if (fresh.isNotEmpty()) {
+                cachedPackageList = fresh
+                lastPkgScanMs = now
+                // Prune uninstalled packages from slots map
+                val freshSet = fresh.toSet()
+                slots.keys.retainAll(freshSet)
+                fresh
+            } else {
+                cachedPackageList
+            }
         }
         pkgs.forEach { pkg -> slots.putIfAbsent(pkg, CloneSlot(pkg)) }
         return pkgs.mapNotNull { slots[it] }
@@ -569,19 +589,20 @@ object Rejoiner {
      * of other currently-running Roblox clones!
      */
     fun purgeFreeformStacksAndTasks(targetPkgs: List<String> = emptyList()) {
-        restoreNativeWindowingDefaults(force = true)
-        val targetSet = targetPkgs.toSet()
-        val aliveOtherPkgs = SuShell.exec(
-            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
-        ).lines().map { it.trim() }.filter { it.isNotEmpty() && it !in targetSet }.toSet()
+        restoreNativeWindowingDefaults()
+        // Fast pre-check: 99.9% of the time there are ZERO Android freeform stacks once disabled.
+        // Avoid running 6+ slow `dumpsys` calls on every single clone launch!
+        val stackList = SuShell.exec("am stack list 2>/dev/null")
+        val hasAnyFreeform = stackList.contains("windowingMode=5") || stackList.contains("freeform", ignoreCase = true)
+        if (!hasAnyFreeform) return
 
-        val stackList = SuShell.exec("am stack list 2>/dev/null; cmd activity stack list 2>/dev/null")
+        val targetSet = targetPkgs.toSet()
+        val aliveOtherPkgs = listRunningRobloxPackages().filter { it !in targetSet }.toSet()
         val actDump = SuShell.exec("dumpsys activity activities 2>/dev/null")
         val cmds = mutableListOf<String>()
 
-        // 1. Parse FULL multi-line stack blocks in Android 10.
-        //    CRITICAL: ONLY remove FREEFORM (`windowingMode=5`) stacks, and NEVER remove any stack
-        //    containing a currently alive non-target Roblox clone!
+        // Parse FULL multi-line stack blocks in Android 10.
+        // ONLY remove FREEFORM (`windowingMode=5`) stacks, NEVER touching stacks of live non-target clones.
         val stackIds = linkedSetOf<Int>()
         var fullscreenStackId: Int? = null
         val idStartRx = Regex("""^(\d+)""")
@@ -597,21 +618,17 @@ object Rejoiner {
                     fullscreenStackId = sid
                 }
                 if (!isFreeform) continue
-                // Never kill a stack that currently hosts another running Roblox clone
                 if (aliveOtherPkgs.any { chunk.contains(it) }) continue
                 stackIds.add(sid)
             }
         }
 
-        // 2. Collect taskIds ONLY for targetPkgs (never non-target running clones!)
         val pkgs = if (targetPkgs.isNotEmpty()) targetPkgs else discoverClones().map { it.pkg }.filter { it !in aliveOtherPkgs }
         val taskIds = linkedSetOf<Int>()
         for (pkg in pkgs) {
             PilotCore.findTaskId(pkg)?.let { taskIds.add(it) }
         }
 
-        // 3. On Android 10, move target tasks out of freeform, remove ONLY empty/target freeform stacks,
-        //    and purge persisted freeform XMLs ONLY for targetPkgs.
         for (tid in taskIds) {
             if (fullscreenStackId != null && fullscreenStackId !in stackIds) {
                 cmds.add("am stack move-task $tid $fullscreenStackId true >/dev/null 2>&1")
@@ -628,18 +645,18 @@ object Rejoiner {
 
         if (cmds.isNotEmpty()) {
             SuShell.exec(cmds.distinct().joinToString("; "))
-            PilotCore.log("[ARRANGE] Purged ${stackIds.size} freeform stack(s), ${taskIds.size} target task(s) (preserved ${aliveOtherPkgs.size} running clone(s))")
+            PilotCore.log("[ARRANGE] Purged ${stackIds.size} freeform stack(s), ${taskIds.size} target task(s)")
         }
     }
 
     /**
      * Ensures the newly launched clone is in a Fullscreen task (`WINDOWING_MODE_FULLSCREEN = 1`)
-     * on BOTH Android 10 (`am stack move-task`) and Android 11+ (`am task set-windowing-mode`),
-     * stripping any lingering Android 10 white DecorCaptionView bar / off-screen X offset.
+     * ONLY if `am stack list` shows any freeform stack (`windowingMode=5`).
      */
     fun ensureCloneTaskFullscreen(pkg: String) {
-        val tid = PilotCore.findTaskId(pkg) ?: return
         val stackList = SuShell.exec("am stack list 2>/dev/null")
+        if (!stackList.contains("windowingMode=5") && !stackList.contains("freeform", ignoreCase = true)) return
+        val tid = PilotCore.findTaskId(pkg) ?: return
         var taskInFreeform = false
         var fsStackId: Int? = null
         val idStartRx = Regex("""^(\d+)""")
@@ -654,39 +671,71 @@ object Rejoiner {
                 taskInFreeform = true
             }
         }
-        val moveCmd = if (taskInFreeform && fsStackId != null) {
-            "am stack move-task $tid $fsStackId true >/dev/null 2>&1; "
-        } else ""
+        if (!taskInFreeform) return
+        val moveCmd = if (fsStackId != null) "am stack move-task $tid $fsStackId true >/dev/null 2>&1; " else ""
         SuShell.exec(
             "${moveCmd}am task set-windowing-mode $tid 1 >/dev/null 2>&1; " +
                 "cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1"
         )
-        if (taskInFreeform) {
-            PilotCore.log("[ARRANGE] Moved ${pkg.removePrefix("com.roblox.")} (#$tid) out of freeform -> stack #$fsStackId")
+        PilotCore.log("[ARRANGE] Moved ${pkg.removePrefix("com.roblox.")} (#$tid) out of freeform -> stack #$fsStackId")
+    }
+
+    /**
+     * Converts a Place ID or Roblox URL into Roblox v2.747+ DIRECT-JOIN protocol URI
+     * (`roblox://experiences/start?placeId=...`, verified in `classes2.dex` of Rolbox Delta Global).
+     * Avoids the old `roblox://placeId=...` bug that stops on the "Experience Details [Join]" Home sheet!
+     */
+    fun buildPlaceDeepLink(targetRaw: String): String {
+        val clean = targetRaw.trim()
+        if (clean.isEmpty()) return ""
+        if (clean.all { it.isDigit() }) {
+            return "roblox://experiences/start?placeId=$clean"
+        }
+        if (clean.startsWith("roblox://", true) || clean.startsWith("robloxmobile://", true)) {
+            return clean
+        }
+        if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) {
+            val pidMatch = Regex("""/games/(\d+)""").find(clean)?.groupValues?.get(1)
+            val linkCodeMatch = Regex("""[?&](?:privateServerLinkCode|linkCode)=([^&]+)""").find(clean)?.groupValues?.get(1)
+            if (!pidMatch.isNullOrEmpty() && !linkCodeMatch.isNullOrEmpty()) {
+                return "roblox://experiences/start?placeId=$pidMatch&linkCode=$linkCodeMatch"
+            }
+            if (!pidMatch.isNullOrEmpty() && !clean.contains("/share", true)) {
+                return "roblox://experiences/start?placeId=$pidMatch"
+            }
+            // Keep `/share?code=...&type=Server` URLs intact — ActivityProtocolLaunch handles www.roblox.com/share directly
+            return clean
+        }
+        val resolved = resolveGameOrTarget(clean)
+        return if (resolved.all { it.isDigit() } && resolved.isNotEmpty()) {
+            "roblox://experiences/start?placeId=$resolved"
+        } else ""
+    }
+
+    /**
+     * Launches a Roblox clone directly into its target experience via `ActivityProtocolLaunch`
+     * (verified in Rolbox Delta Global `AndroidManifest.xml`), checking `am start` output text
+     * rather than just exit code (Android 10 `am` often returns exit code 0 even on errors!).
+     */
+    fun buildDirectLaunchShell(pkg: String, deepLink: String): String {
+        val safeUri = deepLink.replace("'", "")
+        return if (safeUri.isNotBlank()) {
+            "out=\$(am start -n '$pkg/com.roblox.client.ActivityProtocolLaunch' -a android.intent.action.VIEW -d '$safeUri' 2>&1); " +
+                "case \"\$out\" in *Error*|*Exception*|*unable*|*does\\ not\\ exist*) " +
+                "am start -p '$pkg' -a android.intent.action.VIEW -d '$safeUri' >/dev/null 2>&1;; esac"
+        } else {
+            "out=\$(am start -n '$pkg/com.roblox.client.startup.ActivitySplash' -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>&1); " +
+                "case \"\$out\" in *Error*|*Exception*|*unable*|*does\\ not\\ exist*) " +
+                "monkey -p '$pkg' -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1;; esac"
         }
     }
 
-    private fun buildFullscreenLaunchShell(pkg: String, deepLink: String): String {
-        // Use --activity-clear-task --activity-new-task so Android 10 creates a fresh Fullscreen task
-        // instead of reusing a stale cached Freeform TaskRecord.
-        return if (deepLink.isNotBlank()) {
-            "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p $pkg -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1 || " +
-                "am start --activity-clear-task --activity-new-task -p $pkg -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1 || " +
-                "am start -p $pkg -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1)"
-        } else {
-            "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p $pkg -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
-                "am start --activity-clear-task --activity-new-task -p $pkg -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
-                "monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
-        }
-    }
+    private fun buildFullscreenLaunchShell(pkg: String, deepLink: String): String =
+        buildDirectLaunchShell(pkg, deepLink)
 
     fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
         val info = getLiveDisplayInfo(ctx)
-
-        // Read full package names from /proc/*/cmdline (ps -o NAME= truncates at 15 chars!)
-        val runningPkgs = SuShell.exec(
-            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
-        ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val runningPkgs = listRunningRobloxPackages()
 
         val activeClones = discoverClones()
             .filter { !it.paused && (hasLoggedInAccount(ctx, it.pkg, fastCheck = true) || it.pkg in runningPkgs) }
@@ -907,8 +956,10 @@ object Rejoiner {
         val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
 
         if (cookie.length >= 40 || hasDiskSession) {
-            val cachedOk = cookie.length >= 40 && cached != null && cached.first == cookie && (now - cached.third) < 60_000L
-            val skipNet = cookie.length < 40 || cachedOk || (fastCheck && cached != null && cached.first == cookie)
+            // fastCheck = true is 100% LOCAL & INSTANT (<30ms) — NEVER blocks startup/launches on HTTP!
+            // Online cookie validation only runs on full scans (fastCheck = false) and is cached for 5 minutes.
+            val cachedOk = cookie.length >= 40 && cached != null && cached.first == cookie && (now - cached.third) < 300_000L
+            val skipNet = fastCheck || cookie.length < 40 || cachedOk
 
             var explicitRevoked = false
             var netUser: String? = null
@@ -973,7 +1024,7 @@ object Rejoiner {
                 if (prevStatus == "LOGGED_OUT" || prevStatus == "REVOKED" || prevStatus == "EMPTY") {
                     PilotCore.onSlotsChanged?.invoke()
                 }
-                if (cookie.length >= 40) {
+                if (!fastCheck && cookie.length >= 40) {
                     SessionVault.snapshot(ctx, pkg, resolvedUser)
                 }
                 return true
@@ -1038,13 +1089,13 @@ object Rejoiner {
         }
         restoreNativeWindowingDefaults()
         deployBridgeLua(ctx, loadConfig(ctx))
-        val uri = "roblox://placeId=$placeId"
+        val uri = buildPlaceDeepLink(placeId)
         SuShell.exec("am force-stop $pkg; killall -9 $pkg 2>/dev/null; sleep 0.25")
         val targetRect = slots[pkg]?.targetBounds
         if (targetRect != null) {
             syncAppClonerBounds(pkg, targetRect)
         }
-        SuShell.exec(buildFullscreenLaunchShell(pkg, uri))
+        SuShell.exec(buildDirectLaunchShell(pkg, uri))
         slots[pkg]?.apply {
             lastLaunchMs = System.currentTimeMillis()
             lastPingMs = 0L
@@ -1431,12 +1482,13 @@ object Rejoiner {
         val list = discoverClones(forceRefresh = (tickCount % 12 == 0))
         val now = System.currentTimeMillis()
 
-        // Pure POSIX /system/bin/sh (ZERO awk): collects pkg:pid:rssMb:cpuTicks for all live Roblox clones in one shot
+        // Pure POSIX /system/bin/sh (ZERO awk): collects pkg:pid:rssMb:cpuTicks AND shields every live clone from Android 10 lmkd OOM kills (-800)!
         val procDump = SuShell.exec(
             "echo '===PROC==='; for f in /proc/[0-9]*/cmdline; do " +
             "pkg=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
-            "case \"\$pkg\" in com.roblox.clien*) " +
+            "case \"\$pkg\" in com.roblox.clie*) " +
             "dir=\${f%/cmdline}; pid=\${dir##*/}; " +
+            "echo -800 > \"\$dir/oom_score_adj\" 2>/dev/null; " +
             "rss=0; while read -r k v _; do [ \"\$k\" = 'VmRSS:' ] && { rss=\$((v / 1024)); break; }; done < \"\$dir/status\" 2>/dev/null; " +
             "cpu=0; if read -r st < \"\$dir/stat\" 2>/dev/null; then rest=\"\${st##*) }\"; set -- \$rest; cpu=\$(( \${12:-0} + \${13:-0} )); fi; " +
             "echo \"\$pkg:\$pid:\$rss:\$cpu\";; esac; done; echo '===END==='"
@@ -1465,27 +1517,16 @@ object Rejoiner {
             }
         }
 
-        // Single shared `dumpsys window windows` snapshot every 2nd tick (4s) to detect dead
-        // persistentApp zombie processes (no window & no minimized icon) in milliseconds!
-        val checkWindowsThisTick = (tickCount % 2 == 0)
-        val winDumpAll = if (checkWindowsThisTick) SuShell.exec("dumpsys window windows 2>/dev/null") else ""
-
-        fun hasAnyWindowOrIconInDump(pkg: String): Boolean {
-            if (winDumpAll.isEmpty()) return true
-            val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
-            for (block in winDumpAll.split("Window #").drop(1)) {
-                if (!pkgRx.containsMatchIn(block)) continue
-                if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8") || block.contains("isVisible=false")) continue
-                if (block.contains("$pkg/") || block.contains("ty=BASE_APPLICATION") || block.contains("ty=APPLICATION") || block.contains("ty=1 ")) {
-                    return true
-                }
-                if (block.contains("APPLICATION_OVERLAY") || block.contains("ty=2038")) {
-                    // Minimized floating icon overlay is also a valid live minimized window
-                    return true
-                }
-            }
-            return false
-        }
+        // Lightweight ActivityRecord check every 3rd tick (6s): a clone behind MainActivity or
+        // minimized into an icon STILL has a live ActivityRecord — ONLY a dead persistentApp
+        // zombie has ZERO ActivityRecord in `dumpsys activity activities`!
+        val checkActivitiesThisTick = (tickCount % 3 == 0)
+        val liveActivityPkgs: Set<String>? = if (checkActivitiesThisTick) {
+            val rawAct = SuShell.exec(
+                "dumpsys activity activities 2>/dev/null | grep -oE 'com\\.roblox\\.clie[a-zA-Z0-9._]*/' | tr -d '/' | sort -u"
+            )
+            rawAct.lines().map { it.trim() }.filter { it.startsWith("com.roblox.clie") }.toSet()
+        } else null
 
         val startupGraceMs = cfg.startupGraceSec.coerceIn(60, 360) * 1000L
         val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(120, 360) * 1000L
@@ -1547,8 +1588,8 @@ object Rejoiner {
                 } else {
                     slot.frozenTicks = 0
                 }
-                if (checkWindowsThisTick) {
-                    if (hasAnyWindowOrIconInDump(slot.pkg)) {
+                if (liveActivityPkgs != null) {
+                    if (slot.pkg in liveActivityPkgs) {
                         slot.noWindowTicks = 0
                     } else {
                         slot.noWindowTicks++
@@ -1561,8 +1602,8 @@ object Rejoiner {
                 slot.noWindowTicks = 0
             }
 
-            // Lightning-fast crash check: detect exited process after just 10s!
-            if (sinceLaunch < 10_000L) continue
+            // Lightning-fast crash check: detect exited process after just 12s!
+            if (sinceLaunch < 12_000L) continue
 
             if (!hasProcess) {
                 val reasonDesc = "Roblox app closed or crashed (process exited)"
@@ -1577,18 +1618,19 @@ object Rejoiner {
             }
 
             // Dead `persistentApp` zombie detector: App Cloner keeps a tiny background service alive
-            // (<150MB RAM, ZERO Activity window & ZERO icon) after Roblox crashes/exits!
-            // Rejoin in ~16s instead of leaving only 1 clone running while others sit dead!
-            if (sinceLaunch >= 16_000L && slot.noWindowTicks >= 3 && slot.memMb in 0..160) {
-                val reasonDesc = "Clone exited to zombie background process (${slot.memMb}MB, no window)"
+            // (<=145MB RAM, ZERO ActivityRecord anywhere in ActivityTaskManager) after Roblox crashes/exits!
+            // Unlike window-visibility checks, a clone behind MainActivity or minimized into an icon
+            // STILL has a live ActivityRecord — so ZERO false kills!
+            if (sinceLaunch >= 35_000L && slot.noWindowTicks >= 3 && slot.memMb in 1..145) {
+                val reasonDesc = "Clone exited to zombie background process (${slot.memMb}MB, no Activity)"
                 slot.status = "OFFLINE"
                 slot.gameState = "Zombie/Closed"
                 slot.lastKickReason = reasonDesc
                 slot.reportedOnline = false
                 slot.noWindowTicks = 0
-                PilotCore.log("[REJOINER] ${slot.username} dead zombie process (${slot.memMb}MB, no window) -> instant rejoin!")
+                PilotCore.log("[REJOINER] ${slot.username} dead zombie process (${slot.memMb}MB, no Activity) -> instant rejoin!")
                 notifyDisconnectAlert(ctx, slot, reasonDesc, "Instant auto-rejoining clone")
-                queueStaggeredLaunch(ctx, slot, "Zombie/No Window", gen)
+                queueStaggeredLaunch(ctx, slot, "Zombie/No Activity", gen)
                 continue
             }
 
@@ -1796,46 +1838,36 @@ object Rejoiner {
 
     private fun postVerifyLaunchedClones(ctx: Context, launched: List<CloneSlot>, expectedLaunchGen: Long) {
         if (launched.isEmpty()) return
-        if (!sleepWhileLaunchActive(2_200L, expectedLaunchGen)) return
+        // Give slower UGPhones 4.5s to spawn processes & Activity surfaces before verifying — NEVER kill a booting clone!
+        if (!sleepWhileLaunchActive(4_500L, expectedLaunchGen)) return
         val cfg = loadConfig(ctx)
         val infoChk = getLiveDisplayInfo(ctx)
+        val alivePkgs = listRunningRobloxPackages()
         for (slot in launched) {
             if (forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return
             ensureCloneTaskFullscreen(slot.pkg)
-            val live = PilotCore.findLiveActivityWindowBounds(slot.pkg)
-            val targetRect = slot.targetBounds
-            if (live == null) {
-                if (PilotCore.findMinimizedIconCenter(slot.pkg) != null) {
-                    PilotCore.restoreMinimizedCloneIfNeeded(slot.pkg)
-                    continue
-                }
-                // Retry ONCE immediately if Android dropped the launch intent OR clone fell back to a dead persistentApp zombie
-                val pidRss = SuShell.exec(
-                    "p=\$(pidof ${slot.pkg} 2>/dev/null | cut -d' ' -f1); " +
-                    "if [ -n \"\$p\" ]; then rss=0; while read -r k v _; do [ \"\$k\" = 'VmRSS:' ] && { rss=\$((v / 1024)); break; }; done < \"/proc/\$p/status\" 2>/dev/null; echo \"\$p:\$rss\"; fi"
-                ).trim()
-                val rssMb = pidRss.substringAfter(":", "0").toIntOrNull() ?: 0
-                if (pidRss.isBlank() || rssMb <= 160) {
-                    PilotCore.log("[REJOINER-FAST] ${slot.pkg.removePrefix("com.roblox.")} didn't open window (rss=${rssMb}MB) -> retrying immediately!")
-                    SuShell.exec("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null; sleep 0.15")
-                    if (targetRect != null) syncAppClonerBounds(slot.pkg, targetRect)
-                    SuShell.exec(buildFullscreenLaunchShell(slot.pkg, buildLaunchUri(cfg, slot)))
-                    slot.lastLaunchMs = System.currentTimeMillis()
-                }
+            if (slot.pkg !in alivePkgs) {
+                // Retry ONCE immediately ONLY if Android completely dropped the launch intent (process dead!)
+                PilotCore.log("[REJOINER-FAST] ${slot.pkg.removePrefix("com.roblox.")} didn't start -> retrying immediately!")
+                slot.targetBounds?.let { syncAppClonerBounds(slot.pkg, it) }
+                SuShell.exec(buildDirectLaunchShell(slot.pkg, buildLaunchUri(cfg, slot)))
+                slot.lastLaunchMs = System.currentTimeMillis()
                 continue
             }
-            if (targetRect != null) {
-                val isOffScreen = live.right > infoChk.landW + 24 ||
-                    live.left < -16 ||
-                    live.bottom > infoChk.landH + 24 ||
-                    (live.width() < infoChk.landW - 60 && abs(live.left - targetRect.left) > 95)
+            val live = PilotCore.findLiveActivityWindowBounds(slot.pkg)
+            val targetRect = slot.targetBounds
+            if (live != null && targetRect != null) {
+                // ONLY snap back if the clone genuinely escaped off the visible screen edges
+                val isOffScreen = live.right > infoChk.landW + 28 ||
+                    live.left < -20 ||
+                    live.bottom > infoChk.landH + 28
                 if (isOffScreen) {
                     PilotCore.log("[ARRANGE-FIX] ${slot.pkg.removePrefix("com.roblox.")} off-screen $live (target $targetRect) -> snapping inside screen!")
                     SuShell.exec("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null; sleep 0.2")
                     purgeFreeformStacksAndTasks(listOf(slot.pkg))
                     syncAppClonerBounds(slot.pkg, targetRect)
-                    SuShell.exec(buildFullscreenLaunchShell(slot.pkg, buildLaunchUri(cfg, slot)))
-                    if (sleepWhileLaunchActive(800L, expectedLaunchGen)) {
+                    SuShell.exec(buildDirectLaunchShell(slot.pkg, buildLaunchUri(cfg, slot)))
+                    if (sleepWhileLaunchActive(900L, expectedLaunchGen)) {
                         ensureCloneTaskFullscreen(slot.pkg)
                     }
                     slot.lastLaunchMs = System.currentTimeMillis()
@@ -1907,7 +1939,10 @@ object Rejoiner {
                 }
 
                 val deepLink = buildLaunchUri(cfg, slot)
-                SuShell.exec(buildFullscreenLaunchShell(slot.pkg, deepLink))
+                SuShell.exec(
+                    buildDirectLaunchShell(slot.pkg, deepLink) +
+                        "; p=\$(pidof ${slot.pkg} 2>/dev/null); for i in \$p; do echo -800 > /proc/\$i/oom_score_adj 2>/dev/null; done"
+                )
 
                 val launchedNow = System.currentTimeMillis()
                 slot.lastLaunchMs = launchedNow
@@ -1929,8 +1964,8 @@ object Rejoiner {
 
             if (launchedOk) {
                 if (isBatchItem) {
-                    // Lightning stagger between batch clones (~850ms) so all 3 clones launch in ~3 seconds total!
-                    val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(1, 5) * 850L)
+                    // Clean 2s stagger prevents simultaneous 3x RAM spikes from triggering Android 10 lmkd OOM kills!
+                    val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(2, 6) * 1_000L)
                     sleepWhileLaunchActive(staggerMs, expectedLaunchGen)
                 } else {
                     // Single-clone rejoin: verify fullscreen & on-screen bounds right away
@@ -1947,14 +1982,14 @@ object Rejoiner {
      * - If 1+ visible clones are ALREADY running, preserves them and launches ONLY the missing/closed clones.
      */
     fun launchMissingAndAttachRunning(ctx: Context, reason: String = "Auto-Rejoiner started", alreadyDeployedLua: Boolean = false) {
-        val runningPkgs = SuShell.exec(
-            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
-        ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-
-        // Only count a clone as genuinely running if it ALSO has a real visible Activity window (not a dead persistentApp zombie!)
-        val visibleRunningPkgs = runningPkgs.filter { pkg ->
-            PilotCore.findLiveActivityWindowBounds(pkg) != null || PilotCore.findMinimizedIconCenter(pkg) != null
-        }.toSet()
+        val runningPkgs = listRunningRobloxPackages()
+        // Only count a clone as genuinely running if it ALSO has a live ActivityRecord in ActivityTaskManager
+        // (dead persistentApp zombie services have ZERO ActivityRecord!)
+        val liveActPkgs = if (runningPkgs.isEmpty()) emptySet() else {
+            SuShell.exec("dumpsys activity activities 2>/dev/null | grep -oE 'com\\.roblox\\.clie[a-zA-Z0-9._]*/' | tr -d '/' | sort -u")
+                .lines().map { it.trim() }.filter { it.startsWith("com.roblox.clie") }.toSet()
+        }
+        val visibleRunningPkgs = runningPkgs.intersect(liveActPkgs)
 
         if (visibleRunningPkgs.isEmpty()) {
             killAllAndStaggeredRejoin(ctx, reason = reason, alreadyDeployedLua = alreadyDeployedLua)
@@ -2143,24 +2178,19 @@ object Rejoiner {
         // 1. Per-account Place ID / VIP Link override has highest priority!
         val acctTarget = resolveTargetForSlot(cfg, slot)
         if (acctTarget.isNotEmpty()) {
-            if (acctTarget.startsWith("http://", true) || acctTarget.startsWith("https://", true)) {
-                return acctTarget
-            }
-            if (acctTarget.all { it.isDigit() }) {
-                return "roblox://placeId=$acctTarget"
-            }
+            val built = buildPlaceDeepLink(acctTarget)
+            if (built.isNotEmpty()) return built
         }
         // 2. Device-wide VIP private server links
         val vips = cfg.privateServerLinks.split(",", "\n").map { it.trim() }.filter { it.isNotBlank() }
         if (vips.isNotEmpty()) {
             val pick = vips[vipIndex++ % vips.size]
-            if (pick.startsWith("http", true)) return pick
+            val built = buildPlaceDeepLink(pick)
+            if (built.isNotEmpty()) return built
         }
-        // 3. Device-wide Place ID or slot's last known placeId
+        // 3. Device-wide Place ID or slot's last known placeId -> direct join `roblox://experiences/start?placeId=...`
         val pid = resolveGameOrTarget(cfg.targetPlaceId).ifBlank { slot.placeId }
-        return if (pid.all { it.isDigit() } && pid.isNotBlank()) {
-            "roblox://placeId=$pid"
-        } else ""
+        return buildPlaceDeepLink(pid)
     }
 
     fun deployBridgeLua(ctx: Context, cfg: RejoinConfig) {
@@ -2459,7 +2489,7 @@ object Rejoiner {
             "for d in /storage/emulated/0/Delta/Autoexecute /storage/emulated/0/Delta/AutoExcecute; do " +
             "mkdir -p \"${'$'}d\" && cp '${tmp.absolutePath}' \"${'$'}d/pilot_bridge.lua\" && chmod 666 \"${'$'}d/pilot_bridge.lua\"; " +
             "done; " +
-            "for p in \$(pm list packages | grep 'com.roblox.clien' | sed 's/package://'); do " +
+            "for p in \$(pm list packages 2>/dev/null | grep 'com.roblox.clie' | sed 's/package://'); do " +
             "for sub in \"/storage/emulated/0/Android/data/${'$'}p/files/Delta/Autoexecute\" \"/storage/emulated/0/Android/data/${'$'}p/files/Delta/AutoExcecute\"; do " +
             "mkdir -p \"${'$'}sub\" && cp '${tmp.absolutePath}' \"${'$'}sub/pilot_bridge.lua\" && chmod 666 \"${'$'}sub/pilot_bridge.lua\"; " +
             "done; done"

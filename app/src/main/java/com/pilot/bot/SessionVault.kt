@@ -8,7 +8,7 @@ import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 
 object SessionVault {
-    private const val SNAPSHOT_COOLDOWN_MS = 15 * 60_000L
+    private const val SNAPSHOT_COOLDOWN_MS = 60 * 60_000L
     private val snapshotCache = ConcurrentHashMap<String, Pair<String, Long>>()
 
     private fun vaultDir(ctx: Context, pkg: String): File =
@@ -137,6 +137,11 @@ object SessionVault {
         }
 
         dir.mkdirs()
+        // Never tar live WebView SQLite/WAL files while Roblox is running (causes UGPhone I/O stutter)
+        if (!force && SuShell.exec("pidof $pkg 2>/dev/null").isNotBlank()) {
+            snapshotCache[pkg] = username to now
+            return false
+        }
         val cookie = extractCookie(pkg)
         if (cookie.isBlank()) return false
 
