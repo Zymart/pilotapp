@@ -284,11 +284,13 @@ object DeltaKeyWatcher {
             latch.countDown()
         }
         latch.await(1200, TimeUnit.MILLISECONDS)
-        if (result.isBlank()) {
-            result = readClipboardViaRoot()
-        }
+        // Prefer official Android ClipboardManager via 1x1 ClipboardPeekActivity FIRST (100% exact String,
+        // zero hex/regex truncation), and only fall back to Parcel hex parsing if Peek returns empty.
         if (result.isBlank() && allowForegroundPeek) {
             result = readClipboardViaPeekActivity(ctx)
+        }
+        if (result.isBlank()) {
+            result = readClipboardViaRoot()
         }
         return result
     }
@@ -501,6 +503,132 @@ object DeltaKeyWatcher {
     }
 
     /**
+     * Kills ALL Roblox clones, wipes any old/expired clipboard & saved URL, launches ONLY 1 fresh
+     * logged-in clone on Baseplate, and captures a brand-new unexpired Delta Key Link.
+     * Triggered by the Discord "Redo Get Delta Key Link" button.
+     */
+    fun redoFreshDeltaLink(ctx: Context) {
+        val appCtx = ctx.applicationContext
+        cancel()
+        // Pause Auto-Rejoiner so it doesn't launch other clones while grabbing a fresh key link
+        if (!Rejoiner.isPaused()) {
+            Rejoiner.setPaused(true)
+            PilotCore.onSlotsChanged?.invoke()
+        }
+        lastSentUrl = ""
+        lastSentTs = 0L
+        detectedPortalUrl = ""
+        val cfg = Rejoiner.loadConfig(appCtx)
+        if (cfg.deltaPlatoUrl.isNotBlank()) {
+            Rejoiner.saveConfig(appCtx, cfg.copy(deltaPlatoUrl = ""))
+        }
+
+        if (!fetching.compareAndSet(false, true)) return
+        cancelFlag.set(false)
+        val gen = fetchGen.incrementAndGet()
+
+        Thread {
+            try {
+                ensureClipboardAccess(appCtx)
+                clearClipboardEverywhere(appCtx)
+                val killed = Rejoiner.killAllRobloxInstances()
+                SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1; logcat -c 2>/dev/null")
+                PilotCore.log("[DELTA-REDO] Killed $killed clone(s) & cleared old link -> launching 1 fresh clone...")
+                if (!sleepSafe(450L, gen)) return@Thread
+
+                val availableClones = Rejoiner.discoverClones()
+                    .sortedBy { it.pkg }
+                    .filter { !it.paused && Rejoiner.hasLoggedInAccount(appCtx, it.pkg) }
+
+                if (availableClones.isEmpty()) {
+                    PilotCore.log("[DELTA-REDO] No logged-in Roblox clone found on this device")
+                    return@Thread
+                }
+
+                val clone = availableClones.first()
+                val slotLabel = clone.pkg.removePrefix("com.roblox.")
+                Rejoiner.purgeFreeformStacksAndTasks(listOf(clone.pkg))
+
+                val info = Rejoiner.getLiveDisplayInfo(appCtx)
+                val cleanFullRect = Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
+                Rejoiner.syncAppClonerBounds(clone.pkg, cleanFullRect)
+
+                val launchTs = System.currentTimeMillis()
+                SuShell.exec(
+                    "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1 || " +
+                        "am start --activity-clear-task --activity-new-task -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1 || " +
+                        "am start -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1)"
+                )
+                clone.lastLaunchMs = launchTs
+                clone.lastPingMs = 0L
+                PilotCore.log("[DELTA-REDO] Launched $slotLabel (${clone.username}) on Baseplate -> waiting for Delta UI...")
+
+                val loadEnd = System.currentTimeMillis() + 18_000L
+                var checkedFs = false
+                while (System.currentTimeMillis() < loadEnd) {
+                    if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
+                    if (!checkedFs && (System.currentTimeMillis() - launchTs) >= 1_200L) {
+                        checkedFs = true
+                        Rejoiner.ensureCloneTaskFullscreen(clone.pkg)
+                    }
+                    if (!sleepSafe(500L, gen)) return@Thread
+                }
+
+                // Sweep Receive Key up to 2 passes on the fresh clone
+                val relPoints = listOf(
+                    0.830f to 0.680f,
+                    0.830f to 0.655f,
+                    0.830f to 0.705f,
+                    0.785f to 0.680f,
+                    0.875f to 0.680f,
+                    0.830f to 0.630f,
+                    0.830f to 0.730f,
+                    0.830f to 0.605f
+                )
+
+                var box = resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
+                val initFx = (box.left + (box.width() * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
+                val initFy = (box.top + (box.height() * 0.210f).toInt()).coerceIn(box.top + 8, box.bottom - 8)
+                pressScreen(initFx, initFy, holdMs = 90)
+                if (!sleepSafe(450L, gen)) return@Thread
+
+                val sweepDeadline = System.currentTimeMillis() + 36_000L
+                var round = 0
+                while (System.currentTimeMillis() < sweepDeadline) {
+                    if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
+                    if (round % 4 == 0) {
+                        box = resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
+                    }
+                    val contentTop = box.top
+                    val contentW = box.width().coerceAtLeast(280)
+                    val contentH = (box.bottom - contentTop).coerceAtLeast(160)
+                    val (rx, ry) = relPoints[round % relPoints.size]
+                    round++
+
+                    val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 12, box.right - 12)
+                    val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 12, box.bottom - 12)
+                    PilotCore.log("[DELTA-REDO] Press Receive Key $slotLabel @ ($tx,$ty) [rx=$rx,ry=$ry]")
+                    pressScreen(tx, ty, holdMs = 150)
+
+                    if (!sleepSafe(750L, gen)) return@Thread
+                    val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
+                    if (caught.isNotEmpty()) {
+                        SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                        lastSentUrl = ""
+                        notifyDeltaLinkOnce(appCtx, caught, "Fresh Redo · ${clone.username} [$slotLabel]")
+                        return@Thread
+                    }
+                }
+                PilotCore.log("[DELTA-REDO] Timed out capturing fresh link on $slotLabel (Delta may already have a valid key)")
+            } finally {
+                if (fetchGen.get() == gen) {
+                    fetching.set(false)
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
      * First tries clicking Receive Key on any already-running clone (instant, zero restart!).
      * If none copied a link, launches an available logged-in clone on Baseplate, taps Receive Key
      * to capture the Delta key link, and sends it to the configured Discord Delta Key channel.
@@ -514,24 +642,16 @@ object DeltaKeyWatcher {
         Thread {
             try {
                 ensureClipboardAccess(appCtx)
-                val savedUrl = Rejoiner.loadConfig(appCtx).deltaPlatoUrl.trim()
-                val clipUrl = readClipboard(appCtx, allowForegroundPeek = true).takeIf { isDeltaPortalUrl(it) }.orEmpty()
-                if (clipUrl.isNotEmpty()) {
-                    lastSentUrl = ""
-                    notifyDeltaLinkOnce(appCtx, clipUrl, "Clipboard")
-                    return@Thread
-                }
+                // Always clear stale clipboard so an old expired link is never resent!
+                clearClipboardEverywhere(appCtx)
+                detectedPortalUrl = ""
 
                 val availableClones = Rejoiner.discoverClones()
                     .sortedBy { it.pkg }
                     .filter { !it.paused && Rejoiner.hasLoggedInAccount(appCtx, it.pkg) }
 
                 if (availableClones.isEmpty()) {
-                    if (isDeltaPortalUrl(savedUrl)) {
-                        PilotCore.sendDeltaKeyWebhook(appCtx, savedUrl, "Saved Link")
-                    } else {
-                        PilotCore.log("[DELTA-KEY] No logged-in Roblox clone available to fetch key link")
-                    }
+                    PilotCore.log("[DELTA-KEY] No logged-in Roblox clone available to fetch key link")
                     return@Thread
                 }
 
@@ -666,11 +786,7 @@ object DeltaKeyWatcher {
                     }
                 }
 
-                if (isDeltaPortalUrl(savedUrl)) {
-                    PilotCore.sendDeltaKeyWebhook(appCtx, savedUrl, "Saved Link Fallback")
-                } else {
-                    PilotCore.log("[DELTA-KEY] Could not capture Delta key link (Delta may already have a valid key)")
-                }
+                PilotCore.log("[DELTA-KEY] Could not capture fresh Delta key link (Delta may already have a valid key)")
             } finally {
                 if (fetchGen.get() == gen) {
                     fetching.set(false)

@@ -674,8 +674,18 @@ class HubClient(private val ctx: Context) {
             }
 
             "deltalink" -> {
-                reply(reqId, true, "🔗 Fetching Delta Link ($cl)", "Opening a clone to grab Delta key link and send it to Discord...", 0x38BDF8)
+                reply(reqId, true, "🔗 Fetching Delta Link ($cl)", "Grabbing a fresh Delta key link and sending it to Discord...", 0x38BDF8)
                 DeltaKeyWatcher.fetchDeltaLinkAndNotify(ctx)
+            }
+
+            "redo_deltalink" -> {
+                reply(
+                    reqId, true,
+                    "🔄 Redoing Delta Key Link ($cl)",
+                    "Killed all Roblox clones, paused Auto-Rejoiner, and launching **1 fresh clone** to grab a brand-new Delta key link...",
+                    0xF59E0B
+                )
+                DeltaKeyWatcher.redoFreshDeltaLink(ctx)
             }
 
             "activate_delta_key", "setkey" -> {
