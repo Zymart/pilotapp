@@ -56,12 +56,20 @@ object RobloxAutoLogin {
             }
 
             PilotCore.log("[LOGIN] Starting fullscreen login for $cleanUser on $pkg...")
-            SuShell.exec("am force-stop $pkg")
-            Thread.sleep(600L)
-            SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+            Rejoiner.restoreNativeWindowingDefaults()
+            SuShell.exec("am force-stop $pkg; killall -9 $pkg 2>/dev/null")
+            Thread.sleep(450L)
+            val (rawW, rawH) = PilotCore.getDisplaySize(ctx)
+            val (_, headerH, statusBarH) = Rejoiner.getFloatingMetrics(ctx)
+            val fullRect = Rect(4, max(statusBarH, 24) + headerH + 2, max(rawW, rawH) - 4, min(rawW, rawH) - 6)
+            Rejoiner.syncAppClonerBounds(pkg, fullRect)
+            SuShell.exec(
+                "(am start --windowingMode 1 -p $pkg -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
+                    "monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
+            )
             Thread.sleep(3200L)
 
-            var box: Rect = maximizeCloneFullscreen(pkg)
+            var box: Rect = maximizeCloneFullscreen(ctx, pkg)
             var credentialsEntered = false
             var captchaNotified = false
             var backupEntered = false
@@ -83,9 +91,12 @@ object RobloxAutoLogin {
                     }
                 }
 
-                // Keep clone focused & maximized to full display
-                SuShell.exec("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
-                box = maximizeCloneFullscreen(pkg)
+                // Keep clone focused in foreground
+                SuShell.exec(
+                    "(am start --windowingMode 1 -p $pkg -a android.intent.action.MAIN -c android.intent.category.LAUNCHER --activity-reorder-to-front --activity-single-top >/dev/null 2>&1 || " +
+                        "monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
+                )
+                box = maximizeCloneFullscreen(ctx, pkg)
 
                 val xml = dumpUiXmlFast()
                 val lowXml = xml.lowercase()
@@ -252,25 +263,14 @@ object RobloxAutoLogin {
         }
     }
 
-    /**
-     * Maximizes the target Roblox clone to full screen (windowing-mode 1, 0..fullW x 0..fullH)
-     * so Roblox renders at full size without freeform clipping or icon collapse.
-     */
-    private fun maximizeCloneFullscreen(pkg: String): Rect {
-        val (rawW, rawH) = PilotCore.getDisplaySize()
+    private fun maximizeCloneFullscreen(ctx: Context, pkg: String): Rect {
+        val (rawW, rawH) = PilotCore.getDisplaySize(ctx)
         val w = max(rawW, rawH)
         val h = min(rawW, rawH)
-
-        val taskId = PilotCore.findTaskId(pkg)
-        if (taskId != null) {
-            SuShell.exec(
-                "am task set-windowing-mode $taskId 1 >/dev/null 2>&1; " +
-                "am task resize $taskId 0 0 $w $h >/dev/null 2>&1"
-            )
-            runCatching { Thread.sleep(400L) }
-        }
+        val (_, headerH, statusBarH) = Rejoiner.getFloatingMetrics(ctx)
+        val fallback = Rect(4, max(statusBarH, 24) + headerH + 2, w - 4, h - 6)
         val actual = PilotCore.findOuterWindowBounds(pkg)
-        return if (actual != null && actual.width() > 300) actual else Rect(0, 0, w, h)
+        return if (actual != null && actual.width() > 300) actual else fallback
     }
 
     private fun enterTextAt(ctx: Context, x: Int, y: Int, value: String) {

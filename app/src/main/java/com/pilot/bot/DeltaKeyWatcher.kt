@@ -260,41 +260,48 @@ object DeltaKeyWatcher {
                     return@Thread
                 }
 
-                val (rawW, rawH) = PilotCore.getDisplaySize()
+                val (rawW, rawH) = PilotCore.getDisplaySize(appCtx)
                 val fullW = max(rawW, rawH)
                 val fullH = min(rawW, rawH)
+                val (_, headerH, statusBarH) = Rejoiner.getFloatingMetrics(appCtx)
+                val cleanFullRect = Rect(4, max(statusBarH, 24) + headerH + 2, fullW - 4, fullH - 6)
 
+                // Exact Delta "Welcome Back!" right-docked panel coordinates first (x≈0.835, y≈0.61),
+                // followed by center-modal fallbacks in case Delta updates its UI layout.
                 val relPoints = listOf(
-                    0.36f to 0.66f,
+                    0.835f to 0.61f,
+                    0.835f to 0.58f,
+                    0.835f to 0.64f,
+                    0.800f to 0.61f,
+                    0.870f to 0.61f,
+                    0.835f to 0.55f,
+                    0.835f to 0.67f,
                     0.42f to 0.66f,
-                    0.36f to 0.72f,
-                    0.44f to 0.72f,
-                    0.52f to 0.66f,
+                    0.50f to 0.66f,
                     0.58f to 0.66f,
-                    0.32f to 0.60f,
-                    0.40f to 0.60f,
-                    0.48f to 0.60f,
-                    0.56f to 0.72f,
-                    0.36f to 0.54f,
-                    0.48f to 0.76f,
-                    0.30f to 0.68f,
-                    0.62f to 0.68f
+                    0.44f to 0.72f,
+                    0.56f to 0.72f
                 )
+
+                Rejoiner.restoreNativeWindowingDefaults()
 
                 for (clone in availableClones) {
                     if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
                     val slotLabel = clone.pkg.removePrefix("com.roblox.")
                     PilotCore.log("[DELTA-KEY] Opening $slotLabel (${clone.username}) to grab Delta key link...")
 
-                    SuShell.exec("logcat -c 2>/dev/null; am force-stop com.android.chrome >/dev/null 2>&1; am force-stop ${clone.pkg}")
+                    SuShell.exec("logcat -c 2>/dev/null; am force-stop com.android.chrome >/dev/null 2>&1; am force-stop ${clone.pkg}; killall -9 ${clone.pkg} 2>/dev/null")
                     if (!sleepSafe(350L, gen)) return@Thread
 
-                    Rejoiner.syncAppClonerBounds(clone.pkg, Rect(0, 0, fullW, fullH))
+                    Rejoiner.syncAppClonerBounds(clone.pkg, cleanFullRect)
                     setClipboard(appCtx, "")
                     detectedPortalUrl = ""
 
                     val launchTs = System.currentTimeMillis()
-                    SuShell.exec("am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1")
+                    SuShell.exec(
+                        "(am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1 || " +
+                            "am start -p ${clone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1)"
+                    )
                     clone.lastLaunchMs = launchTs
                     clone.lastPingMs = 0L
 
@@ -314,11 +321,7 @@ object DeltaKeyWatcher {
                         if (!sleepSafe(450L, gen)) return@Thread
                     }
 
-                    val taskId = PilotCore.findTaskId(clone.pkg)
-                    if (taskId != null) {
-                        SuShell.exec("am task set-windowing-mode $taskId 1 >/dev/null 2>&1; am task resize $taskId 0 0 $fullW $fullH >/dev/null 2>&1")
-                    }
-                    var box = PilotCore.findOuterWindowBounds(clone.pkg) ?: Rect(0, 0, fullW, fullH)
+                    var box = PilotCore.findOuterWindowBounds(clone.pkg) ?: cleanFullRect
 
                     val startTs = System.currentTimeMillis()
                     var round = 0
@@ -354,8 +357,8 @@ object DeltaKeyWatcher {
                             }
                         }
 
-                        val isWindowed = box.width() < fullW - 40 || box.top > 10
-                        val contentTop = if (isWindowed) box.top + 38 else box.top
+                        // FloatingApp's Activity window frame IS already the exact Roblox content box
+                        val contentTop = box.top
                         val contentW = box.width().coerceAtLeast(280)
                         val contentH = (box.bottom - contentTop).coerceAtLeast(240)
                         val (rx, ry) = relPoints[round % relPoints.size]
@@ -449,30 +452,29 @@ object DeltaKeyWatcher {
             val targetClone = clones.firstOrNull()
                 ?: return false to "No logged-in Roblox clone found on this device to activate Delta key."
 
-            val (rawW, rawH) = PilotCore.getDisplaySize()
+            val (rawW, rawH) = PilotCore.getDisplaySize(appCtx)
             val fullW = max(rawW, rawH)
             val fullH = min(rawW, rawH)
+            val (_, headerH, statusBarH) = Rejoiner.getFloatingMetrics(appCtx)
+            val cleanFullRect = Rect(4, max(statusBarH, 24) + headerH + 2, fullW - 4, fullH - 6)
 
+            Rejoiner.restoreNativeWindowingDefaults()
             val isRunning = SuShell.exec("pidof ${targetClone.pkg} 2>/dev/null").isNotBlank()
             if (!isRunning) {
-                Rejoiner.syncAppClonerBounds(targetClone.pkg, Rect(0, 0, fullW, fullH))
-                SuShell.exec("am start --windowingMode 1 -p ${targetClone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1")
+                Rejoiner.syncAppClonerBounds(targetClone.pkg, cleanFullRect)
+                SuShell.exec(
+                    "(am start --windowingMode 1 -p ${targetClone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1 || " +
+                        "am start -p ${targetClone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1)"
+                )
                 runCatching { Thread.sleep(13_000L) }
             }
 
-            val taskId = PilotCore.findTaskId(targetClone.pkg)
-            if (taskId != null) {
-                SuShell.exec("am task set-windowing-mode $taskId 1 >/dev/null 2>&1; am task resize $taskId 0 0 $fullW $fullH >/dev/null 2>&1")
-                runCatching { Thread.sleep(500L) }
-            }
-
-            val box = PilotCore.findOuterWindowBounds(targetClone.pkg) ?: Rect(0, 0, fullW, fullH)
-            val isWindowed = box.width() < fullW - 40 || box.top > 10
-            val contentTop = if (isWindowed) box.top + 38 else box.top
+            val box = PilotCore.findOuterWindowBounds(targetClone.pkg) ?: cleanFullRect
+            val contentTop = box.top
             val contentW = box.width().coerceAtLeast(280)
             val contentH = (box.bottom - contentTop).coerceAtLeast(240)
 
-            // 1. Focus the Delta key text box (XML EditText or calibrated center-modal box)
+            // 1. Focus the Delta "Enter key" text box (XML EditText or calibrated right-docked Welcome Back panel)
             val xmlInput = findXmlNodeCenter(box) { cls, txt, desc ->
                 cls.contains("edittext") || txt.contains("enter key") || desc.contains("enter key")
             }
@@ -480,8 +482,10 @@ object DeltaKeyWatcher {
                 listOf(xmlInput)
             } else {
                 listOf(
-                    (box.left + (contentW * 0.48f).toInt()) to (contentTop + (contentH * 0.50f).toInt()),
-                    (box.left + (contentW * 0.48f).toInt()) to (contentTop + (contentH * 0.44f).toInt())
+                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.40f).toInt()),
+                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.37f).toInt()),
+                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.43f).toInt()),
+                    (box.left + (contentW * 0.48f).toInt()) to (contentTop + (contentH * 0.48f).toInt())
                 )
             }
 
@@ -497,7 +501,7 @@ object DeltaKeyWatcher {
                 runCatching { Thread.sleep(450L) }
             }
 
-            // 2. Tap Continue / Verify / Check Key button
+            // 2. Tap Continue / Verify / Check Key button (right-docked Welcome Back panel first)
             val xmlContinue = findXmlNodeCenter(box) { _, txt, desc ->
                 listOf(txt, desc).any {
                     it.contains("continue") || it.contains("verify") || it.contains("check key") || it.contains("activate")
@@ -507,10 +511,10 @@ object DeltaKeyWatcher {
                 listOf(xmlContinue)
             } else {
                 listOf(
-                    (box.left + (contentW * 0.58f).toInt()) to (contentTop + (contentH * 0.66f).toInt()),
-                    (box.left + (contentW * 0.62f).toInt()) to (contentTop + (contentH * 0.66f).toInt()),
-                    (box.left + (contentW * 0.50f).toInt()) to (contentTop + (contentH * 0.66f).toInt()),
-                    (box.left + (contentW * 0.58f).toInt()) to (contentTop + (contentH * 0.72f).toInt())
+                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.51f).toInt()),
+                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.48f).toInt()),
+                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.54f).toInt()),
+                    (box.left + (contentW * 0.58f).toInt()) to (contentTop + (contentH * 0.66f).toInt())
                 )
             }
             for ((cx, cy) in continueTargets) {

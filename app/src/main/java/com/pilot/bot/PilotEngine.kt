@@ -182,17 +182,34 @@ object AppUpdater {
                 #!/system/bin/sh
                 trap '' HUP PIPE INT TERM
                 exec >"$logPath" 2>&1
+                echo "[UPD] Started at ${'$'}(date)"
                 for cg in /acct/uid_0/tasks /sys/fs/cgroup/cgroup.procs /dev/cpuset/foreground/tasks /dev/stune/foreground/tasks; do
                   [ -w "${'$'}cg" ] && echo ${'$'}$ > "${'$'}cg" 2>/dev/null
                 done
                 sleep 1
                 rm -rf /data/local/tmp/pilot_prefs_bak
                 cp -rf /data/data/com.pilot.bot/shared_prefs /data/local/tmp/pilot_prefs_bak 2>/dev/null
-                if ! (cmd package install -r -d -g "$tmpPath" || pm install -r -d -g "$tmpPath"); then
+                sz=${'$'}(wc -c < "$tmpPath" 2>/dev/null | tr -dc '0-9')
+                echo "[UPD] APK size=${'$'}sz"
+                install_ok=0
+                if [ -n "${'$'}sz" ] && [ "${'$'}sz" -gt 100000 ]; then
+                  (cmd package install -r -d -g -S "${'$'}sz" < "$tmpPath" || pm install -r -d -g -S "${'$'}sz" < "$tmpPath") && install_ok=1
+                fi
+                if [ "${'$'}install_ok" -ne 1 ]; then
+                  (cmd package install -r -d -g "$tmpPath" || pm install -r -d -g "$tmpPath") && install_ok=1
+                fi
+                if [ "${'$'}install_ok" -ne 1 ]; then
+                  echo "[UPD] In-place failed; trying clean uninstall + install"
                   pm uninstall com.pilot.bot
                   sleep 1
-                  cmd package install -g "$tmpPath" || pm install -g "$tmpPath"
+                  if [ -n "${'$'}sz" ] && [ "${'$'}sz" -gt 100000 ]; then
+                    (cmd package install -g -S "${'$'}sz" < "$tmpPath" || pm install -g -S "${'$'}sz" < "$tmpPath") && install_ok=1
+                  fi
+                  if [ "${'$'}install_ok" -ne 1 ]; then
+                    (cmd package install -g "$tmpPath" || pm install -g "$tmpPath") && install_ok=1
+                  fi
                 fi
+                echo "[UPD] install_ok=${'$'}install_ok"
                 rm -f "$tmpPath" "$scriptPath"
                 if [ -d /data/local/tmp/pilot_prefs_bak ]; then
                   mkdir -p /data/data/com.pilot.bot/shared_prefs
@@ -203,19 +220,22 @@ object AppUpdater {
                   rm -rf /data/local/tmp/pilot_prefs_bak
                 fi
                 sleep 1
-                date +%s > /data/local/tmp/pilot_heartbeat.ts
+                mkdir -p /data/data/com.pilot.bot/files
+                date +%s > /data/data/com.pilot.bot/files/pilot_heartbeat.ts 2>/dev/null
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
+                echo "[UPD] Done at ${'$'}(date)"
             """.trimIndent()
             val localSh = File(c.cacheDir, "pilot_do_install.sh")
             localSh.writeText(swapScript)
-            SuShell.exec("cp '${localSh.absolutePath}' '$scriptPath' && chmod 755 '$scriptPath'")
+            SuShell.exec("cp '${localSh.absolutePath}' '$scriptPath' && chmod 755 '$scriptPath' && rm -f '$logPath'")
             localSh.delete()
 
-            val startedDetached = SuShell.exec("nohup setsid sh '$scriptPath' >/dev/null 2>&1 </dev/null & echo LAUNCHED")
-            if (!startedDetached.contains("LAUNCHED")) {
-                runCatching {
-                    ProcessBuilder("su", "-c", "nohup sh '$scriptPath' </dev/null >/dev/null 2>&1 &").start()
-                }
+            // Launch in a standalone root shell (never relying on setsid existing on Android 10)
+            val detachCmd = "if command -v setsid >/dev/null 2>&1; then setsid /system/bin/sh '$scriptPath' </dev/null >/dev/null 2>&1 & else nohup /system/bin/sh '$scriptPath' </dev/null >/dev/null 2>&1 & fi; sleep 0.25"
+            runCatching {
+                ProcessBuilder("su", "-c", detachCmd).start()
+            }.onFailure {
+                SuShell.exec(detachCmd)
             }
             return "Installing update & reopening Pilot automatically (was ${PilotCore.APP_VERSION})..."
         } finally {
@@ -267,7 +287,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.4.7"
+    const val APP_VERSION = "v1.4.8"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
     private const val SHARED_SYNC_PATH = "/sdcard/pilot_sync.txt"
@@ -1254,16 +1274,19 @@ object PilotCore {
         return best
     }
 
-    private fun readAppClonerSavedBounds(pkg: String): Rect? {
+    internal fun readAppClonerSavedBounds(pkg: String): Rect? {
         val xml = SuShell.exec("cat '/data/data/$pkg/shared_prefs/${pkg}_preferences.xml' 2>/dev/null")
         if (xml.isBlank()) return null
         fun readInt(key: String): Int? =
             Regex("""name="$key"\s+value="(-?\d+)"""").find(xml)?.groupValues?.get(1)?.toIntOrNull()
-        val l = readInt("free_form_window_left") ?: return null
-        val t = readInt("free_form_window_top") ?: return null
-        val r = readInt("free_form_window_right") ?: return null
-        val b = readInt("free_form_window_bottom") ?: return null
-        return if ((r - l) >= 140 && (b - t) >= 140) Rect(l, t, r, b) else null
+        fun readPrefixed(prefix: String): Rect? {
+            val l = readInt("${prefix}left") ?: return null
+            val t = readInt("${prefix}top") ?: return null
+            val r = readInt("${prefix}right") ?: return null
+            val b = readInt("${prefix}bottom") ?: return null
+            return if ((r - l) >= 140 && (b - t) >= 140) Rect(l, t, r, b) else null
+        }
+        return readPrefixed("app_cloner_current_window_") ?: readPrefixed("free_form_window_")
     }
 
     fun findOuterWindowBounds(pkg: String): Rect? {
@@ -1451,10 +1474,10 @@ object PilotCore {
             if (win != null && win.left < bmp.width && win.top < bmp.height &&
                 win.right <= bmp.width + 32 && win.bottom <= bmp.height + 32
             ) {
-                val isFreeform = win.width() < bmp.width - 40 || win.height() < bmp.height - 80
-                val titleBarH = if (isFreeform && win.top > 0 && win.height() > 180) 32 else 0
+                // App Cloner FloatingApp draws its 40dp title bar ABOVE mRect.top in a separate overlay,
+                // so `win` is already the exact Roblox content frame with no title bar inside.
                 val cLeft = win.left.coerceIn(0, bmp.width - 1)
-                val cTop = (win.top + titleBarH).coerceIn(0, bmp.height - 1)
+                val cTop = win.top.coerceIn(0, bmp.height - 1)
                 val cRight = win.right.coerceIn(cLeft + 1, bmp.width)
                 val cBottom = win.bottom.coerceIn(cTop + 1, bmp.height)
                 val cw = cRight - cLeft
@@ -4624,7 +4647,7 @@ class PilotService : Service() {
     private var bot: DiscordBot? = null
     private var hub: HubClient? = null
     private var wl: PowerManager.WakeLock? = null
-    private val syncExec = Executors.newSingleThreadScheduledExecutor()
+    private val syncExec = Executors.newScheduledThreadPool(2)
     private val bridgePool = Executors.newFixedThreadPool(4)
     private var localServer: ServerSocket? = null
 
@@ -4759,8 +4782,9 @@ class PilotService : Service() {
             }
         }.apply { isDaemon = true; start() }
 
-        // Separate non-blocking background thread for system adblocker & root guardian
+        // Separate non-blocking background thread for system adblocker, windowing reset & root guardian
         Thread {
+            runCatching { Rejoiner.restoreNativeWindowingDefaults(force = true) }
             runCatching { PilotCore.startRootGuardian(this) }
             runCatching { PilotCore.enableSystemAdBlocker() }
             runCatching { SuShell.exec("rm -f /sdcard/pilot_key_checkpoint.json >/dev/null 2>&1") }
