@@ -351,10 +351,29 @@ object Rejoiner {
         return pkgs.mapNotNull { slots[it] }
     }
 
+    /**
+     * Kills ONLY the exact package `pkg` (NEVER `killall -9`!).
+     * Linux `/proc/<pid>/comm` is truncated to 15 chars, so `com.roblox.clienv/w/x/y` all share
+     * `com.roblox.clie` — `killall -9 com.roblox.clienw` was killing EVERY Roblox clone at once!
+     * Matching full `/proc/[0-9]*/cmdline` guarantees sibling clones are 100% untouched.
+     */
+    fun buildExactStopPackageCmd(pkg: String): String =
+        "am force-stop $pkg >/dev/null 2>&1; " +
+            "for _f in /proc/[0-9]*/cmdline; do " +
+            "_p=\$(tr '\\0' '\\n' < \"\$_f\" 2>/dev/null | head -n 1); " +
+            "case \"\$_p\" in '$pkg'|'$pkg':*) _d=\${_f%/cmdline}; kill -9 \"\${_d##*/}\" 2>/dev/null;; esac; " +
+            "done"
+
     fun killAllRobloxInstances(): Int {
         val all = discoverClones(forceRefresh = true)
         if (all.isEmpty()) return 0
-        SuShell.exec(all.joinToString("; ") { "am force-stop ${it.pkg}; killall -9 ${it.pkg} 2>/dev/null" })
+        SuShell.exec(
+            all.joinToString("; ") { "am force-stop ${it.pkg} >/dev/null 2>&1" } +
+                "; for _f in /proc/[0-9]*/cmdline; do " +
+                "_p=\$(tr '\\0' '\\n' < \"\$_f\" 2>/dev/null | head -n 1); " +
+                "case \"\$_p\" in com.roblox.clie*) _d=\${_f%/cmdline}; kill -9 \"\${_d##*/}\" 2>/dev/null;; esac; " +
+                "done"
+        )
         return all.size
     }
 
@@ -757,7 +776,7 @@ object Rejoiner {
         // Stop all active clones first so FloatingWindowManager cannot overwrite XML on exit
         val toStop = activeClones.filter { it.pkg in runningPkgs }
         if (toStop.isNotEmpty()) {
-            SuShell.exec(toStop.joinToString("; ") { "am force-stop ${it.pkg}; killall -9 ${it.pkg} 2>/dev/null" } + "; sleep 0.35")
+            SuShell.exec(toStop.joinToString("; ") { buildExactStopPackageCmd(it.pkg) } + "; sleep 0.35")
             purgeFreeformStacksAndTasks(activeClones.map { it.pkg })
         }
 
@@ -766,7 +785,7 @@ object Rejoiner {
         activeClones.forEachIndexed { idx, slot ->
             val r = rects[idx]
             slot.targetBounds = r
-            SuShell.exec("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null")
+            SuShell.exec(buildExactStopPackageCmd(slot.pkg))
             syncAppClonerBounds(slot.pkg, r)
             val verify = PilotCore.readAppClonerSavedBounds(slot.pkg)
             PilotCore.log("[ARRANGE] ${slot.pkg.removePrefix("com.roblox.")} -> target=[${r.left},${r.top},${r.right},${r.bottom}] (${r.width()}x${r.height()}) saved=$verify")
@@ -909,7 +928,7 @@ object Rejoiner {
         val canKillClone = isRunning() && loadConfig(ctx).enabled && !pausedGlobal.get() && !DeltaKeyWatcher.isFetching()
         val pidOut = if (canKillClone) SuShell.exec("pidof $pkg 2>/dev/null").trim() else ""
         if (canKillClone && (pidOut.isNotEmpty() || wasLiveOrRunning)) {
-            SuShell.exec("am force-stop $pkg >/dev/null 2>&1; killall -9 $pkg 2>/dev/null")
+            SuShell.exec(buildExactStopPackageCmd(pkg))
             val label = knownUser.ifBlank { pkg.removePrefix("com.roblox.") }
             PilotCore.log("[LOGOUT] $label ($reason) — killed ${pkg.removePrefix("com.roblox.")} & removed from console")
             if (wasLiveOrRunning && knownUser.isNotBlank()) {
@@ -1091,7 +1110,7 @@ object Rejoiner {
         restoreNativeWindowingDefaults()
         deployBridgeLua(ctx, loadConfig(ctx))
         val uri = buildPlaceDeepLink(placeId)
-        SuShell.exec("am force-stop $pkg; killall -9 $pkg 2>/dev/null; sleep 0.25")
+        SuShell.exec(buildExactStopPackageCmd(pkg) + "; sleep 0.25")
         val targetRect = slots[pkg]?.targetBounds
         if (targetRect != null) {
             syncAppClonerBounds(pkg, targetRect)
@@ -1950,7 +1969,7 @@ object Rejoiner {
                 PilotCore.log("[REJOINER] ⚡ Launching ${slot.username} (${slot.pkg.removePrefix("com.roblox.")}) — $reason")
 
                 val stopCmd = StringBuilder()
-                stopCmd.append("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null; ")
+                stopCmd.append(buildExactStopPackageCmd(slot.pkg)).append("; ")
                 if (!alreadyKilled && clearCache) {
                     stopCmd.append("rm -rf /data/data/${slot.pkg}/cache/* /data/data/${slot.pkg}/code_cache/* 2>/dev/null; ")
                 }
@@ -2269,6 +2288,9 @@ object Rejoiner {
             local req = (syn and syn.request) or (http and http.request) or http_request or request
             if not req then return end
 
+            if not game:IsLoaded() then
+                pcall(function() game.Loaded:Wait() end)
+            end
             repeat task.wait(0.3) until Players.LocalPlayer
             local lp = Players.LocalPlayer
 

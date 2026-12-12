@@ -57,7 +57,7 @@ object RobloxAutoLogin {
 
             PilotCore.log("[LOGIN] Starting fullscreen login for $cleanUser on $pkg...")
             Rejoiner.restoreNativeWindowingDefaults()
-            SuShell.exec("am force-stop $pkg; killall -9 $pkg 2>/dev/null")
+            SuShell.exec(Rejoiner.buildExactStopPackageCmd(pkg))
             Thread.sleep(450L)
             val (rawW, rawH) = PilotCore.getDisplaySize(ctx)
             val (_, headerH, statusBarH) = Rejoiner.getFloatingMetrics(ctx)

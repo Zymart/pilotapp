@@ -1180,7 +1180,7 @@ object DeltaKeyWatcher {
                     val slotLabel = clone.pkg.removePrefix("com.roblox.")
                     PilotCore.log("[DELTA-KEY] Opening $slotLabel (${clone.username}) to grab Delta key link...")
 
-                    SuShell.exec("logcat -c 2>/dev/null; am force-stop com.android.chrome >/dev/null 2>&1; am force-stop ${clone.pkg}; killall -9 ${clone.pkg} 2>/dev/null")
+                    SuShell.exec("logcat -c 2>/dev/null; am force-stop com.android.chrome >/dev/null 2>&1; " + Rejoiner.buildExactStopPackageCmd(clone.pkg))
                     if (!sleepSafe(350L, gen)) return@Thread
 
                     Rejoiner.syncAppClonerBounds(clone.pkg, cleanFullRect)
