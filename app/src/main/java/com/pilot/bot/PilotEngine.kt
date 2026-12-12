@@ -1656,6 +1656,7 @@ class DiscordBot(private val ctx: Context) {
     private val ioExec = Executors.newFixedThreadPool(4)
     private var ws: WebSocket? = null
     private var hbTask: ScheduledFuture<*>? = null
+    private var reconnectTask: ScheduledFuture<*>? = null
     private var seq: Int? = null
     @Volatile private var botId: String = ""
     @Volatile private var alive = true
@@ -1663,6 +1664,10 @@ class DiscordBot(private val ctx: Context) {
     @Volatile private var activeToken: String = ""
     @Volatile private var connecting: Boolean = false
     @Volatile private var missingTokenLogged: Boolean = false
+    @Volatile private var authFailedStop: Boolean = false
+    @Volatile private var socketSeqId: Long = 0L
+    @Volatile private var lastConnectAttemptMs: Long = 0L
+    @Volatile private var retryDelaySec: Long = 5L
     @Volatile var isGatewayReady: Boolean = false
         private set
 
@@ -1726,11 +1731,15 @@ class DiscordBot(private val ctx: Context) {
         connecting = false
         isGatewayReady = false
         PilotCore.isBotGatewayConnected = false
+        socketSeqId++
         PilotCore.onAlert = null
         PilotCore.onDeltaKeyAlert = null
         PilotCore.onTriggerHostDistribute = null
         PilotCore.onHandlerIdentityChanged = null
+        reconnectTask?.cancel(false)
+        reconnectTask = null
         hbTask?.cancel(true)
+        hbTask = null
         ws?.close(1000, "Stopped")
         ws = null
         hbExec.shutdownNow()
@@ -2226,22 +2235,42 @@ class DiscordBot(private val ctx: Context) {
         if (!alive) return
         val tok = PilotCore.getToken(ctx)
         if (tok.isEmpty()) return
-        if (forceReconnect || tok != activeToken) {
-            isGatewayReady = false
-            PilotCore.isBotGatewayConnected = false
-            connecting = false
-            hbTask?.cancel(true)
-            runCatching { ws?.close(1000, "Token update") }
-            ws = null
-            connect()
-        } else if (!isGatewayReady && !connecting && ws == null) {
-            connect()
+
+        val tokenChanged = tok != activeToken
+        if (tokenChanged) {
+            authFailedStop = false
+            retryDelaySec = 5L
         }
+        if (authFailedStop) return
+
+        // NEVER tear down an already-connected or actively-connecting socket with the same token
+        if (!tokenChanged && (isGatewayReady || connecting || ws != null)) {
+            return
+        }
+        if (tokenChanged || forceReconnect) {
+            closeCurrentSocketLocked("Token update")
+        }
+        connect()
+    }
+
+    @Synchronized
+    private fun closeCurrentSocketLocked(reason: String) {
+        socketSeqId++ // Invalidate all callbacks from the previous socket BEFORE closing it
+        isGatewayReady = false
+        PilotCore.isBotGatewayConnected = false
+        connecting = false
+        reconnectTask?.cancel(false)
+        reconnectTask = null
+        hbTask?.cancel(true)
+        hbTask = null
+        val old = ws
+        ws = null
+        runCatching { old?.close(1000, reason) }
     }
 
     @Synchronized
     private fun connect() {
-        if (!alive) return
+        if (!alive || authFailedStop) return
         val token = PilotCore.getToken(ctx)
         if (token.isEmpty()) {
             isGatewayReady = false
@@ -2254,53 +2283,94 @@ class DiscordBot(private val ctx: Context) {
             return
         }
         missingTokenLogged = false
-        if (connecting && token == activeToken) return
+
+        // Single-flight guard: never open a second socket if one is already connecting or open for the same token
+        if (token == activeToken && (connecting || isGatewayReady || ws != null)) {
+            return
+        }
+
+        // Hard rate-limit: never dial Discord Gateway more than once per 5 seconds
+        val now = System.currentTimeMillis()
+        if (lastConnectAttemptMs > 0L && (now - lastConnectAttemptMs) < 5_000L) {
+            scheduleReconnect()
+            return
+        }
+
+        closeCurrentSocketLocked("Superseded")
+        lastConnectAttemptMs = now
         connecting = true
         activeToken = token
-        isGatewayReady = false
-        PilotCore.isBotGatewayConnected = false
-        runCatching { ws?.cancel() }
+        val myGen = ++socketSeqId
         PilotCore.log("[BOT] Connecting to Discord Gateway...")
 
         val req = Request.Builder().url("wss://gateway.discord.gg/?v=10&encoding=json").build()
         ws = wsClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(w: WebSocket, response: Response) {
+                if (myGen != socketSeqId || !alive) {
+                    runCatching { w.close(1000, "Stale") }
+                    return
+                }
                 connecting = false
             }
+
             override fun onMessage(w: WebSocket, text: String) {
-                pktExec.execute { handlePacket(w, JSONObject(text)) }
+                if (myGen != socketSeqId || !alive) return
+                pktExec.execute {
+                    if (myGen != socketSeqId || !alive) return@execute
+                    handlePacket(w, JSONObject(text), myGen)
+                }
             }
+
             override fun onClosed(w: WebSocket, code: Int, reason: String) {
+                if (myGen != socketSeqId || !alive) return
                 if (ws === w) ws = null
                 connecting = false
                 isGatewayReady = false
                 PilotCore.isBotGatewayConnected = false
-                PilotCore.log("[BOT] Disconnected ($code${if (reason.isNotBlank()) ": $reason" else ""}) — retrying in 4s")
+                if (code == 4004) {
+                    authFailedStop = true
+                    PilotCore.log("[ERR] Discord rejected token (4004 Authentication Failed) — paste a new Bot Token in Config")
+                    return
+                }
+                PilotCore.log("[BOT] Disconnected ($code${if (reason.isNotBlank()) ": $reason" else ""}) — retrying in ${retryDelaySec}s")
                 scheduleReconnect()
             }
+
             override fun onFailure(w: WebSocket, t: Throwable, response: Response?) {
+                if (myGen != socketSeqId || !alive) return
                 if (ws === w) ws = null
                 connecting = false
                 isGatewayReady = false
                 PilotCore.isBotGatewayConnected = false
-                PilotCore.log("[BOT] Connect error (${t.message?.take(70) ?: "network"}) — retrying in 4s")
+                PilotCore.log("[BOT] Connect error (${t.message?.take(70) ?: "network"}) — retrying in ${retryDelaySec}s")
                 scheduleReconnect()
             }
         })
     }
 
+    @Synchronized
     private fun scheduleReconnect() {
         hbTask?.cancel(true)
-        if (alive) hbExec.schedule({ connect() }, 4, TimeUnit.SECONDS)
+        hbTask = null
+        if (!alive || authFailedStop) return
+        if (reconnectTask != null && reconnectTask?.isDone == false) return
+        val delay = retryDelaySec.coerceIn(5L, 30L)
+        retryDelaySec = (delay * 2L).coerceAtMost(30L)
+        reconnectTask = hbExec.schedule({
+            reconnectTask = null
+            connect()
+        }, delay, TimeUnit.SECONDS)
     }
 
-    private fun handlePacket(w: WebSocket, pkt: JSONObject) {
+    private fun handlePacket(w: WebSocket, pkt: JSONObject, myGen: Long) {
+        if (myGen != socketSeqId || !alive) return
         if (!pkt.isNull("s")) seq = pkt.getInt("s")
         when (pkt.optInt("op")) {
             10 -> {
                 val interval = max(1000L, pkt.getJSONObject("d").getLong("heartbeat_interval"))
                 hbTask?.cancel(true)
                 hbTask = hbExec.scheduleAtFixedRate({
+                    if (myGen != socketSeqId || !alive) return@scheduleAtFixedRate
                     runCatching {
                         w.send(JSONObject().put("op", 1).put("d", seq ?: JSONObject.NULL).toString())
                     }
@@ -2314,9 +2384,12 @@ class DiscordBot(private val ctx: Context) {
             }
             1 -> w.send(JSONObject().put("op", 1).put("d", seq ?: JSONObject.NULL).toString())
             7, 9 -> {
+                if (myGen != socketSeqId || !alive) return
                 isGatewayReady = false
                 PilotCore.isBotGatewayConnected = false
-                w.close(4000, "Reconnect")
+                if (ws === w) ws = null
+                socketSeqId++
+                runCatching { w.close(4000, "Reconnect") }
                 scheduleReconnect()
             }
             0 -> {
@@ -2326,6 +2399,7 @@ class DiscordBot(private val ctx: Context) {
                     val userObj = d.getJSONObject("user")
                     botId = userObj.optString("id", "")
                     val u = userObj.getString("username")
+                    retryDelaySec = 5L
                     isGatewayReady = true
                     connecting = false
                     PilotCore.isBotGatewayConnected = true
@@ -4450,7 +4524,7 @@ class PilotService : Service() {
         when (intent?.action) {
             ACTION_RECONNECT_BOT -> {
                 Thread {
-                    runCatching { bot?.ensureConnected(forceReconnect = true) }
+                    runCatching { bot?.ensureConnected(forceReconnect = false) }
                 }.apply { isDaemon = true; start() }
             }
             ACTION_START_REJOIN -> {

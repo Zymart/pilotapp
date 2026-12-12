@@ -209,7 +209,7 @@ class MainActivity : Activity() {
                         }
                     }
                 }.apply { isDaemon = true; start() }
-                PilotCore.startService(this, PilotService.ACTION_RECONNECT_BOT)
+                PilotCore.startService(this)
             } else {
                 if (!PilotCore.isBotGatewayConnected) {
                     PilotCore.startService(this, PilotService.ACTION_RECONNECT_BOT)
