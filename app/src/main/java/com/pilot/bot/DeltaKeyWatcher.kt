@@ -42,9 +42,13 @@ object DeltaKeyWatcher {
     @Volatile private var detectedPortalUrl: String = ""
 
     private val DELTA_PORTAL_HOSTS = listOf(
-        "platorelay.com", "platoboost.com", "lootlabs.gg", "loot-link.com", "loot-links.com",
+        "platorelay.com", "platorelay.net", "platorelay.app",
+        "platoboost.com", "platoboost.app", "platoboost.net",
+        "deltaexploits.gg", "deltaexploits.net", "delta-executor.com",
+        "lootlabs.gg", "loot-link.com", "loot-links.com",
         "lootdest.org", "lootdest.com", "linkvertise.com", "link-target.net",
-        "link-to.net", "direct-link.net", "work.ink", "bstlar.com"
+        "link-to.net", "direct-link.net", "work.ink", "bstlar.com",
+        "keyrblx.com", "pandadevelopment.net"
     )
 
     fun isFetching(): Boolean = fetching.get()
@@ -60,7 +64,21 @@ object DeltaKeyWatcher {
         if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return false
         val host = runCatching { Uri.parse(clean).host?.lowercase().orEmpty() }.getOrDefault("")
         if (host.isEmpty()) return false
-        return DELTA_PORTAL_HOSTS.any { host == it || host.endsWith(".$it") }
+        return DELTA_PORTAL_HOSTS.any { host == it || host.endsWith(".$it") } ||
+            host.contains("platoboost") || host.contains("platorelay") || host.contains("deltaexploit")
+    }
+
+    /** After explicitly clearing clipboard and tapping Receive Key, accept any non-Roblox http(s) URL. */
+    private fun isLikelyCapturedDeltaLink(raw: String): Boolean {
+        val clean = raw.trim()
+        if (isDeltaPortalUrl(clean)) return true
+        if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return false
+        val host = runCatching { Uri.parse(clean).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (host.isEmpty()) return false
+        if (host.contains("roblox.com") || host.contains("rbxcdn.com") || host.contains("discord.gg") || host.contains("discord.com")) {
+            return false
+        }
+        return clean.length >= 18
     }
 
     private fun ensureClipboardAccess(ctx: Context) {
@@ -96,7 +114,7 @@ object DeltaKeyWatcher {
 
     private fun notifyDeltaLinkOnce(ctx: Context, url: String, source: String) {
         val clean = url.trim()
-        if (!isDeltaPortalUrl(clean)) return
+        if (!isLikelyCapturedDeltaLink(clean)) return
         val now = System.currentTimeMillis()
         if (clean == lastSentUrl && (now - lastSentTs) < 60_000L) return
         lastSentUrl = clean
@@ -106,7 +124,7 @@ object DeltaKeyWatcher {
         if (cfg.deltaPlatoUrl != clean) {
             Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clean))
         }
-        PilotCore.log("[DELTA-KEY] Caught link ($source) -> sending webhook")
+        PilotCore.log("[DELTA-KEY] Caught link ($source) -> sending alert + Put Delta Key button")
         Thread {
             PilotCore.sendDeltaKeyWebhook(ctx, clean, source)
         }.apply { isDaemon = true; start() }
@@ -158,19 +176,19 @@ object DeltaKeyWatcher {
         return focus.contains(pkg)
     }
 
-    private fun checkCaughtPortalUrl(ctx: Context): String {
+    private fun checkCaughtPortalUrl(ctx: Context, acceptAnyNonRobloxClip: Boolean = false): String {
         val live = detectedPortalUrl
         if (isDeltaPortalUrl(live)) return live
 
         val clip = readClipboard(ctx)
-        if (isDeltaPortalUrl(clip)) {
+        if (isDeltaPortalUrl(clip) || (acceptAnyNonRobloxClip && isLikelyCapturedDeltaLink(clip))) {
             detectedPortalUrl = clip
             return clip
         }
 
         val logHit = SuShell.exec(
             "logcat -d -t 40 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
-            "grep -oE 'https?://[^ }\"\\x27]+(platorelay|platoboost|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar)[^ }\"\\x27]*' | tail -n 1"
+            "grep -oE 'https?://[^ }\"\\x27]+(platorelay|platoboost|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar|keyrblx)[^ }\"\\x27]*' | tail -n 1"
         ).trim()
         if (isDeltaPortalUrl(logHit)) {
             detectedPortalUrl = logHit
@@ -228,6 +246,96 @@ object DeltaKeyWatcher {
     }
 
     /**
+     * Automatically taps Delta's right-docked "Receive Key" button on an already-running clone
+     * (without restarting other clones!) when Auto-Rejoiner detects the account is In-Game
+     * with no Lua bridge ping. Copies the link to clipboard (kills Chrome if opened) and sends
+     * it to Discord with the Put Delta Key button.
+     */
+    fun tryAutoCaptureOnRunningClone(ctx: Context, slot: CloneSlot) {
+        val appCtx = ctx.applicationContext
+        if (!fetching.compareAndSet(false, true)) return
+        cancelFlag.set(false)
+        val gen = fetchGen.incrementAndGet()
+
+        Thread {
+            var caughtAny = false
+            try {
+                ensureClipboardAccess(appCtx)
+                val slotLabel = slot.pkg.removePrefix("com.roblox.")
+                val box = PilotCore.findOuterWindowBounds(slot.pkg)
+                    ?: slot.targetBounds
+                    ?: run {
+                        val info = Rejoiner.getLiveDisplayInfo(appCtx)
+                        Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
+                    }
+
+                // Focus this clone window gently by tapping its center-right area (inside Delta panel)
+                setClipboard(appCtx, "")
+                detectedPortalUrl = ""
+                SuShell.exec("logcat -c 2>/dev/null")
+
+                val contentTop = box.top
+                val contentW = box.width().coerceAtLeast(240)
+                val contentH = (box.bottom - contentTop).coerceAtLeast(180)
+
+                val quickPoints = listOf(
+                    0.835f to 0.61f,
+                    0.835f to 0.58f,
+                    0.835f to 0.64f,
+                    0.800f to 0.61f,
+                    0.870f to 0.61f,
+                    0.835f to 0.55f,
+                    0.835f to 0.67f,
+                    0.500f to 0.66f,
+                    0.420f to 0.66f
+                )
+
+                // First check UI XML for an exact "Receive Key" button inside this clone window
+                val xmlBtn = findReceiveKeyXmlButton(box)
+                if (xmlBtn != null) {
+                    SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
+                    if (!sleepSafe(950L, gen)) return@Thread
+                    val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
+                    if (caught.isNotEmpty()) {
+                        SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                        lastSentUrl = ""
+                        notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
+                        caughtAny = true
+                        return@Thread
+                    }
+                }
+
+                for ((rx, ry) in quickPoints) {
+                    if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
+                    val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 8, box.right - 8)
+                    val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+                    SuShell.exec("input tap $tx $ty")
+
+                    val waitEnd = System.currentTimeMillis() + 900L
+                    while (System.currentTimeMillis() < waitEnd) {
+                        val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
+                        if (caught.isNotEmpty()) {
+                            SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                            lastSentUrl = ""
+                            notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
+                            caughtAny = true
+                            return@Thread
+                        }
+                        if (!sleepSafe(300L, gen)) return@Thread
+                    }
+                }
+                if (!caughtAny) {
+                    PilotCore.log("[DELTA-KEY] Running-clone tap did not copy a link on $slotLabel (Delta may already be keyed or still loading)")
+                }
+            } finally {
+                if (fetchGen.get() == gen) {
+                    fetching.set(false)
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
      * Launches an available logged-in Roblox Delta clone on Baseplate, taps Receive Key
      * to capture the Delta key link, and sends it to the configured !setup Discord webhook.
      */
@@ -260,11 +368,8 @@ object DeltaKeyWatcher {
                     return@Thread
                 }
 
-                val (rawW, rawH) = PilotCore.getDisplaySize(appCtx)
-                val fullW = max(rawW, rawH)
-                val fullH = min(rawW, rawH)
-                val (_, headerH, statusBarH) = Rejoiner.getFloatingMetrics(appCtx)
-                val cleanFullRect = Rect(4, max(statusBarH, 24) + headerH + 2, fullW - 4, fullH - 6)
+                val info = Rejoiner.getLiveDisplayInfo(appCtx)
+                val cleanFullRect = Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
 
                 // Exact Delta "Welcome Back!" right-docked panel coordinates first (x≈0.835, y≈0.61),
                 // followed by center-modal fallbacks in case Delta updates its UI layout.
@@ -283,7 +388,7 @@ object DeltaKeyWatcher {
                     0.56f to 0.72f
                 )
 
-                Rejoiner.restoreNativeWindowingDefaults()
+                Rejoiner.purgeFreeformStacksAndTasks(availableClones.map { it.pkg })
 
                 for (clone in availableClones) {
                     if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
@@ -306,8 +411,13 @@ object DeltaKeyWatcher {
                     clone.lastPingMs = 0L
 
                     val loadEnd = System.currentTimeMillis() + 14_000L
+                    var checkedFs = false
                     while (System.currentTimeMillis() < loadEnd) {
-                        val caught = checkCaughtPortalUrl(appCtx)
+                        if (!checkedFs && (System.currentTimeMillis() - launchTs) >= 1_200L) {
+                            checkedFs = true
+                            Rejoiner.ensureCloneTaskFullscreen(clone.pkg)
+                        }
+                        val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
                         if (caught.isNotEmpty()) {
                             SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
                             lastSentUrl = ""
@@ -328,7 +438,7 @@ object DeltaKeyWatcher {
                     while ((System.currentTimeMillis() - startTs) < 34_000L) {
                         if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
 
-                        val preCaught = checkCaughtPortalUrl(appCtx)
+                        val preCaught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
                         if (preCaught.isNotEmpty()) {
                             SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
                             lastSentUrl = ""
@@ -347,7 +457,7 @@ object DeltaKeyWatcher {
                             if (xmlBtn != null && isPackageFocused(clone.pkg)) {
                                 SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
                                 if (!sleepSafe(1_050L, gen)) return@Thread
-                                val caught = checkCaughtPortalUrl(appCtx)
+                                val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
                                 if (caught.isNotEmpty()) {
                                     SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
                                     lastSentUrl = ""
@@ -374,7 +484,7 @@ object DeltaKeyWatcher {
 
                         val waitEnd = System.currentTimeMillis() + 1_050L
                         while (System.currentTimeMillis() < waitEnd) {
-                            val caught = checkCaughtPortalUrl(appCtx)
+                            val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
                             if (caught.isNotEmpty()) {
                                 SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
                                 lastSentUrl = ""

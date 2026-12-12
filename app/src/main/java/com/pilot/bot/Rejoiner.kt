@@ -60,7 +60,7 @@ data class RejoinConfig(
     val fpsOptimization: Boolean = true,
     val render3dOff: Boolean = false,
     val nousigiKeyPath: String = "",
-    val autoGetDeltaKey: Boolean = false,
+    val autoGetDeltaKey: Boolean = true,
     val deltaPlatoUrl: String = "",
     val startupGraceSec: Int = 180,
     val pingTimeoutSec: Int = 150,
@@ -110,6 +110,7 @@ object Rejoiner {
     @Volatile var lastAnyBridgePingMs: Long = 0L
     @Volatile var lastPingUser: String = ""
     @Volatile var lastPingPlaceId: String = ""
+    @Volatile private var lastAutoDeltaCheckMs: Long = 0L
 
     fun isRunning(): Boolean = running.get()
     fun isPaused(): Boolean = pausedGlobal.get()
@@ -131,7 +132,7 @@ object Rejoiner {
             fpsOptimization = p.getBoolean("rj_fps", true),
             render3dOff = p.getBoolean("rj_3doff", false),
             nousigiKeyPath = p.getString("rj_nousigi_key_path", "").orEmpty(),
-            autoGetDeltaKey = p.getBoolean("rj_auto_delta", false),
+            autoGetDeltaKey = p.getBoolean("rj_auto_delta", true),
             deltaPlatoUrl = p.getString("rj_delta_url", "").orEmpty(),
             startupGraceSec = p.getInt("rj_startup_grace", 180).coerceIn(150, 360),
             pingTimeoutSec = p.getInt("rj_ping_timeout", 150).coerceIn(120, 360),
@@ -264,106 +265,164 @@ object Rejoiner {
         SuShell.exec(sh)
     }
 
+    data class LiveDisplayInfo(
+        val landW: Int,
+        val landH: Int,
+        val dpi: Int,
+        val smallestWidthDp: Int,
+        val headerH: Int,
+        val statusBarH: Int
+    )
+
+    /**
+     * Reads LIVE Android display dimensions, `wm density` (Developer Options -> Smallest width),
+     * and exact App Cloner FloatingWindowManager `mHeaderHeight = round(dpi * 40 / 160)`.
+     * Never relies on stale Service DisplayMetrics after the user changes Smallest width.
+     */
+    fun getLiveDisplayInfo(ctx: Context? = PilotCore.appCtxRef): LiveDisplayInfo {
+        val raw = SuShell.exec(
+            "echo '===SIZE==='; wm size 2>/dev/null; " +
+                "echo '===DENS==='; wm density 2>/dev/null; " +
+                "echo '===DISP==='; dumpsys window displays 2>/dev/null | grep -oE '(app|cur)=[0-9]+x[0-9]+' | head -n 4"
+        )
+        val sizePart = raw.substringAfter("===SIZE===", "").substringBefore("===DENS===")
+        val densPart = raw.substringAfter("===DENS===", "").substringBefore("===DISP===")
+        val dispPart = raw.substringAfter("===DISP===", "")
+
+        // Prefer Override size (last match in `wm size`), then `app=`/`cur=`, then WindowManager fallback
+        val wmSizeMatch = Regex("""(\d+)x(\d+)""").findAll(sizePart).lastOrNull()
+        val appDispMatch = Regex("""app=(\d+)x(\d+)""").find(dispPart) ?: Regex("""cur=(\d+)x(\d+)""").find(dispPart)
+        val fallbackPair = PilotCore.getDisplaySize(ctx)
+
+        val rawW = appDispMatch?.groupValues?.get(1)?.toIntOrNull()
+            ?: wmSizeMatch?.groupValues?.get(1)?.toIntOrNull()
+            ?: fallbackPair.first
+        val rawH = appDispMatch?.groupValues?.get(2)?.toIntOrNull()
+            ?: wmSizeMatch?.groupValues?.get(2)?.toIntOrNull()
+            ?: fallbackPair.second
+
+        // Rolbox Delta Global locks rotation to LANDSCAPE, so FloatingWindowManager.mScreenSize is landscape
+        val landW = max(rawW, rawH).coerceAtLeast(640)
+        val landH = min(rawW, rawH).coerceAtLeast(360)
+
+        // Read LIVE density DPI from `wm density` (Override density reflects Developer Options -> Smallest width!)
+        val wmDpi = Regex("""(\d+)""").findAll(densPart).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()
+        val ctxDpi = runCatching { ctx?.resources?.displayMetrics?.densityDpi ?: 0 }.getOrDefault(0)
+        val dpi = (wmDpi ?: if (ctxDpi > 0) ctxDpi else 240).coerceIn(100, 640)
+
+        val smallestWidthDp = ((landH * 160f) / dpi.toFloat()).roundToInt().coerceAtLeast(240)
+        // Exact formula from FloatingWindowManager.dp2px(40f) in secondary.dex: round(densityDpi * 40 / 160)
+        val headerH = ((dpi * 40f) / 160f).roundToInt().coerceIn(26, 120)
+        // Status bar is 24dp at current live DPI
+        val statusBarH = ((dpi * 24f) / 160f).roundToInt().coerceIn(18, 84)
+
+        return LiveDisplayInfo(
+            landW = landW,
+            landH = landH,
+            dpi = dpi,
+            smallestWidthDp = smallestWidthDp,
+            headerH = headerH,
+            statusBarH = statusBarH
+        )
+    }
+
     fun getFloatingMetrics(ctx: Context? = PilotCore.appCtxRef): Triple<Float, Int, Int> {
-        val density = runCatching {
-            ctx?.resources?.displayMetrics?.density ?: 1.5f
-        }.getOrDefault(1.5f).coerceIn(0.75f, 4.0f)
-        // App Cloner FloatingWindowManager.<init> hardcodes mHeaderHeight = dp2px(40f)
-        val headerH = (40f * density).roundToInt().coerceIn(36, 120)
-        val statusBarH = runCatching {
-            val res = ctx?.resources
-            val id = res?.getIdentifier("status_bar_height", "dimen", "android") ?: 0
-            if (id > 0 && res != null) res.getDimensionPixelSize(id) else (24f * density).roundToInt()
-        }.getOrDefault((24f * density).roundToInt()).coerceIn(24, 96)
-        return Triple(density, headerH, statusBarH)
+        val info = getLiveDisplayInfo(ctx)
+        return Triple(info.dpi / 160f, info.headerH, info.statusBarH)
     }
 
     /**
-     * Computes clean landscape tile rects (`mRect` content bounds) for App Cloner `FloatingApp`.
+     * Computes clean, uniform landscape tile rects (`mRect` content bounds = position AND size)
+     * for App Cloner `FloatingApp`, strictly inside the live screen with exact Smallest-Width DPI scaling.
      * Reserves App Cloner's exact 40dp title bar ABOVE every row so rows never overlap and
-     * every clone fits 100% strictly inside the visible landscape screen.
+     * every clone fits 100% inside the visible landscape screen.
      */
     fun computeSmartRects(count: Int, w: Int, h: Int, ctx: Context? = PilotCore.appCtxRef): List<Rect> {
         if (count <= 0) return emptyList()
-        // Rolbox Delta Global locks rotation to LANDSCAPE, so FloatingWindowManager.mScreenSize is landscape
-        val landW = max(w, h).coerceAtLeast(640)
-        val landH = min(w, h).coerceAtLeast(360)
-        val (density, headerH, statusBarH) = getFloatingMetrics(ctx)
+        val info = getLiveDisplayInfo(ctx)
+        val landW = if (w > 100 && h > 100) max(w, h).coerceAtLeast(640) else info.landW
+        val landH = if (w > 100 && h > 100) min(w, h).coerceAtLeast(360) else info.landH
+        val headerH = info.headerH
+        val statusBarH = info.statusBarH
 
-        // App Cloner FloatingWindowManager enforces mMinWidth = 160dp, mMinHeight = 120dp
-        val minW = (160f * density).roundToInt().coerceAtMost(landW - 12)
-        val minH = (120f * density).roundToInt().coerceAtMost((landH - statusBarH - headerH - 12).coerceAtLeast(120))
+        // App Cloner FloatingWindowManager enforces mMinWidth = dp2px(160f), mMinHeight = dp2px(120f)
+        val minW = ((info.dpi * 160f) / 160f).roundToInt().coerceIn(120, (landW - 20).coerceAtLeast(120))
+        val minH = ((info.dpi * 120f) / 160f).roundToInt().coerceIn(90, (landH - statusBarH - headerH - 20).coerceAtLeast(90))
 
-        val marginX = 6
-        val gapX = 8
-        val gapY = 6
-        val topEdge = max(statusBarH, 24) + 2
-        val bottomEdge = landH - 6
+        // Keep safe right/bottom padding so windows NEVER touch UGPhone's right sidebar or go off-screen
+        val marginL = 8
+        val marginR = 12
+        val gapX = 10
+        val gapY = 8
+        val topEdge = statusBarH + 4
+        val bottomEdge = landH - 8
+        val usableW = (landW - marginL - marginR).coerceAtLeast(minW)
         val usableH = (bottomEdge - topEdge).coerceAtLeast(headerH + minH)
 
         val rawList = when (count) {
             1 -> {
-                val left = (landW * 0.04f).roundToInt().coerceAtLeast(marginX)
-                val right = (landW * 0.96f).roundToInt().coerceAtMost(landW - marginX)
-                listOf(Rect(left, topEdge + headerH, right, bottomEdge))
+                val padX = (usableW * 0.04f).roundToInt()
+                listOf(Rect(marginL + padX, topEdge + headerH, landW - marginR - padX, bottomEdge))
             }
             2 -> {
-                val midX = landW / 2
+                val tileW = ((usableW - gapX) / 2).coerceAtLeast(minW)
                 val top = topEdge + headerH
                 listOf(
-                    Rect(marginX, top, midX - gapX / 2, bottomEdge),
-                    Rect(midX + gapX / 2, top, landW - marginX, bottomEdge)
+                    Rect(marginL, top, marginL + tileW, bottomEdge),
+                    Rect(marginL + tileW + gapX, top, (marginL + tileW * 2 + gapX).coerceAtMost(landW - marginR), bottomEdge)
                 )
             }
             3 -> {
-                val midX = landW / 2
+                val tileW = ((usableW - gapX) / 2).coerceAtLeast(minW)
                 val rowTotalH = (usableH - gapY) / 2
                 val r1Top = topEdge + headerH
                 val r1Bot = (topEdge + rowTotalH).coerceAtLeast(r1Top + minH)
                 val r2Top = (r1Bot + gapY + headerH).coerceAtMost(bottomEdge - minH)
-                val botLeft = (landW * 0.16f).roundToInt().coerceAtLeast(marginX)
-                val botRight = (landW * 0.84f).roundToInt().coerceAtMost(landW - marginX)
+                val botLeft = marginL + ((usableW - tileW) / 2).coerceAtLeast(0)
                 listOf(
-                    Rect(marginX, r1Top, midX - gapX / 2, r1Bot),
-                    Rect(midX + gapX / 2, r1Top, landW - marginX, r1Bot),
-                    Rect(botLeft, r2Top, botRight, bottomEdge)
+                    Rect(marginL, r1Top, marginL + tileW, r1Bot),
+                    Rect(marginL + tileW + gapX, r1Top, (marginL + tileW * 2 + gapX).coerceAtMost(landW - marginR), r1Bot),
+                    Rect(botLeft, r2Top, (botLeft + tileW).coerceAtMost(landW - marginR), bottomEdge)
                 )
             }
             4 -> {
-                val midX = landW / 2
+                val tileW = ((usableW - gapX) / 2).coerceAtLeast(minW)
                 val rowTotalH = (usableH - gapY) / 2
                 val r1Top = topEdge + headerH
                 val r1Bot = (topEdge + rowTotalH).coerceAtLeast(r1Top + minH)
                 val r2Top = (r1Bot + gapY + headerH).coerceAtMost(bottomEdge - minH)
                 listOf(
-                    Rect(marginX, r1Top, midX - gapX / 2, r1Bot),
-                    Rect(midX + gapX / 2, r1Top, landW - marginX, r1Bot),
-                    Rect(marginX, r2Top, midX - gapX / 2, bottomEdge),
-                    Rect(midX + gapX / 2, r2Top, landW - marginX, bottomEdge)
+                    Rect(marginL, r1Top, marginL + tileW, r1Bot),
+                    Rect(marginL + tileW + gapX, r1Top, (marginL + tileW * 2 + gapX).coerceAtMost(landW - marginR), r1Bot),
+                    Rect(marginL, r2Top, marginL + tileW, bottomEdge),
+                    Rect(marginL + tileW + gapX, r2Top, (marginL + tileW * 2 + gapX).coerceAtMost(landW - marginR), bottomEdge)
                 )
             }
             else -> {
                 val cols = if (count <= 6) 3 else 4
                 val rows = (count + cols - 1) / cols
-                val cellW = ((landW - marginX * 2 - gapX * (cols - 1)) / cols).coerceAtLeast(minW)
+                val cellW = ((usableW - gapX * (cols - 1)) / cols).coerceAtLeast(minW)
                 val rowTotalH = ((usableH - gapY * (rows - 1)) / rows).coerceAtLeast(headerH + minH)
                 (0 until count).map { i ->
                     val r = i / cols
                     val c = i % cols
-                    val l = marginX + c * (cellW + gapX)
+                    val l = marginL + c * (cellW + gapX)
                     val cellTop = topEdge + r * (rowTotalH + gapY)
                     val t = cellTop + headerH
                     val b = (cellTop + rowTotalH).coerceAtMost(bottomEdge)
-                    Rect(l, t, (l + cellW).coerceAtMost(landW - marginX), b)
+                    Rect(l, t, (l + cellW).coerceAtMost(landW - marginR), b)
                 }
             }
         }
 
         return rawList.map { rect ->
-            val l = rect.left.coerceIn(4, (landW - minW - 4).coerceAtLeast(4))
-            val r = rect.right.coerceIn(l + minW, landW - 4)
-            val t = rect.top.coerceIn(headerH + 4, (landH - minH - 4).coerceAtLeast(headerH + 4))
-            val b = rect.bottom.coerceIn(t + minH, landH - 4)
+            val maxLeft = (landW - minW - marginR).coerceAtLeast(marginL)
+            val l = rect.left.coerceIn(marginL, maxLeft)
+            val r = rect.right.coerceIn(l + minW, landW - marginR)
+            val minTop = headerH + 4
+            val maxTop = (landH - minH - 6).coerceAtLeast(minTop)
+            val t = rect.top.coerceIn(minTop, maxTop)
+            val b = rect.bottom.coerceIn(t + minH, landH - 6)
             Rect(l, t, r, b)
         }
     }
@@ -374,18 +433,67 @@ object Rejoiner {
         if (windowingResetDone && !force) return
         windowingResetDone = true
         // Keep Android freeform mode explicitly OFF (0) so Android 10 NEVER draws a 2nd white/gray
-        // DecorCaptionView ([ □ × ]) bar underneath App Cloner's FloatingApp blue title bar.
+        // DecorCaptionView ([ □ × ]) bar or double-offsets FloatingApp's lp.x off the right edge.
         SuShell.exec(
             "settings put global enable_freeform_support 0 >/dev/null 2>&1; " +
-                "settings put global force_resizable_activities 0 >/dev/null 2>&1"
+                "settings put global force_resizable_activities 0 >/dev/null 2>&1; " +
+                "settings put global enable_non_resizable_multi_window 0 >/dev/null 2>&1"
         )
     }
 
+    /**
+     * Destroys stale Android 10 freeform stacks (`windowingMode=5`) and resets any cached
+     * Roblox `TaskRecord` back to `WINDOWING_MODE_FULLSCREEN (1)` so Android 10 NEVER reuses
+     * an old freeform task with a white DecorCaptionView bar or double-offset X coordinate!
+     */
+    fun purgeFreeformStacksAndTasks(targetPkgs: List<String> = emptyList()) {
+        restoreNativeWindowingDefaults(force = true)
+        val dump = SuShell.exec(
+            "am stack list 2>/dev/null; echo '===ACT==='; dumpsys activity activities 2>/dev/null | grep -E 'Stack #|TaskRecord\\{|windowingMode=|com\\.roblox\\.clien' | head -n 120"
+        )
+        val cmds = mutableListOf<String>()
+
+        // 1. Remove any Android 10 Freeform stack (`windowingMode=5` or `freeform`)
+        val stackBlockRx = Regex("""Stack(?:\s+id=|\s+#)(\d+)[^\n]*""")
+        for (line in dump.lines()) {
+            if (line.contains("windowingMode=5") || line.contains("freeform", ignoreCase = true)) {
+                stackBlockRx.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { sid ->
+                    cmds.add("am stack remove $sid >/dev/null 2>&1; cmd activity stack remove $sid >/dev/null 2>&1")
+                }
+            }
+        }
+
+        // 2. Force every Roblox clone TaskRecord back to WINDOWING_MODE_FULLSCREEN (1)
+        val pkgs = if (targetPkgs.isNotEmpty()) targetPkgs else discoverClones().map { it.pkg }
+        for (pkg in pkgs) {
+            val tid = PilotCore.findTaskId(pkg)
+            if (tid != null) {
+                cmds.add("am task set-windowing-mode $tid 1 >/dev/null 2>&1; cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1")
+            }
+        }
+
+        if (cmds.isNotEmpty()) {
+            SuShell.exec(cmds.distinct().joinToString("; "))
+        }
+    }
+
+    /**
+     * Verifies after launch that Android 10 did not reopen the clone inside a freeform task (`mode 5`).
+     * If it did, immediately switches the task to `WINDOWING_MODE_FULLSCREEN (1)` so the white bar
+     * and off-screen double-offset vanish immediately.
+     */
+    fun ensureCloneTaskFullscreen(pkg: String) {
+        val tid = PilotCore.findTaskId(pkg) ?: return
+        val check = SuShell.exec("dumpsys activity activities 2>/dev/null | grep -E '#$tid\\b|taskId=$tid\\b' -A 3 | head -n 6")
+        if (check.contains("windowingMode=5") || check.contains("freeform", ignoreCase = true)) {
+            SuShell.exec("am task set-windowing-mode $tid 1 >/dev/null 2>&1; cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1")
+            PilotCore.log("[ARRANGE] Reset ${pkg.removePrefix("com.roblox.")} (#$tid) from freeform -> fullscreen task")
+        }
+    }
+
     private fun buildFullscreenLaunchShell(pkg: String, deepLink: String): String {
-        // Explicitly launch with --windowingMode 1 (WINDOWING_MODE_FULLSCREEN) so stale Android 10
-        // recents TaskRecords from older builds can NEVER reopen in freeform mode (mode 5) with a 2nd bar.
-        // App Cloner's Theme.Dialog + FloatingWindowManager still positions the floating window using
-        // `app_cloner_current_window_left/top/right/bottom`.
+        // Try --windowingMode 1 (Android 11+) and cleanly fall back to plain `am start` (Android 10)
+        // after purgeFreeformStacksAndTasks() has cleared all freeform stacks.
         return if (deepLink.isNotBlank()) {
             "(am start --windowingMode 1 -p $pkg -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1 || " +
                 "am start -p $pkg -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1)"
@@ -396,24 +504,8 @@ object Rejoiner {
         }
     }
 
-    private fun isCloneStuckInFreeformMode(pkg: String): Boolean {
-        val dump = SuShell.exec("am stack list 2>/dev/null; dumpsys activity activities 2>/dev/null | grep -E 'TaskRecord\\{|windowingMode=' -A 1 | grep -B 1 -A 1 '$pkg' | head -n 8")
-        return dump.contains("windowingMode=5") || dump.contains("freeform", ignoreCase = true)
-    }
-
-    private fun rectMatchesClose(a: Rect?, b: Rect, tol: Int = 18): Boolean {
-        if (a == null) return false
-        return abs(a.left - b.left) <= tol &&
-            abs(a.top - b.top) <= tol &&
-            abs(a.right - b.right) <= tol &&
-            abs(a.bottom - b.bottom) <= tol
-    }
-
     fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
-        restoreNativeWindowingDefaults(force = true)
-        val (w, h) = PilotCore.getDisplaySize(ctx)
-        val landW = max(w, h)
-        val landH = min(w, h)
+        val info = getLiveDisplayInfo(ctx)
 
         // Read full package names from /proc/*/cmdline (ps -o NAME= truncates at 15 chars!)
         val runningPkgs = SuShell.exec(
@@ -425,54 +517,51 @@ object Rejoiner {
             .sortedBy { it.pkg }
         if (activeClones.isEmpty()) return 0
 
-        val cfg = loadConfig(ctx)
-        val rects = computeSmartRects(activeClones.size, landW, landH, ctx)
-        var alignedCount = 0
-        var relaunchedCount = 0
+        // Purge any stale Android 10 freeform stacks/tasks BEFORE relaunching
+        purgeFreeformStacksAndTasks(activeClones.map { it.pkg })
 
+        val cfg = loadConfig(ctx)
+        val rects = computeSmartRects(activeClones.size, info.landW, info.landH, ctx)
+        var positionedCount = 0
+
+        PilotCore.log(
+            "[ARRANGE] Screen ${info.landW}x${info.landH} | dpi=${info.dpi} (sw=${info.smallestWidthDp}dp, bar=${info.headerH}px) -> tiling ${activeClones.size} clone(s)"
+        )
+
+        // Stop all active clones first so FloatingWindowManager cannot overwrite XML on exit
+        val toStop = activeClones.filter { it.pkg in runningPkgs }
+        if (toStop.isNotEmpty()) {
+            SuShell.exec(toStop.joinToString("; ") { "am force-stop ${it.pkg}; killall -9 ${it.pkg} 2>/dev/null" } + "; sleep 0.35")
+            purgeFreeformStacksAndTasks(activeClones.map { it.pkg })
+        }
+
+        // Write exact position + size to every clone's FloatingWindowManager SharedPreferences
         activeClones.forEachIndexed { idx, slot ->
             val r = rects[idx]
             slot.targetBounds = r
+            syncAppClonerBounds(slot.pkg, r)
+            PilotCore.log("[ARRANGE] ${slot.pkg.removePrefix("com.roblox.")} -> [${r.left},${r.top},${r.right},${r.bottom}] (${r.width()}x${r.height()})")
+        }
 
-            val isRunning = slot.pkg in runningPkgs
-            val liveBounds = if (isRunning) PilotCore.findOuterWindowBounds(slot.pkg) else null
-            val savedBounds = PilotCore.readAppClonerSavedBounds(slot.pkg)
-            val stuckFreeform = isRunning && isCloneStuckInFreeformMode(slot.pkg)
-
-            val alreadyGood = isRunning &&
-                !stuckFreeform &&
-                rectMatchesClose(liveBounds, r) &&
-                rectMatchesClose(savedBounds, r)
-
-            if (alreadyGood) {
-                alignedCount++
-                return@forEachIndexed
-            }
-
-            // FloatingWindowManager only loads `app_cloner_current_window_*` on process start.
-            // Stop the misaligned clone FIRST so it cannot overwrite the XML on exit, write exact
-            // bounds, then relaunch cleanly in WINDOWING_MODE_FULLSCREEN (no 2nd white bar!).
-            if (isRunning || ensureLaunched) {
-                if (isRunning) {
-                    SuShell.exec("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null; sleep 0.25")
-                }
-                syncAppClonerBounds(slot.pkg, r)
+        // Relaunch running clones (or all active clones when ensureLaunched=true) into exact size & position
+        activeClones.forEachIndexed { idx, slot ->
+            val shouldLaunch = (slot.pkg in runningPkgs) || ensureLaunched
+            if (shouldLaunch) {
                 val deepLink = buildLaunchUri(cfg, slot)
                 SuShell.exec(buildFullscreenLaunchShell(slot.pkg, deepLink))
                 slot.lastLaunchMs = System.currentTimeMillis()
                 slot.lastPingMs = 0L
                 slot.reportedOnline = false
                 slot.gameState = "Arranging..."
-                relaunchedCount++
-                alignedCount++
-                runCatching { Thread.sleep(650L) }
+                positionedCount++
+                runCatching { Thread.sleep(850L) }
+                ensureCloneTaskFullscreen(slot.pkg)
             } else {
-                syncAppClonerBounds(slot.pkg, r)
-                alignedCount++
+                positionedCount++
             }
         }
-        PilotCore.log("[ARRANGE] Fixed $alignedCount/${activeClones.size} clone(s) (repositioned $relaunchedCount) for ${landW}x${landH}")
-        return alignedCount
+        PilotCore.log("[ARRANGE] Applied exact size & position to $positionedCount/${activeClones.size} clone(s)")
+        return positionedCount
     }
 
     fun arrangeTopClones(ctx: Context): Int = arrangeSmartLayout(ctx, ensureLaunched = false)
@@ -1276,7 +1365,27 @@ object Rejoiner {
                 continue
             }
 
-            // Never pinged since launch (e.g. late autoexec / slow device / teleporting):
+            // Never pinged since launch:
+            // Auto-detect Delta "Welcome Back!" key prompt when a clone is In-Game for 45s+
+            // with zero Lua bridge pings across all clones (Delta blocks autoexec until keyed!).
+            if (cfg.autoGetDeltaKey &&
+                sinceLaunch >= 45_000L &&
+                slot.lastPingMs == 0L &&
+                lastAnyBridgePingMs < slot.lastLaunchMs &&
+                !DeltaKeyWatcher.isFetching() &&
+                (now - lastAutoDeltaCheckMs) >= 600_000L &&
+                slot.memMb >= 220
+            ) {
+                val presence = checkRobloxPresence(slot)
+                slot.lastPresenceCheckMs = now
+                if (presence == 2) {
+                    lastAutoDeltaCheckMs = now
+                    PilotCore.log("[DELTA-KEY] ${slot.username} In-Game (${sinceLaunch / 1000L}s) with no Lua ping -> auto-clicking Receive Key!")
+                    DeltaKeyWatcher.tryAutoCaptureOnRunningClone(ctx, slot)
+                    return
+                }
+            }
+
             // Wait until startupGraceSec (default 180s) unless CPU completely deadlocked past 120s AND server confirms not In-Game.
             if (sinceLaunch >= 120_000L && slot.frozenTicks >= 18) {
                 if ((now - slot.lastPresenceCheckMs) > 20_000L) {
@@ -1402,6 +1511,7 @@ object Rejoiner {
                     }
                     stopCmd.append("sleep 0.3")
                     SuShell.exec(stopCmd.toString())
+                    purgeFreeformStacksAndTasks(listOf(slot.pkg))
                     // Write FloatingWindowManager bounds AFTER force-stop so the old process cannot overwrite XML
                     if (targetRect != null) {
                         syncAppClonerBounds(slot.pkg, targetRect)
@@ -1410,6 +1520,9 @@ object Rejoiner {
 
                 val deepLink = buildLaunchUri(cfg, slot)
                 SuShell.exec(buildFullscreenLaunchShell(slot.pkg, deepLink))
+                if (sleepWhileLaunchActive(900L, expectedLaunchGen)) {
+                    ensureCloneTaskFullscreen(slot.pkg)
+                }
 
                 val launchedNow = System.currentTimeMillis()
                 slot.lastLaunchMs = launchedNow
@@ -1469,19 +1582,21 @@ object Rejoiner {
             PilotCore.log("[REJOINER] Stopped $killedCount clone(s) -> launching ${eligible.size} account(s) ($reason)")
             if (eligible.isEmpty()) return
 
-            // Ensure Android freeform is OFF and wait briefly so all killed clones have finished exiting
-            restoreNativeWindowingDefaults(force = true)
-            if (!sleepWhileLaunchActive(300L, lGen)) return
+            // Purge stale Android 10 freeform stacks/tasks and wait so all killed clones finish exiting
+            if (!sleepWhileLaunchActive(350L, lGen)) return
+            purgeFreeformStacksAndTasks(eligible.map { it.pkg })
 
-            // Write App Cloner FloatingWindowManager bounds AFTER force-stop & BEFORE any clone launches
-            val (w, h) = PilotCore.getDisplaySize(ctx)
-            val rects = computeSmartRects(eligible.size, w, h, ctx)
+            // Read LIVE screen dimensions & Smallest Width DPI, then write exact size + position BEFORE launch
+            val info = getLiveDisplayInfo(ctx)
+            val rects = computeSmartRects(eligible.size, info.landW, info.landH, ctx)
             eligible.forEachIndexed { idx, slot ->
                 val r = rects[idx]
                 slot.targetBounds = r
                 syncAppClonerBounds(slot.pkg, r)
             }
-            PilotCore.log("[ARRANGE] Pre-tiled ${eligible.size} clone(s) for ${max(w, h)}x${min(w, h)}")
+            PilotCore.log(
+                "[ARRANGE] Pre-tiled ${eligible.size} clone(s) for ${info.landW}x${info.landH} (dpi=${info.dpi}, sw=${info.smallestWidthDp}dp, bar=${info.headerH}px)"
+            )
 
             val nowTs = System.currentTimeMillis()
             eligible.forEach { slot ->

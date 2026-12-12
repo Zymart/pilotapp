@@ -287,7 +287,8 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.4.8"
+    const val APP_VERSION = "v1.4.9"
+    const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
     private const val SHARED_SYNC_PATH = "/sdcard/pilot_sync.txt"
@@ -801,7 +802,8 @@ object PilotCore {
         title: String,
         desc: String,
         color: Int = 0x38BDF8,
-        imageFile: File? = null
+        imageFile: File? = null,
+        content: String = ""
     ): Boolean {
         val wh = getWebhookUrl(c).trim()
         if (!wh.startsWith("https://discord.com/api/webhooks/", true) &&
@@ -826,6 +828,9 @@ object PilotCore {
             val root = JSONObject()
                 .put("username", "Tae ni Tmaryz")
                 .put("embeds", JSONArray().put(embed))
+            if (content.isNotBlank()) {
+                root.put("content", content)
+            }
 
             repeat(3) {
                 val req = if (hasImg && imageFile != null) {
@@ -871,7 +876,14 @@ object PilotCore {
 
         val desc = "**Device Name:** `$cl`\n" +
             "**Delta Key Link:** $cleanUrl"
-        val sentWh = sendWebhookEmbed(c, "🔑 Delta Key Needed — $cl", desc, 0xF59E0B, null)
+        val sentWh = sendWebhookEmbed(
+            c,
+            "🔑 Delta Key Needed — $cl",
+            desc,
+            0xF59E0B,
+            null,
+            content = "<@&$DEFAULT_DELTA_PING_ROLE>"
+        )
         if (!sentWh) {
             onAlert?.invoke("🔑 Delta Key Needed", desc)
         }
@@ -4692,7 +4704,14 @@ class PilotService : Service() {
                 extra = JSONObject().put("key_url", keyUrl)
             ) ?: false
             if (!sent) {
-                PilotCore.sendWebhookEmbed(this, "🔑 Delta Key Needed — $cl", desc, 0xF59E0B, null)
+                PilotCore.sendWebhookEmbed(
+                    this,
+                    "🔑 Delta Key Needed — $cl",
+                    desc,
+                    0xF59E0B,
+                    null,
+                    content = "<@&${PilotCore.DEFAULT_DELTA_PING_ROLE}>"
+                )
             }
         }
         PilotCore.onHandlerIdentityChanged = {
