@@ -828,10 +828,20 @@ object DeltaKeyWatcher {
     }
 
     /**
-     * Enters `safeShellKey` ONCE into a single clone's Delta "Enter key" box and presses "Continue".
+     * Brings `clone` to the foreground (so Chrome or other windows can never cover it),
+     * enters `safeShellKey` ONCE into Delta's "Enter key" box, and presses "Continue".
      */
     private fun enterKeyAndContinueInClone(appCtx: Context, clone: CloneSlot, safeShellKey: String) {
         val slotLabel = clone.pkg.removePrefix("com.roblox.")
+
+        // Bring this specific clone to front without restarting it (restores it above Chrome / other clones!)
+        SuShell.exec(
+            "am force-stop com.android.chrome >/dev/null 2>&1; " +
+                "(am start -p ${clone.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER --activity-reorder-to-front --activity-single-top >/dev/null 2>&1 || " +
+                "monkey -p ${clone.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
+        )
+        runCatching { Thread.sleep(850L) }
+
         val box = resolveBestCloneContentBox(appCtx, clone.pkg, clone.targetBounds)
         val contentTop = box.top
         val contentW = box.width().coerceAtLeast(240)
@@ -915,6 +925,8 @@ object DeltaKeyWatcher {
             try {
                 ensureClipboardAccess(appCtx)
                 setClipboard(appCtx, cleanKey)
+                // Always close Chrome first so it never covers the Roblox clones during key entry!
+                SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
                 PilotCore.log("[DELTA-ACTIVATE] Staff submitted Delta key -> applying to ALL ${clones.size} logged-in clone(s)...")
 
                 val runningPkgs = SuShell.exec(
