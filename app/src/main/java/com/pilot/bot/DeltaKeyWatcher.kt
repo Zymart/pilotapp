@@ -52,6 +52,8 @@ object DeltaKeyWatcher {
 
     @Volatile private var lastSentUrl: String = ""
     @Volatile private var lastSentTs: Long = 0L
+    @Volatile private var lastHandledClipUrl: String = ""
+    @Volatile private var lastPassiveCheckMs: Long = 0L
     @Volatile private var detectedPortalUrl: String = ""
     @Volatile private var peekLatch: CountDownLatch? = null
     @Volatile private var peekResult: String = ""
@@ -125,6 +127,8 @@ object DeltaKeyWatcher {
         val appCtx = ctx.applicationContext
         if (!clipAttached.compareAndSet(false, true)) return
 
+        lastHandledClipUrl = PilotCore.prefs(appCtx).getString("delta_last_handled_clip", "").orEmpty()
+
         Thread {
             runCatching { ensureClipboardAccess(appCtx) }
         }.apply { isDaemon = true; start() }
@@ -139,11 +143,10 @@ object DeltaKeyWatcher {
                     }.getOrDefault("")
                     if (isDeltaPortalUrl(clip)) {
                         detectedPortalUrl = clip
-                        // Passive clipboard listener: NEVER auto-pause or spam if clones are already actively pinging!
-                        val hasLiveBridge = Rejoiner.lastAnyBridgePingMs > 0L &&
-                            (System.currentTimeMillis() - Rejoiner.lastAnyBridgePingMs) < 90_000L
-                        if (!hasLiveBridge) {
-                            notifyDeltaLinkOnce(appCtx, clip, "Clipboard")
+                        // Always catch a brand-new manual Receive Key tap by user/staff!
+                        if (!fetching.get() && clip != lastHandledClipUrl) {
+                            markClipHandled(appCtx, clip)
+                            notifyDeltaLinkOnce(appCtx, clip, "Manual Receive Key (Clipboard)", forceSend = true)
                         }
                     }
                 }
@@ -151,6 +154,13 @@ object DeltaKeyWatcher {
                 clipAttached.set(false)
             }
         }
+    }
+
+    private fun markClipHandled(ctx: Context, url: String) {
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        lastHandledClipUrl = clean
+        PilotCore.prefs(ctx).edit().putString("delta_last_handled_clip", clean).apply()
     }
 
     private const val PENDING_LINK_TTL_MS = 30L * 60_000L
@@ -205,6 +215,7 @@ object DeltaKeyWatcher {
         }
         if (!forceSend && clean == lastSentUrl && (now - lastSentTs) < 60_000L) return
         markLinkSentPending(ctx, clean, now)
+        markClipHandled(ctx, clean)
 
         val cfg = Rejoiner.loadConfig(ctx)
         if (cfg.deltaPlatoUrl != clean) {
@@ -212,9 +223,10 @@ object DeltaKeyWatcher {
         }
         // Keep Auto-Rejoiner RUNNING (do NOT pause!) — kill Chrome & un-minimize all Roblox clones
         // so they stay open on screen waiting calmly for staff to click Put Delta Key.
-        PilotCore.log("[DELTA-KEY] Caught FULL link ($source, len=${clean.length}) -> closing Chrome, restoring clones & keeping Rejoiner active!")
+        PilotCore.log("[DELTA-KEY] Caught FULL link ($source, len=${clean.length}) -> closing Chrome, restoring clones & sending webhook!")
         Thread {
             runCatching {
+                clearClipboardEverywhere(ctx)
                 PilotCore.killBrowsers()
                 Thread.sleep(350L)
                 val restored = PilotCore.restoreAllMinimizedClones()
@@ -382,19 +394,46 @@ object DeltaKeyWatcher {
         latch.await(1200, TimeUnit.MILLISECONDS)
     }
 
-    fun checkLogcatForDeltaLink(ctx: Context) {
-        // Never fire passive logcat Delta alerts when clones are already keyed & sending live Lua pings
-        if (Rejoiner.lastAnyBridgePingMs > 0L && (System.currentTimeMillis() - Rejoiner.lastAnyBridgePingMs) < 90_000L) {
+    /**
+     * Passive background watcher (called every ~4s from PilotService AND Rejoiner watchdog).
+     * Catches manual Receive Key clicks made by the user or staff on ANY Roblox clone even on
+     * Android 10 (where background ClipboardManager listeners are blocked) by reading the
+     * system clipboard non-invasively via root (`service call clipboard`) + logcat!
+     */
+    fun checkPassiveDeltaLink(ctx: Context) {
+        if (fetching.get()) return
+        val now = System.currentTimeMillis()
+        if ((now - lastPassiveCheckMs) < 2_500L) return
+        lastPassiveCheckMs = now
+        val appCtx = ctx.applicationContext
+
+        if (lastHandledClipUrl.isEmpty()) {
+            lastHandledClipUrl = PilotCore.prefs(appCtx).getString("delta_last_handled_clip", "").orEmpty()
+        }
+
+        // 1. Non-invasive root clipboard read (catches manual staff/user Receive Key click in 2-4s!)
+        val clip = readClipboardViaRoot().trim()
+        if (isDeltaPortalUrl(clip) && clip != lastHandledClipUrl) {
+            detectedPortalUrl = clip
+            markClipHandled(appCtx, clip)
+            notifyDeltaLinkOnce(appCtx, clip, "Manual Receive Key", forceSend = true)
             return
         }
+
+        // 2. Fallback: logcat browser intent check (in case Delta opened browser directly)
         val logHit = SuShell.exec(
             "logcat -d -t 25 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
-            "grep -oE 'https?://[^ }\"\\x27]+(platorelay|platoboost|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar)[^ }\"\\x27]*' | tail -n 1"
+                "grep -oE 'https?://[^ }\"\\x27]+(platorelay|platoboost|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar|keyrblx)[^ }\"\\x27]*' | tail -n 1"
         ).trim()
-        if (isDeltaPortalUrl(logHit)) {
+        if (isDeltaPortalUrl(logHit) && logHit != lastHandledClipUrl) {
             detectedPortalUrl = logHit
-            notifyDeltaLinkOnce(ctx.applicationContext, logHit, "Delta Key Prompt")
+            markClipHandled(appCtx, logHit)
+            notifyDeltaLinkOnce(appCtx, logHit, "Manual Receive Key", forceSend = true)
         }
+    }
+
+    fun checkLogcatForDeltaLink(ctx: Context) {
+        checkPassiveDeltaLink(ctx)
     }
 
     private fun getFocusedPackage(): String {
@@ -435,7 +474,7 @@ object DeltaKeyWatcher {
      * focus (`mCurrentFocus`) BEFORE any coordinate tap is ever sent — preventing misclicks onto
      * Chrome, Discord, Launcher, or another app!
      */
-    private fun ensureCloneFocusedAndUnobstructed(pkg: String): Rect? {
+    private fun ensureCloneFocusedAndUnobstructed(pkg: String, focusHint: Pair<Int, Int>? = null): Rect? {
         for (attempt in 1..3) {
             killDistractingApps()
             PilotCore.restoreMinimizedCloneIfNeeded(pkg)
@@ -453,11 +492,27 @@ object DeltaKeyWatcher {
                 runCatching { Thread.sleep(400L) }
                 continue
             }
-            // Safe focus tap on Delta's "Welcome Back!" header (far away from Discord/Close buttons)
+            // Already focused — no extra tap needed!
+            if (isPackageFocused(pkg)) {
+                return box
+            }
+            // Attempt 1: tap detected Welcome Back card header (or safe upper-right inside the REAL tiled box)
+            // Attempt 2: tap App Cloner floating titlebar of this tile (always focuses the clone cleanly)
+            // Attempt 3: tap upper-left inside the clone content
             val contentW = box.width().coerceAtLeast(240)
             val contentH = box.height().coerceAtLeast(160)
-            val fx = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
-            val fy = (box.top + (contentH * 0.210f).toInt()).coerceIn(box.top + 8, box.bottom - 8)
+            val (fx, fy) = when (attempt) {
+                1 -> if (focusHint != null && box.contains(focusHint.first, focusHint.second)) {
+                    focusHint
+                } else {
+                    (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8) to
+                        (box.top + (contentH * 0.210f).toInt()).coerceIn(box.top + 8, box.bottom - 8)
+                }
+                2 -> (box.left + (contentW * 0.35f).toInt()).coerceIn(box.left + 12, box.right - 48) to
+                    (box.top - 14).coerceAtLeast(12)
+                else -> (box.left + (contentW * 0.50f).toInt()).coerceIn(box.left + 12, box.right - 12) to
+                    (box.top + (contentH * 0.16f).toInt()).coerceIn(box.top + 8, box.bottom - 8)
+            }
             pressScreen(fx, fy, holdMs = 90)
             runCatching { Thread.sleep(380L) }
             if (isPackageFocused(pkg)) {
@@ -539,6 +594,10 @@ object DeltaKeyWatcher {
                 if (bW < 180 || bH < 120) return null
 
                 val step = if (bW >= 900 || bH >= 500) 3 else 2
+                // Adaptive solid-dark column ratio: tall 2-clone tiles have shorter cards (~45% of bH),
+                // while 1/3/4-clone landscape tiles fill ~80-95% of bH (0.48 blocks dark-blue game bleed!)
+                val aspect = bW.toFloat() / bH.toFloat()
+                val darkColMinRatio = if (bH > 460 && aspect < 1.35f) 0.34f else 0.48f
                 // Search right 85% of the clone window (covers right-docked 1/3/4 clones AND tall 2-clone layout)
                 val xStart = bL + (bW * 0.15f).toInt()
                 val yScanTop = bT + 6
@@ -562,7 +621,7 @@ object DeltaKeyWatcher {
                         y += step
                     }
                     val ratio = if (total > 0) dark.toFloat() / total.toFloat() else 0f
-                    if (ratio >= 0.28f) {
+                    if (ratio >= darkColMinRatio) {
                         if (curL < 0) curL = x
                         if ((x - curL) > (bestRunR - bestRunL)) {
                             bestRunL = curL
@@ -619,9 +678,9 @@ object DeltaKeyWatcher {
 
                 val cardCx = ((bestRunL + bestRunR) / 2).coerceIn(bL + 8, bR - 8)
 
-                // Find the densest contiguous bright-blue/cyan `Continue` button band inside [25%..72%] of card height
-                val blueTopLimit = bestT + (cardH * 0.25f).toInt()
-                val blueBotLimit = bestT + (cardH * 0.72f).toInt()
+                // Find the densest contiguous bright-blue/cyan `Continue` button band inside [30%..68%] of card height
+                val blueTopLimit = bestT + (cardH * 0.30f).toInt()
+                val blueBotLimit = bestT + (cardH * 0.68f).toInt()
                 val blueXStart = (bestRunL + 6).coerceAtMost(bestRunR)
                 val blueXEnd = (bestRunR - 6).coerceAtLeast(blueXStart)
 
@@ -632,7 +691,7 @@ object DeltaKeyWatcher {
                 var runEnd = -1
                 var runScore = 0
                 var gap = 0
-                val maxBlueGap = max(4, (cardH * 0.03f).roundToInt())
+                val maxBlueGap = max(3, (cardH * 0.025f).roundToInt())
 
                 var by = blueTopLimit
                 while (by <= blueBotLimit) {
@@ -668,13 +727,12 @@ object DeltaKeyWatcher {
                     by += 1
                 }
 
-                // Compute exact button Y positions from the detected Continue button (or proportional card geometry if blue score weak)
+                // Compute exact button Y positions from the detected Continue center (verified: Receive Key = contY + 0.125*cardH)
                 val focusY = (bestT + (cardH * 0.14f).roundToInt()).coerceIn(bT + 8, bB - 8)
                 val (enterY, continueY, receiveY) = if (bestBlueScore >= 14 && contT > 0 && contB >= contT) {
-                    val contH = (contB - contT).coerceIn(14, (cardH * 0.22f).roundToInt().coerceAtLeast(18))
                     val cY = ((contT + contB) / 2).coerceIn(bT + 8, bB - 8)
-                    val eY = (contT - (contH * 0.85f).roundToInt()).coerceIn(bT + 8, bB - 8)
-                    val rY = (contB + (contH * 0.72f).roundToInt()).coerceIn(bT + 8, bB - 8)
+                    val eY = (cY - (cardH * 0.135f).roundToInt()).coerceIn(bT + 8, bB - 8)
+                    val rY = (cY + (cardH * 0.125f).roundToInt()).coerceIn(bT + 8, bB - 8)
                     Triple(eY, cY, rY)
                 } else {
                     // Verified card proportions from Rolbox Delta Global: Enter=0.38, Continue=0.516, ReceiveKey=0.641
@@ -775,6 +833,7 @@ object DeltaKeyWatcher {
         requireVisualCard: Boolean = false
     ): Boolean {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
+        var preVision: DeltaPanelCoords? = null
         if (requireVisualCard) {
             // 1. Must be verified IN-GAME by Roblox Presence API first (never touch loading/Home screens!)
             val presence = Rejoiner.checkRobloxPresence(slot, requireAuth = true)
@@ -787,14 +846,15 @@ object DeltaKeyWatcher {
             if (rawBox == null || !PilotCore.isPackageUnobstructedOnScreen(slot.pkg, rawBox)) {
                 return false
             }
-            val preVision = detectDeltaWelcomePanel(appCtx, rawBox)
+            preVision = detectDeltaWelcomePanel(appCtx, rawBox)
             if (preVision == null || preVision.blueScore < 14) {
                 // No Welcome Back card + blue Continue button visible -> already keyed or still loading executor -> ZERO TAPS!
                 return false
             }
         }
 
-        val box = ensureCloneFocusedAndUnobstructed(slot.pkg)
+        val focusHint = preVision?.let { it.cx to it.focusY }
+        val box = ensureCloneFocusedAndUnobstructed(slot.pkg, focusHint = focusHint)
         if (box == null) {
             PilotCore.log("[DELTA-KEY] Skipped Receive Key on $slotLabel — window not focused/visible (avoiding misclick)")
             return false
@@ -804,8 +864,8 @@ object DeltaKeyWatcher {
         val contentH = box.height().coerceAtLeast(160)
         PilotCore.log("[DELTA-KEY] Focused $slotLabel box=[${box.left},${box.top},${box.right},${box.bottom}] (${contentW}x${contentH})")
 
-        // LIVE PIXEL VISION: find the exact Welcome Back card + Continue button -> dead-center Receive Key!
-        val vision = detectDeltaWelcomePanel(appCtx, box)
+        // LIVE PIXEL VISION: reuse preVision if box matches, otherwise re-detect on focused box!
+        val vision = detectDeltaWelcomePanel(appCtx, box) ?: preVision
         if (requireVisualCard && (vision == null || vision.blueScore < 14)) {
             PilotCore.log("[DELTA-KEY] Welcome Back card not confirmed on $slotLabel -> zero taps (avoiding misclick)")
             return false
@@ -1209,7 +1269,7 @@ object DeltaKeyWatcher {
             return false to "Could not find existing `Delta/Internals/Cache` folder on **${PilotCore.getCloud(appCtx)}** (no folders created)."
         }
 
-        setClipboard(appCtx, safeKey)
+        clearClipboardEverywhere(appCtx)
         val shortPath = writtenPath.removePrefix("/storage/emulated/0/")
         PilotCore.log("[DELTA-KEY] Killed $killedCount clone(s) & pasted key into $shortPath!")
 

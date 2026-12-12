@@ -356,7 +356,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.7.0"
+    const val APP_VERSION = "v1.7.1"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -1262,53 +1262,48 @@ object PilotCore {
     }
 
     private fun parseWindowRectFromBlock(block: String): Rect? {
-        val namedFrameRx = Regex("""\b(?:mFrame|frame)=\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
+        // Android 10 dumpsys window windows prints BOTH `mFrame=[l,t][r,b]` (real window frame)
+        // AND `frame=[0,0][1280,720]` (display/inset container). Always prefer `mFrame=` FIRST,
+        // and prefer a tiled (non-fullscreen) frame over a fullscreen container if multiple exist!
+        val mFrameRx = Regex("""\bmFrame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
+        val frameRx = Regex("""\bframe=\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
         val namedRectRx = Regex("""\b(?:mBounds|bounds)=Rect\((\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\)""")
         val namedBracketBoundsRx = Regex("""\b(?:mBounds|bounds)=\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
 
-        var best: Rect? = null
-        var bestArea = 0
-
-        fun consider(l: Int, t: Int, r: Int, b: Int) {
-            val w = r - l
-            val h = b - t
-            if (w < 140 || h < 140) return
-            val area = w * h
-            if (area > bestArea) {
-                bestArea = area
-                best = Rect(l, t, r, b)
+        fun pickBest(rx: Regex): Rect? {
+            var bestTiled: Rect? = null
+            var bestTiledArea = 0
+            var bestAny: Rect? = null
+            var bestAnyArea = 0
+            for (m in rx.findAll(block)) {
+                val l = m.groupValues[1].toIntOrNull() ?: 0
+                val t = m.groupValues[2].toIntOrNull() ?: 0
+                val r = m.groupValues[3].toIntOrNull() ?: 0
+                val b = m.groupValues[4].toIntOrNull() ?: 0
+                val w = r - l
+                val h = b - t
+                if (w < 140 || h < 140) continue
+                val area = w * h
+                val looksFullScreen = (l <= 4 && t <= 4 && w >= 1200 && h >= 680) ||
+                    (l <= 4 && t <= 4 && w >= 680 && h >= 1200)
+                if (!looksFullScreen) {
+                    if (area > bestTiledArea) {
+                        bestTiledArea = area
+                        bestTiled = Rect(l, t, r, b)
+                    }
+                }
+                if (area > bestAnyArea) {
+                    bestAnyArea = area
+                    bestAny = Rect(l, t, r, b)
+                }
             }
+            return bestTiled ?: bestAny
         }
 
-        for (m in namedFrameRx.findAll(block)) {
-            consider(
-                m.groupValues[1].toIntOrNull() ?: 0,
-                m.groupValues[2].toIntOrNull() ?: 0,
-                m.groupValues[3].toIntOrNull() ?: 0,
-                m.groupValues[4].toIntOrNull() ?: 0
-            )
-        }
-        if (best != null) return best
-
-        for (m in namedRectRx.findAll(block)) {
-            consider(
-                m.groupValues[1].toIntOrNull() ?: 0,
-                m.groupValues[2].toIntOrNull() ?: 0,
-                m.groupValues[3].toIntOrNull() ?: 0,
-                m.groupValues[4].toIntOrNull() ?: 0
-            )
-        }
-        if (best != null) return best
-
-        for (m in namedBracketBoundsRx.findAll(block)) {
-            consider(
-                m.groupValues[1].toIntOrNull() ?: 0,
-                m.groupValues[2].toIntOrNull() ?: 0,
-                m.groupValues[3].toIntOrNull() ?: 0,
-                m.groupValues[4].toIntOrNull() ?: 0
-            )
-        }
-        return best
+        return pickBest(mFrameRx)
+            ?: pickBest(frameRx)
+            ?: pickBest(namedRectRx)
+            ?: pickBest(namedBracketBoundsRx)
     }
 
     internal fun readAppClonerSavedBounds(pkg: String): Rect? {
@@ -1334,6 +1329,8 @@ object PilotCore {
     fun findLiveActivityWindowBounds(pkg: String): Rect? {
         val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
         val activityHeaderRx = Regex("""\b${Regex.escape(pkg)}/""")
+        var bestTiledActivity: Rect? = null
+        var bestTiledActivityArea = 0
         var bestActivity: Rect? = null
         var bestActivityArea = 0
         var bestBaseApp: Rect? = null
@@ -1344,6 +1341,7 @@ object PilotCore {
         for (block in winDump.split("Window #").drop(1)) {
             if (!pkgRx.containsMatchIn(block)) continue
             if (block.contains("SurfaceView")) continue
+            if (block.contains("ActivityProtocolLaunch")) continue
             if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8") || block.contains("isVisible=false")) continue
             if (block.contains("APPLICATION_OVERLAY") ||
                 block.contains("SYSTEM_ALERT") ||
@@ -1362,7 +1360,13 @@ object PilotCore {
             val header = block.lineSequence().firstOrNull().orEmpty()
             val isActivityWin = activityHeaderRx.containsMatchIn(header) || activityHeaderRx.containsMatchIn(block)
             val isBaseApp = block.contains("ty=BASE_APPLICATION") || block.contains("ty=APPLICATION") || block.contains("ty=1 ")
+            val looksFullScreen = (rect.left <= 4 && rect.top <= 4 && rect.width() >= 1200 && rect.height() >= 680) ||
+                (rect.left <= 4 && rect.top <= 4 && rect.width() >= 680 && rect.height() >= 1200)
             if (isActivityWin) {
+                if (!looksFullScreen && area > bestTiledActivityArea) {
+                    bestTiledActivityArea = area
+                    bestTiledActivity = rect
+                }
                 if (area > bestActivityArea) {
                     bestActivityArea = area
                     bestActivity = rect
@@ -1374,7 +1378,18 @@ object PilotCore {
                 }
             }
         }
-        return bestActivity ?: bestBaseApp
+        val live = bestTiledActivity ?: bestActivity ?: bestBaseApp ?: return null
+        // If dumpsys still reported a fullscreen container rect for an App Cloner floating window
+        // while App Cloner's saved bounds are clearly tiled on screen, return the REAL tiled bounds!
+        val liveLooksFull = (live.left <= 8 && live.top <= 8 && live.width() >= 1180 && live.height() >= 660) ||
+            (live.left <= 8 && live.top <= 8 && live.width() >= 660 && live.height() >= 1180)
+        if (liveLooksFull) {
+            val saved = readAppClonerSavedBounds(pkg)
+            if (saved != null && (saved.width() < live.width() - 80 || saved.height() < live.height() - 80)) {
+                return saved
+            }
+        }
+        return live
     }
 
     /**
@@ -1520,7 +1535,20 @@ object PilotCore {
                 }
             }
 
-            val otherRect = parseWindowRectFromBlock(block) ?: continue
+            var otherRect = parseWindowRectFromBlock(block) ?: continue
+            // If a sibling App Cloner Roblox window reported a fullscreen container frame,
+            // substitute its actual tiled bounds so sibling clones don't falsely "obstruct" each other!
+            val otherFull = (otherRect.left <= 8 && otherRect.top <= 8 && otherRect.width() >= 1180 && otherRect.height() >= 660) ||
+                (otherRect.left <= 8 && otherRect.top <= 8 && otherRect.width() >= 660 && otherRect.height() >= 1180)
+            if (otherFull) {
+                val sibPkg = Regex("""\b(com\.roblox\.clie[a-z0-9_]*)\b""").find(block)?.groupValues?.get(1)
+                if (sibPkg != null && sibPkg != pkg) {
+                    val sibSaved = readAppClonerSavedBounds(sibPkg)
+                    if (sibSaved != null && (sibSaved.width() < otherRect.width() - 80 || sibSaved.height() < otherRect.height() - 80)) {
+                        otherRect = sibSaved
+                    }
+                }
+            }
             if (targetRect != null && targetArea > 0) {
                 val inter = Rect()
                 if (inter.setIntersect(otherRect, targetRect)) {
@@ -2148,6 +2176,11 @@ class PilotService : Service() {
         syncExec.scheduleAtFixedRate({
             PilotCore.touchHeartbeat()
         }, 1, 2, TimeUnit.SECONDS)
+
+        // Passive Delta key link watcher (catches manual staff/user Receive Key clicks even when Rejoiner is off!)
+        syncExec.scheduleAtFixedRate({
+            runCatching { DeltaKeyWatcher.checkPassiveDeltaLink(this) }
+        }, 4, 4, TimeUnit.SECONDS)
 
         var last: List<AccInfo>? = null
         var syncCounter = 0
