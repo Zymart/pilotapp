@@ -1132,13 +1132,26 @@ object PilotCore {
         )
     }
 
-    fun getDisplaySize(): Pair<Int, Int> {
-        val curDims = SuShell.exec("dumpsys window displays 2>/dev/null | grep -oE 'cur=[0-9]+x[0-9]+' | head -n 1")
-        val cm = Regex("""cur=(\d+)x(\d+)""").find(curDims)
-        if (cm != null) {
-            val cw = cm.groupValues[1].toIntOrNull() ?: 0
-            val ch = cm.groupValues[2].toIntOrNull() ?: 0
-            if (cw > 0 && ch > 0) return cw to ch
+    @Volatile var appCtxRef: Context? = null
+
+    fun getDisplaySize(c: Context? = appCtxRef): Pair<Int, Int> {
+        val ctx = c ?: appCtxRef
+        if (ctx != null) {
+            val pt = android.graphics.Point()
+            val got = runCatching {
+                val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+                @Suppress("DEPRECATION")
+                wm?.defaultDisplay?.getSize(pt)
+                pt.x > 100 && pt.y > 100
+            }.getOrDefault(false)
+            if (got) return pt.x to pt.y
+        }
+        val appDims = SuShell.exec("dumpsys window displays 2>/dev/null | grep -oE '(app|cur)=[0-9]+x[0-9]+' | head -n 2")
+        val am = Regex("""app=(\d+)x(\d+)""").find(appDims) ?: Regex("""cur=(\d+)x(\d+)""").find(appDims)
+        if (am != null) {
+            val cw = am.groupValues[1].toIntOrNull() ?: 0
+            val ch = am.groupValues[2].toIntOrNull() ?: 0
+            if (cw > 100 && ch > 100) return cw to ch
         }
         val wm = SuShell.exec("wm size 2>/dev/null")
         val m = Regex("""(\d+)x(\d+)""").findAll(wm).lastOrNull()
@@ -4697,6 +4710,7 @@ class PilotService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PilotCore.appCtxRef = applicationContext
         CrashGuard.install(this)
         isRunning = true
 

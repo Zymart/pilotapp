@@ -236,55 +236,64 @@ object Rejoiner {
 
     private fun computeSmartRects(count: Int, w: Int, h: Int): List<Rect> {
         if (count <= 0) return emptyList()
-        val topOffset = 72
-        val areaBottom = (h - 12).coerceAtLeast(topOffset + 240)
-        return when (count) {
+        val safeW = w.coerceAtLeast(360)
+        val safeH = h.coerceAtLeast(320)
+        val topOffset = if (safeH >= 600) 68 else 48
+        val areaBottom = (safeH - 12).coerceAtLeast(topOffset + 200)
+        val rawList = when (count) {
             1 -> {
-                val left = (w * 0.06f).toInt()
-                val right = (w * 0.94f).toInt()
-                val bottom = (h * 0.84f).toInt().coerceAtLeast(280)
+                val left = (safeW * 0.06f).toInt()
+                val right = (safeW * 0.94f).toInt()
+                val bottom = (safeH * 0.86f).toInt().coerceAtLeast(260)
                 listOf(Rect(left, topOffset, right, bottom))
             }
             2 -> {
-                val halfW = w / 2
-                val bottom = (h * 0.84f).toInt().coerceAtLeast(280)
+                val halfW = safeW / 2
+                val bottom = (safeH * 0.86f).toInt().coerceAtLeast(260)
                 listOf(
-                    Rect(4, topOffset, halfW - 2, bottom),
-                    Rect(halfW + 2, topOffset, w - 4, bottom)
+                    Rect(6, topOffset, halfW - 4, bottom),
+                    Rect(halfW + 4, topOffset, safeW - 6, bottom)
                 )
             }
             3 -> {
-                val halfW = w / 2
+                val halfW = safeW / 2
                 val midY = topOffset + ((areaBottom - topOffset) / 2)
-                val botLeft = (w * 0.22f).toInt()
-                val botRight = (w * 0.78f).toInt()
+                val botLeft = (safeW * 0.20f).toInt()
+                val botRight = (safeW * 0.80f).toInt()
                 listOf(
-                    Rect(4, topOffset, halfW - 2, midY - 2),
-                    Rect(halfW + 2, topOffset, w - 4, midY - 2),
-                    Rect(botLeft, midY + 2, botRight, areaBottom)
+                    Rect(6, topOffset, halfW - 4, midY - 3),
+                    Rect(halfW + 4, topOffset, safeW - 6, midY - 3),
+                    Rect(botLeft, midY + 3, botRight, areaBottom)
                 )
             }
             4 -> {
-                val halfW = w / 2
+                val halfW = safeW / 2
                 val midY = topOffset + ((areaBottom - topOffset) / 2)
                 listOf(
-                    Rect(4, topOffset, halfW - 2, midY - 2),
-                    Rect(halfW + 2, topOffset, w - 4, midY - 2),
-                    Rect(4, midY + 2, halfW - 2, areaBottom),
-                    Rect(halfW + 2, midY + 2, w - 4, areaBottom)
+                    Rect(6, topOffset, halfW - 4, midY - 3),
+                    Rect(halfW + 4, topOffset, safeW - 6, midY - 3),
+                    Rect(6, midY + 3, halfW - 4, areaBottom),
+                    Rect(halfW + 4, midY + 3, safeW - 6, areaBottom)
                 )
             }
             else -> {
                 val cols = if (count <= 6) 3 else 4
                 val rows = (count + cols - 1) / cols
-                val cellW = (w / cols).coerceAtLeast(200)
-                val cellH = ((areaBottom - topOffset) / rows).coerceAtLeast(160)
+                val cellW = (safeW / cols).coerceAtLeast(180)
+                val cellH = ((areaBottom - topOffset) / rows).coerceAtLeast(140)
                 (0 until count).map { i ->
                     val r = i / cols
                     val c = i % cols
-                    Rect(c * cellW + 2, topOffset + r * cellH + 2, (c + 1) * cellW - 2, topOffset + (r + 1) * cellH - 2)
+                    Rect(c * cellW + 4, topOffset + r * cellH + 3, (c + 1) * cellW - 4, topOffset + (r + 1) * cellH - 3)
                 }
             }
+        }
+        return rawList.map { rect ->
+            val l = rect.left.coerceIn(4, (safeW - 180).coerceAtLeast(4))
+            val t = rect.top.coerceIn(topOffset, (safeH - 160).coerceAtLeast(topOffset))
+            val r = rect.right.coerceIn(l + 160, safeW - 6)
+            val b = rect.bottom.coerceIn(t + 140, safeH - 8)
+            Rect(l, t, r, b)
         }
     }
 
@@ -329,9 +338,7 @@ object Rejoiner {
 
     fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
         restoreNativeWindowingDefaults()
-        val (rawW, rawH) = PilotCore.getDisplaySize()
-        val w = max(rawW, rawH)
-        val h = min(rawW, rawH)
+        val (w, h) = PilotCore.getDisplaySize(ctx)
 
         // Read full package names from /proc/*/cmdline (ps -o NAME= truncates at 15 chars!)
         val runningPkgs = SuShell.exec(
@@ -1370,8 +1377,8 @@ object Rejoiner {
             if (eligible.isEmpty()) return
 
             // Pre-compute and write App Cloner freeform window bounds BEFORE any clone launches
-            val (rawW, rawH) = PilotCore.getDisplaySize()
-            val rects = computeSmartRects(eligible.size, max(rawW, rawH), min(rawW, rawH))
+            val (w, h) = PilotCore.getDisplaySize(ctx)
+            val rects = computeSmartRects(eligible.size, w, h)
             eligible.forEachIndexed { idx, slot ->
                 val r = rects[idx]
                 slot.targetBounds = r
