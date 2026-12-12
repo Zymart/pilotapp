@@ -133,7 +133,12 @@ object DeltaKeyWatcher {
         if (cfg.deltaPlatoUrl != clean) {
             Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clean))
         }
-        PilotCore.log("[DELTA-KEY] Caught FULL link ($source, len=${clean.length}) -> sending alert + Put Delta Key button")
+        // Pause Auto-Rejoiner while waiting for staff to submit the Delta key via "Put Delta Key"
+        if (!Rejoiner.isPaused()) {
+            Rejoiner.setPaused(true)
+            PilotCore.onSlotsChanged?.invoke()
+        }
+        PilotCore.log("[DELTA-KEY] Caught FULL link ($source, len=${clean.length}) -> Auto-Rejoiner PAUSED until key is submitted")
         Thread {
             PilotCore.sendDeltaKeyWebhook(ctx, clean, source)
         }.apply { isDaemon = true; start() }
@@ -784,11 +789,21 @@ object DeltaKeyWatcher {
             fetching.set(false)
         }
 
+        // Unpause Auto-Rejoiner, kill ALL Roblox clones, and auto-restart cleanly!
         val cfg = Rejoiner.loadConfig(appCtx)
-        Rejoiner.saveConfig(appCtx, cfg.copy(deltaPlatoUrl = ""))
-        PilotCore.log("[DELTA-ACTIVATE] Key submitted -> restarting all logged-in clones...")
-        Rejoiner.killAllAndStaggeredRejoin(appCtx, "Delta key activated by staff")
-        return true to "Delta key entered & activated on **${PilotCore.getCloud(appCtx)}** — restarting all logged-in clones now!"
+        PilotCore.setRejoinArmedOnDisk(true)
+        Rejoiner.saveConfig(appCtx, cfg.copy(enabled = true, deltaPlatoUrl = ""))
+        Rejoiner.setPaused(false)
+        PilotCore.onSlotsChanged?.invoke()
+
+        val killed = Rejoiner.killAllRobloxInstances()
+        PilotCore.log("[DELTA-ACTIVATE] Key submitted -> killed $killed clone(s), unpaused & restarting Auto-Rejoiner...")
+        if (!Rejoiner.isRunning()) {
+            Rejoiner.start(appCtx)
+        } else {
+            Rejoiner.killAllAndStaggeredRejoin(appCtx, "Delta key activated by staff")
+        }
+        return true to "Delta key activated on **${PilotCore.getCloud(appCtx)}** — killed all clones, unpaused Auto-Rejoiner, and restarting all accounts automatically!"
     }
 
     fun cleanBakFiles(): Int {
