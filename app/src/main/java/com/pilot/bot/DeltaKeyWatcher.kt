@@ -880,8 +880,10 @@ object DeltaKeyWatcher {
 
     private fun getCloneMemMb(pkg: String): Int {
         val out = SuShell.exec(
-            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
-                "if [ \"\$p\" = '$pkg' ]; then d=\${f%/cmdline}; awk '/VmRSS:/ {print int(\$2/1024)}' \"\$d/status\" 2>/dev/null; fi; done | sort -rn | head -n 1"
+            "best=0; for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
+                "if [ \"\$p\" = '$pkg' ]; then d=\${f%/cmdline}; " +
+                "while read -r k v _; do [ \"\$k\" = 'VmRSS:' ] && { mb=\$((v / 1024)); [ \$mb -gt \$best ] && best=\$mb; break; }; done < \"\$d/status\" 2>/dev/null; " +
+                "fi; done; echo \$best"
         ).trim()
         return out.toIntOrNull() ?: 0
     }

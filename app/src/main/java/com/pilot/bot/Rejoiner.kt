@@ -1377,14 +1377,15 @@ object Rejoiner {
         val list = discoverClones(forceRefresh = (tickCount % 12 == 0))
         val now = System.currentTimeMillis()
 
+        // Pure POSIX /system/bin/sh (ZERO awk — Android 10 Toybox does not ship awk!)
         val procDump = SuShell.exec(
             "echo '===PROC==='; for f in /proc/[0-9]*/cmdline; do " +
             "pkg=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
             "case \"\$pkg\" in com.roblox.clien*) " +
             "dir=\${f%/cmdline}; " +
-            "rss=\$(awk '/VmRSS:/ {print int(\$2/1024)}' \"\$dir/status\" 2>/dev/null); " +
-            "cpu=\$(awk -F')' '{split(\$2,a,\" \"); print int(a[12]+a[13])}' \"\$dir/stat\" 2>/dev/null); " +
-            "echo \"\$pkg:\${rss:-0}:\${cpu:-0}\";; esac; done; echo '===END==='"
+            "rss=0; while read -r k v _; do [ \"\$k\" = 'VmRSS:' ] && { rss=\$((v / 1024)); break; }; done < \"\$dir/status\" 2>/dev/null; " +
+            "cpu=0; if read -r st < \"\$dir/stat\" 2>/dev/null; then rest=\"\${st##*) }\"; set -- \$rest; cpu=\$(( \${12:-0} + \${13:-0} )); fi; " +
+            "echo \"\$pkg:\$rss:\$cpu\";; esac; done; echo '===END==='"
         )
         if (!procDump.contains("===PROC===") || !procDump.contains("===END===")) return
 
@@ -1449,11 +1450,16 @@ object Rejoiner {
                 val rss = liveMemMap[slot.pkg] ?: 0
                 if (rss > 0) slot.memMb = rss
                 val cpu = liveCpuMap[slot.pkg] ?: 0L
-                val cpuDelta = if (slot.lastCpuTicks >= 0L && cpu >= slot.lastCpuTicks) cpu - slot.lastCpuTicks else -1L
-                slot.lastCpuTicks = cpu
-                if (cpuDelta in 0L..1L) {
-                    slot.frozenTicks++
-                } else if (cpuDelta > 1L) {
+                // Only track CPU freezes when CPU ticks are genuinely readable (cpu > 0L)
+                if (cpu > 0L) {
+                    val cpuDelta = if (slot.lastCpuTicks > 0L && cpu >= slot.lastCpuTicks) cpu - slot.lastCpuTicks else -1L
+                    slot.lastCpuTicks = cpu
+                    if (cpuDelta in 0L..1L) {
+                        slot.frozenTicks++
+                    } else if (cpuDelta > 1L) {
+                        slot.frozenTicks = 0
+                    }
+                } else {
                     slot.frozenTicks = 0
                 }
             } else {
@@ -1481,8 +1487,10 @@ object Rejoiner {
                 continue
             }
 
-            // Hard OS freeze safeguard: if CPU ticks stay frozen at 0 for 30+ ticks (~120s) even with a process alive
-            if (slot.frozenTicks >= 30 && sinceLaunch >= startupGraceMs) {
+            // Hard OS freeze safeguard: ONLY when CPU is genuinely readable (lastCpuTicks > 0),
+            // stayed deadlocked at 0 delta for 30+ ticks (~120s), AND no live Lua bridge ping is arriving!
+            val hasFreshPingPre = slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
+            if (!hasFreshPingPre && slot.lastCpuTicks > 0L && slot.frozenTicks >= 30 && sinceLaunch >= startupGraceMs) {
                 val detected = detectOnScreenErrorForSlot(slot.pkg)
                 val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second)
                 else "App hard-frozen (0 CPU activity for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
@@ -1592,7 +1600,7 @@ object Rejoiner {
                 !DeltaKeyWatcher.isFetching() &&
                 !DeltaKeyWatcher.hasPendingSentLink(ctx) &&
                 (now - lastAutoDeltaCheckMs) >= 120_000L &&
-                slot.memMb >= 240
+                (slot.memMb >= 200 || (slot.memMb == 0 && sinceLaunch >= 50_000L))
             ) {
                 lastAutoDeltaCheckMs = now
                 PilotCore.log("[DELTA-KEY] ${slot.username} running (${sinceLaunch / 1000L}s, ${slot.memMb}MB) with no Lua ping -> auto-clicking Receive Key!")
