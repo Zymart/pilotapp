@@ -288,94 +288,45 @@ object Rejoiner {
         }
     }
 
-    @Volatile private var freeformFlagsApplied = false
+    @Volatile private var windowingResetDone = false
 
-    private fun ensureAndroid10FreeformEnabled() {
-        if (freeformFlagsApplied) return
-        freeformFlagsApplied = true
+    private fun restoreNativeWindowingDefaults() {
+        if (windowingResetDone) return
+        windowingResetDone = true
+        // Undo prior AOSP freeform overrides so UGPhone's existing window bar never gets wrapped in a 2nd white caption bar
         SuShell.exec(
-            "settings put global enable_freeform_support 1 >/dev/null 2>&1; " +
-                "settings put global force_resizable_activities 1 >/dev/null 2>&1"
+            "settings put global enable_freeform_support 0 >/dev/null 2>&1; " +
+                "settings put global force_resizable_activities 0 >/dev/null 2>&1"
         )
     }
 
-    private fun findFreeformStackId(): Int? {
-        val out = SuShell.exec("am stack list 2>/dev/null; cmd activity stack list 2>/dev/null")
-        if (out.isBlank()) return null
-        val idRx = Regex("""Stack\s+id=(\d+)""")
-        var curStackId: Int? = null
-        for (line in out.lines()) {
-            val m = idRx.find(line)
-            if (m != null) {
-                curStackId = m.groupValues[1].toIntOrNull()
-            }
-            if (curStackId != null && (line.contains("freeform", true) || line.contains("windowingMode=5") || line.contains("mode=5"))) {
-                return curStackId
-            }
-        }
-        return null
-    }
-
-    private fun buildResizeShellCmd(taskId: Int, r: Rect, freeformStackId: Int? = null): String {
+    private fun resizeExistingTaskOnly(pkg: String, taskId: Int, r: Rect): Boolean {
         val rectArgs = "${r.left} ${r.top} ${r.right} ${r.bottom}"
-        val moveCmd = if (freeformStackId != null) {
-            "(am stack move-task $taskId $freeformStackId true >/dev/null 2>&1 || true); sleep 0.1; "
-        } else ""
-        return "(am task resizeable $taskId 3 >/dev/null 2>&1 || am task resizeable $taskId 2 >/dev/null 2>&1 || true); " +
-            moveCmd +
-            "(cmd activity task set-windowing-mode $taskId 5 >/dev/null 2>&1 || " +
-            "am task set-windowing-mode $taskId 5 >/dev/null 2>&1 || true); " +
-            "(am task resize $taskId $rectArgs 2>&1 || cmd activity task resize $taskId $rectArgs 2>&1)"
-    }
-
-    private fun launchFreeformMainActivity(pkg: String) {
-        SuShell.exec(
-            "comp=\$(cmd package resolve-activity --brief '$pkg' 2>/dev/null | tail -n 1); " +
-                "case \"\$comp\" in */*) am start --windowingMode 5 -n \"\$comp\" >/dev/null 2>&1 ;; " +
-                "*) am start --windowingMode 5 -p '$pkg' -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || monkey -p '$pkg' -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 ;; esac"
-        )
-    }
-
-    private fun resizeTaskOrFixFullscreen(pkg: String, initialTaskId: Int, r: Rect): Int? {
-        var tid: Int? = initialTaskId
-        var out = SuShell.exec(buildResizeShellCmd(initialTaskId, r, freeformStackId = null)).trim()
+        val out = SuShell.exec("(am task resize $taskId $rectArgs 2>&1 || cmd activity task resize $taskId $rectArgs 2>&1)").trim()
         if (out.contains("resizeTask not allowed", true)) {
-            val ffStackId = findFreeformStackId()
-            if (ffStackId != null) {
-                out = SuShell.exec(buildResizeShellCmd(initialTaskId, r, freeformStackId = ffStackId)).trim()
-            }
-        }
-        if (out.contains("resizeTask not allowed", true)) {
-            PilotCore.log("[ARRANGE] ${pkg.removePrefix("com.roblox.")} (#$initialTaskId) fullscreen-locked — reopening in freeform")
-            syncAppClonerBounds(pkg, r)
-            SuShell.exec("am force-stop $pkg >/dev/null 2>&1; sleep 0.35")
-            launchFreeformMainActivity(pkg)
-            runCatching { Thread.sleep(1200L) }
-            tid = PilotCore.findTaskId(pkg)
-            if (tid != null) {
-                out = SuShell.exec(buildResizeShellCmd(tid, r, freeformStackId = null)).trim()
-            }
+            PilotCore.log("[ARRANGE] ${pkg.removePrefix("com.roblox.")} (#$taskId) is fullscreen — skipped without adding 2nd panel")
+            return false
         }
         if (out.contains("error", true) || out.contains("exception", true) || out.contains("unknown", true)) {
-            PilotCore.log("[ARRANGE] ${pkg.removePrefix("com.roblox.")} (#$tid): ${out.take(110)}")
+            PilotCore.log("[ARRANGE] ${pkg.removePrefix("com.roblox.")} (#$taskId): ${out.take(110)}")
+            return false
         }
-        return tid
+        return true
     }
 
     private fun applyBoundsToTaskShell(pkg: String, r: Rect): Boolean {
-        ensureAndroid10FreeformEnabled()
+        restoreNativeWindowingDefaults()
         var taskId = PilotCore.findTaskId(pkg)
         if (taskId == null) {
             runCatching { Thread.sleep(450L) }
             taskId = PilotCore.findTaskId(pkg)
         }
         if (taskId == null) return false
-        resizeTaskOrFixFullscreen(pkg, taskId, r)
-        return true
+        return resizeExistingTaskOnly(pkg, taskId, r)
     }
 
     fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
-        ensureAndroid10FreeformEnabled()
+        restoreNativeWindowingDefaults()
         val (rawW, rawH) = PilotCore.getDisplaySize()
         val w = max(rawW, rawH)
         val h = min(rawW, rawH)
@@ -399,20 +350,19 @@ object Rejoiner {
 
             var taskId = PilotCore.findTaskId(slot.pkg)
             if (taskId == null && ensureLaunched) {
-                launchFreeformMainActivity(slot.pkg)
+                SuShell.exec(
+                    "(am start -p ${slot.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
+                        "monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
+                )
                 runCatching { Thread.sleep(900L) }
                 taskId = PilotCore.findTaskId(slot.pkg)
             }
 
-            if (taskId != null) {
-                if (resizeTaskOrFixFullscreen(slot.pkg, taskId, r) != null) {
-                    resizedCount++
-                }
-            } else {
-                PilotCore.log("[ARRANGE] No taskId yet for ${slot.pkg.removePrefix("com.roblox.")}")
+            if (taskId != null && resizeExistingTaskOnly(slot.pkg, taskId, r)) {
+                resizedCount++
             }
         }
-        PilotCore.log("[ARRANGE] Applied smart bounds to $resizedCount/${activeClones.size} clone(s) (${w}x${h})")
+        PilotCore.log("[ARRANGE] Positioned $resizedCount/${activeClones.size} clone(s) (${w}x${h})")
         return if (resizedCount > 0) resizedCount else activeClones.size
     }
 
@@ -1325,7 +1275,7 @@ object Rejoiner {
                 }
 
                 val cfg = loadConfig(ctx)
-                ensureAndroid10FreeformEnabled()
+                restoreNativeWindowingDefaults()
                 val targetRect = slot.targetBounds
                 if (targetRect != null && !alreadyKilled) {
                     syncAppClonerBounds(slot.pkg, targetRect)
@@ -1341,15 +1291,11 @@ object Rejoiner {
                     }
                     launchCmd.append("sleep 0.4; ")
                 }
-                val modePrefix = if (targetRect != null) "--windowingMode 5 " else ""
                 if (deepLink.isNotBlank()) {
-                    launchCmd.append(
-                        "(am start ${modePrefix}-p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1 || " +
-                        "am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1)"
-                    )
+                    launchCmd.append("am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1")
                 } else {
                     launchCmd.append(
-                        "(am start ${modePrefix}-p ${slot.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
+                        "(am start -p ${slot.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
                         "monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
                     )
                 }
