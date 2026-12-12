@@ -105,6 +105,22 @@ object AppUpdater {
         return if (!driveId.isNullOrEmpty()) "https://drive.google.com/uc?export=download&id=$driveId" else u
     }
 
+    @Suppress("DEPRECATION")
+    private fun getInstalledVersionCode(c: Context): Long {
+        return runCatching {
+            val pi = c.packageManager.getPackageInfo(c.packageName, 0)
+            if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+        }.getOrDefault(0L)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getArchiveVersionCode(c: Context, apkPath: String): Long {
+        return runCatching {
+            val pi = c.packageManager.getPackageArchiveInfo(apkPath, 0) ?: return@runCatching 0L
+            if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+        }.getOrDefault(0L)
+    }
+
     @Synchronized
     fun checkAndInstall(c: Context, force: Boolean = false): String {
         if (updating) return "Update already in progress."
@@ -113,9 +129,11 @@ object AppUpdater {
             val prefs = c.getSharedPreferences("pilot_cfg", Context.MODE_PRIVATE)
             val customRaw = PilotCore.getUpdateUrl(c)
             val lastTag = prefs.getString("last_upd_tag", "") ?: ""
+            val installedVerCode = getInstalledVersionCode(c)
 
             var downloadUrl = ""
             var newTag = ""
+            var remoteVerCode = 0L
 
             if (customRaw.isNotEmpty()) {
                 downloadUrl = normalizeUrl(customRaw)
@@ -143,6 +161,11 @@ object AppUpdater {
                     return "No release found (paste a Google Drive APK link or make repo public)."
                 }
                 val json = JSONObject(body)
+                val relBody = json.optString("body", "")
+                val relName = json.optString("name", "")
+                remoteVerCode = Regex("""versionCode\s*=\s*(\d+)""").find(relBody)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: Regex("""#(\d+)\b""").find(relName)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: 0L
                 val assets = json.optJSONArray("assets")
                 if (assets != null && assets.length() > 0) {
                     val a = assets.getJSONObject(0)
@@ -152,15 +175,35 @@ object AppUpdater {
             }
 
             if (downloadUrl.isEmpty()) return "Invalid update URL."
-            if (!force && newTag.isNotEmpty() && newTag == lastTag) {
-                return "Already up to date (${PilotCore.APP_VERSION})."
+
+            // Layer 1 (zero-byte check): If GitHub release versionCode <= installed versionCode, NEVER download!
+            if (customRaw.isEmpty() && remoteVerCode > 0L && installedVerCode > 0L && remoteVerCode <= installedVerCode) {
+                if (newTag.isNotEmpty() && newTag != lastTag) {
+                    prefs.edit().putString("last_upd_tag", newTag).apply()
+                }
+                return "Already up to date (${PilotCore.APP_VERSION} #$installedVerCode)."
             }
 
-            PilotCore.log("[UPD] Downloading APK (current ${PilotCore.APP_VERSION})...")
+            if (!force && newTag.isNotEmpty() && newTag == lastTag) {
+                return "Already up to date (${PilotCore.APP_VERSION} #$installedVerCode)."
+            }
+
+            PilotCore.log("[UPD] Downloading APK (current ${PilotCore.APP_VERSION} #$installedVerCode)...")
             val apkFile = File(c.cacheDir, "pilot_update.apk")
             if (!downloadBinary(downloadUrl, apkFile)) {
                 PilotCore.log("[UPD] Download failed or invalid APK.")
                 return "Download failed or link is not a public APK."
+            }
+
+            // Layer 2 (APK manifest check): Verify downloaded APK is actually newer than installed app
+            val apkVerCode = getArchiveVersionCode(c, apkFile.absolutePath)
+            if (customRaw.isEmpty() && apkVerCode > 0L && installedVerCode > 0L && apkVerCode <= installedVerCode) {
+                apkFile.delete()
+                if (newTag.isNotEmpty()) {
+                    prefs.edit().putString("last_upd_tag", newTag).apply()
+                }
+                PilotCore.log("[UPD] Skipped install — already running latest (${PilotCore.APP_VERSION} #$installedVerCode)")
+                return "Already up to date (${PilotCore.APP_VERSION} #$installedVerCode)."
             }
 
             val tmpPath = "/data/local/tmp/pilot_upd.apk"
@@ -287,7 +330,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.4.15"
+    const val APP_VERSION = "v1.4.16"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"

@@ -40,9 +40,20 @@ jobs:
           name: pilot-apk
           path: app/build/outputs/apk/debug/app-debug.apk
 
+      - name: Read App Version
+        id: ver
+        run: |
+          VC=$(grep -E 'versionCode[[:space:]]+[0-9]+' app/build.gradle | head -n 1 | awk '{print $2}')
+          VN=$(grep -E 'versionName[[:space:]]+"[^"]+"' app/build.gradle | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "code=${VC:-0}" >> "$GITHUB_OUTPUT"
+          echo "name=${VN:-0.0.0}" >> "$GITHUB_OUTPUT"
+
       - name: Publish Latest Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: latest
-          name: Pilot Latest Build
+          name: Pilot Latest Build (v${{ steps.ver.outputs.name }} #${{ steps.ver.outputs.code }})
+          body: |
+            versionCode=${{ steps.ver.outputs.code }}
+            versionName=${{ steps.ver.outputs.name }}
           files: app/build/outputs/apk/debug/app-debug.apk
