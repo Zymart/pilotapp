@@ -355,7 +355,7 @@ object Rejoiner {
      * Kills ONLY the exact package `pkg` (NEVER `killall -9`!).
      * Linux `/proc/<pid>/comm` is truncated to 15 chars, so `com.roblox.clienv/w/x/y` all share
      * `com.roblox.clie` — `killall -9 com.roblox.clienw` was killing EVERY Roblox clone at once!
-     * Matching full `/proc/[0-9]*/cmdline` guarantees sibling clones are 100% untouched.
+     * Matching full `/proc/<pid>/cmdline` guarantees sibling clones are 100% untouched.
      */
     fun buildExactStopPackageCmd(pkg: String): String =
         "am force-stop $pkg >/dev/null 2>&1; " +
