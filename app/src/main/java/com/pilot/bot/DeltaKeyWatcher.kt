@@ -43,6 +43,8 @@ object DeltaKeyWatcher {
     @Volatile private var peekLatch: CountDownLatch? = null
     @Volatile private var peekResult: String = ""
 
+    @Volatile private var redoBaseplateActive: Boolean = false
+
     fun onPeekClipboardResult(text: String) {
         peekResult = text.trim()
         peekLatch?.countDown()
@@ -561,6 +563,7 @@ object DeltaKeyWatcher {
                 )
                 clone.lastLaunchMs = launchTs
                 clone.lastPingMs = 0L
+                redoBaseplateActive = true
                 PilotCore.log("[DELTA-REDO] Launched $slotLabel (${clone.username}) on Baseplate -> waiting for Delta UI...")
 
                 val loadEnd = System.currentTimeMillis() + 18_000L
@@ -825,8 +828,69 @@ object DeltaKeyWatcher {
     }
 
     /**
-     * Activates a staff-provided Delta key inside a Roblox Delta clone (clipboard + input + Continue),
-     * then restarts all logged-in clones via Rejoiner.
+     * Enters `safeShellKey` ONCE into a single clone's Delta "Enter key" box and presses "Continue".
+     */
+    private fun enterKeyAndContinueInClone(appCtx: Context, clone: CloneSlot, safeShellKey: String) {
+        val slotLabel = clone.pkg.removePrefix("com.roblox.")
+        val box = resolveBestCloneContentBox(appCtx, clone.pkg, clone.targetBounds)
+        val contentTop = box.top
+        val contentW = box.width().coerceAtLeast(240)
+        val contentH = (box.bottom - contentTop).coerceAtLeast(160)
+
+        PilotCore.log("[DELTA-ACTIVATE] Entering key in $slotLabel (${clone.username}) box=[${box.left},${box.top},${box.right},${box.bottom}]")
+
+        // 0. Focus this clone safely by pressing the "Welcome Back!" header
+        val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
+        val focusY = (contentTop + (contentH * 0.210f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+        pressScreen(focusX, focusY, holdMs = 90)
+        runCatching { Thread.sleep(450L) }
+
+        // 1. Tap the "Enter key" textbox ONCE (exact pixel-measured rx=0.830, ry=0.467)
+        val xmlInput = findXmlNodeCenter(box) { cls, txt, desc ->
+            cls.contains("edittext") || txt.contains("enter key") || desc.contains("enter key")
+        }
+        val (ix, iy) = xmlInput ?: (
+            (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8) to
+                (contentTop + (contentH * 0.467f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+        )
+
+        // Focus EditText, clear any existing text, type key ONCE, press Enter/Done
+        SuShell.exec(
+            "input swipe $ix $iy $ix $iy 150; sleep 0.5; " +
+                "input keyevent --ctrl 29 >/dev/null 2>&1; input keyevent 123; input keyevent --longpress 67; sleep 0.2; " +
+                "input text '$safeShellKey'; sleep 0.35; " +
+                "input keyevent 66"
+        )
+        runCatching { Thread.sleep(550L) }
+
+        // 2. Press "Continue" button (exact pixel-measured rx=0.830, ry=0.580)
+        val xmlContinue = findXmlNodeCenter(box) { _, txt, desc ->
+            listOf(txt, desc).any {
+                it.contains("continue") || it.contains("verify") || it.contains("check key") || it.contains("activate")
+            }
+        }
+        val (cx, cy) = xmlContinue ?: (
+            (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8) to
+                (contentTop + (contentH * 0.580f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+        )
+        pressScreen(cx, cy, holdMs = 150)
+        runCatching { Thread.sleep(650L) }
+        // Second press slightly higher in case first tap dismissed soft keyboard
+        val cy2 = (contentTop + (contentH * 0.565f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+        pressScreen(cx, cy2, holdMs = 150)
+        // Wait for Delta to verify & save key inside this clone
+        runCatching { Thread.sleep(3_500L) }
+    }
+
+    /**
+     * Activates a staff-provided Delta key inside EVERY logged-in Roblox Delta clone
+     * (types key ONCE + clicks Continue in each clone), then unpauses/resumes Auto-Rejoiner.
+     *
+     * - If all logged-in clones are already running in the game (not on Baseplate), keys every
+     *   clone directly in place without killing them.
+     * - If some clones were killed (e.g. after "Redo Get Delta Key Link"), launches all logged-in
+     *   clones tiled into the configured game first, waits for Delta UI, then enters the key and
+     *   clicks Continue inside EVERY clone!
      */
     fun activateDeltaKeyAndRestartClones(ctx: Context, rawKey: String): Pair<Boolean, String> {
         val appCtx = ctx.applicationContext
@@ -835,118 +899,95 @@ object DeltaKeyWatcher {
             return false to "Invalid Delta key (must be at least 8 characters)."
         }
 
+        val clones = Rejoiner.discoverClones()
+            .sortedBy { it.pkg }
+            .filter { !it.paused && Rejoiner.hasLoggedInAccount(appCtx, it.pkg) }
+        if (clones.isEmpty()) {
+            return false to "No logged-in Roblox clone found on this device to activate Delta key."
+        }
+
         cancel()
         fetching.set(true)
-        try {
-            ensureClipboardAccess(appCtx)
-            setClipboard(appCtx, cleanKey)
-            PilotCore.log("[DELTA-ACTIVATE] Staff submitted Delta key -> activating on device...")
+        val safeShellKey = cleanKey.replace(Regex("[^A-Za-z0-9_\\-.:=]"), "")
 
-            val clones = Rejoiner.discoverClones()
-                .sortedBy { it.pkg }
-                .filter { !it.paused && Rejoiner.hasLoggedInAccount(appCtx, it.pkg) }
-            // Prefer an already-running logged-in clone (works even when Roblox 1 has no account logged in!)
-            val runningPkgs = SuShell.exec(
-                "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
-            ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-            val targetClone = clones.firstOrNull { it.pkg in runningPkgs }
-                ?: clones.firstOrNull()
-                ?: return false to "No logged-in Roblox clone found on this device to activate Delta key."
+        Thread {
+            var keyedCount = 0
+            try {
+                ensureClipboardAccess(appCtx)
+                setClipboard(appCtx, cleanKey)
+                PilotCore.log("[DELTA-ACTIVATE] Staff submitted Delta key -> applying to ALL ${clones.size} logged-in clone(s)...")
 
-            val (rawW, rawH) = PilotCore.getDisplaySize(appCtx)
-            val fullW = max(rawW, rawH)
-            val fullH = min(rawW, rawH)
-            val (_, headerH, statusBarH) = Rejoiner.getFloatingMetrics(appCtx)
-            val cleanFullRect = Rect(4, max(statusBarH, 24) + headerH + 2, fullW - 4, fullH - 6)
+                val runningPkgs = SuShell.exec(
+                    "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
+                ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
 
-            Rejoiner.restoreNativeWindowingDefaults()
-            val isRunning = SuShell.exec("pidof ${targetClone.pkg} 2>/dev/null").isNotBlank()
-            if (!isRunning) {
-                Rejoiner.syncAppClonerBounds(targetClone.pkg, cleanFullRect)
-                SuShell.exec(
-                    "(am start --windowingMode 1 -p ${targetClone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1 || " +
-                        "am start -p ${targetClone.pkg} -a android.intent.action.VIEW -d 'roblox://placeId=$BASEPLATE_PLACE_ID' >/dev/null 2>&1)"
-                )
-                runCatching { Thread.sleep(13_000L) }
-            }
+                val allAlreadyRunning = clones.all { it.pkg in runningPkgs } && !redoBaseplateActive
+                redoBaseplateActive = false
 
-            val box = resolveBestCloneContentBox(appCtx, targetClone.pkg, cleanFullRect)
-            val contentTop = box.top
-            val contentW = box.width().coerceAtLeast(280)
-            val contentH = (box.bottom - contentTop).coerceAtLeast(160)
+                if (!allAlreadyRunning) {
+                    // Some clones were closed or running Baseplate from Redo:
+                    // Cleanly tile & launch ALL logged-in clones into the configured target game first!
+                    PilotCore.log("[DELTA-ACTIVATE] Launching all ${clones.size} clone(s) into target game in tiled positions...")
+                    Rejoiner.killAllRobloxInstances()
+                    runCatching { Thread.sleep(400L) }
+                    Rejoiner.purgeFreeformStacksAndTasks(clones.map { it.pkg })
 
-            // 0. Focus the target clone safely by pressing the "Welcome Back!" header
-            val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
-            val focusY = (contentTop + (contentH * 0.210f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-            pressScreen(focusX, focusY, holdMs = 90)
-            runCatching { Thread.sleep(420L) }
+                    val info = Rejoiner.getLiveDisplayInfo(appCtx)
+                    val rects = Rejoiner.computeSmartRects(clones.size, info.landW, info.landH, appCtx)
+                    val cfg = Rejoiner.loadConfig(appCtx)
+                    val targetUri = cfg.privateServerLinks.split(",", "\n").map { it.trim() }.firstOrNull { it.startsWith("http", true) }
+                        ?: cfg.targetPlaceId.trim().takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }?.let { "roblox://placeId=$it" }
+                        ?: "roblox://placeId=$BASEPLATE_PLACE_ID"
 
-            // 1. Focus the Delta "Enter key" text box (exact measured rx=0.830, ry=0.467)
-            val xmlInput = findXmlNodeCenter(box) { cls, txt, desc ->
-                cls.contains("edittext") || txt.contains("enter key") || desc.contains("enter key")
-            }
-            val inputTargets = if (xmlInput != null) {
-                listOf(xmlInput)
-            } else {
-                listOf(
-                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.467f).toInt()),
-                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.440f).toInt()),
-                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.495f).toInt())
-                )
-            }
+                    clones.forEachIndexed { idx, slot ->
+                        val r = rects[idx]
+                        slot.targetBounds = r
+                        Rejoiner.syncAppClonerBounds(slot.pkg, r)
+                        SuShell.exec(
+                            "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p ${slot.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
+                                "am start --activity-clear-task --activity-new-task -p ${slot.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
+                                "am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1)"
+                        )
+                        slot.lastLaunchMs = System.currentTimeMillis()
+                        slot.lastPingMs = 0L
+                        runCatching { Thread.sleep(1_400L) }
+                        Rejoiner.ensureCloneTaskFullscreen(slot.pkg)
+                    }
 
-            val safeShellKey = cleanKey.replace(Regex("[^A-Za-z0-9_\\-.:=]"), "")
-            for ((ix, iy) in inputTargets) {
-                SuShell.exec(
-                    "input swipe $ix $iy $ix $iy 140; sleep 0.35; " +
-                    "input keyevent 123; input keyevent --longpress 67; sleep 0.15; " +
-                    "input text '$safeShellKey'; sleep 0.25; " +
-                    "input keyevent 66"
-                )
-                runCatching { Thread.sleep(450L) }
-            }
-
-            // 2. Press Continue / Verify / Check Key button (exact measured rx=0.830, ry=0.580)
-            val xmlContinue = findXmlNodeCenter(box) { _, txt, desc ->
-                listOf(txt, desc).any {
-                    it.contains("continue") || it.contains("verify") || it.contains("check key") || it.contains("activate")
+                    // Wait for Roblox + Delta "Welcome Back!" panel to load across all launched clones
+                    PilotCore.log("[DELTA-ACTIVATE] Waiting 18s for Delta key panel to load on all ${clones.size} clone(s)...")
+                    runCatching { Thread.sleep(18_000L) }
                 }
-            }
-            val continueTargets = if (xmlContinue != null) {
-                listOf(xmlContinue)
-            } else {
-                listOf(
-                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.580f).toInt()),
-                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.555f).toInt()),
-                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.605f).toInt())
-                )
-            }
-            for ((cx, cy) in continueTargets) {
-                pressScreen(cx, cy, holdMs = 150)
-                runCatching { Thread.sleep(550L) }
+
+                // Enter the Delta key ONCE + click Continue in EVERY logged-in clone!
+                for (clone in clones) {
+                    // Skip a clone only if it is already actively pinging Lua bridge (already keyed!)
+                    if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
+                        PilotCore.log("[DELTA-ACTIVATE] ${clone.pkg.removePrefix("com.roblox.")} already keyed & running bridge — skipping")
+                        keyedCount++
+                        continue
+                    }
+                    enterKeyAndContinueInClone(appCtx, clone, safeShellKey)
+                    keyedCount++
+                }
+            } finally {
+                fetching.set(false)
             }
 
-            // Wait for Delta to bind key to device HWID, then restart all clones
-            runCatching { Thread.sleep(5_500L) }
-        } finally {
-            fetching.set(false)
-        }
+            // Unpause & ensure Auto-Rejoiner watchdog is active (without killing the freshly keyed clones!)
+            val cfg = Rejoiner.loadConfig(appCtx)
+            PilotCore.setRejoinArmedOnDisk(true)
+            Rejoiner.saveConfig(appCtx, cfg.copy(enabled = true, deltaPlatoUrl = ""))
+            Rejoiner.setPaused(false)
+            PilotCore.onSlotsChanged?.invoke()
+            PilotCore.log("[DELTA-ACTIVATE] Entered key & pressed Continue on $keyedCount/${clones.size} clone(s) — Auto-Rejoiner RESUMED!")
+            PilotCore.onAlert?.invoke(
+                "✅ Delta Key Activated ($keyedCount/${clones.size} Clones)",
+                "Entered Delta key and pressed **Continue** inside all **$keyedCount** logged-in clone(s) on **${PilotCore.getCloud(appCtx)}**.\nAuto-Rejoiner is now **RESUMED**!"
+            )
+        }.apply { isDaemon = true; start() }
 
-        // Unpause Auto-Rejoiner, kill ALL Roblox clones, and auto-restart cleanly!
-        val cfg = Rejoiner.loadConfig(appCtx)
-        PilotCore.setRejoinArmedOnDisk(true)
-        Rejoiner.saveConfig(appCtx, cfg.copy(enabled = true, deltaPlatoUrl = ""))
-        Rejoiner.setPaused(false)
-        PilotCore.onSlotsChanged?.invoke()
-
-        val killed = Rejoiner.killAllRobloxInstances()
-        PilotCore.log("[DELTA-ACTIVATE] Key submitted -> killed $killed clone(s), unpaused & restarting Auto-Rejoiner...")
-        if (!Rejoiner.isRunning()) {
-            Rejoiner.start(appCtx)
-        } else {
-            Rejoiner.killAllAndStaggeredRejoin(appCtx, "Delta key activated by staff")
-        }
-        return true to "Delta key activated on **${PilotCore.getCloud(appCtx)}** — killed all clones, unpaused Auto-Rejoiner, and restarting all accounts automatically!"
+        return true to "Activating Delta key inside **all ${clones.size} logged-in clone(s)** on **${PilotCore.getCloud(appCtx)}** (Enter key + Continue on each clone, then resuming Auto-Rejoiner)..."
     }
 
     fun cleanBakFiles(): Int {
