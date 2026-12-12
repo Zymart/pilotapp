@@ -218,9 +218,10 @@ object AppUpdater {
             PilotCore.setRejoinArmedOnDisk(wasRejoinActive)
             prefs.edit().putString("last_upd_tag", newTag).commit()
 
-            PilotCore.log("[UPD] Launching detached OTA installer (rejoin=$wasRejoinActive)...")
+            PilotCore.log("[UPD] Launching fast detached OTA installer (rejoin=$wasRejoinActive)...")
             val scriptPath = "/data/local/tmp/pilot_do_install.sh"
             val logPath = "/data/local/tmp/pilot_upd.log"
+            val svcActionFlag = if (wasRejoinActive) "-a ${PilotService.ACTION_START_REJOIN}" else "-a ${PilotService.ACTION_RECONNECT_BOT}"
             val swapScript = """
                 #!/system/bin/sh
                 trap '' HUP PIPE INT TERM
@@ -229,12 +230,13 @@ object AppUpdater {
                 for cg in /acct/uid_0/tasks /sys/fs/cgroup/cgroup.procs /dev/cpuset/foreground/tasks /dev/stune/foreground/tasks; do
                   [ -w "${'$'}cg" ] && echo ${'$'}$ > "${'$'}cg" 2>/dev/null
                 done
-                sleep 1
+                sleep 0.3
                 rm -rf /data/local/tmp/pilot_prefs_bak
                 cp -rf /data/data/com.pilot.bot/shared_prefs /data/local/tmp/pilot_prefs_bak 2>/dev/null
                 sz=${'$'}(wc -c < "$tmpPath" 2>/dev/null | tr -dc '0-9')
                 echo "[UPD] APK size=${'$'}sz"
                 install_ok=0
+                did_clean=0
                 if [ -n "${'$'}sz" ] && [ "${'$'}sz" -gt 100000 ]; then
                   (cmd package install -r -d -g -S "${'$'}sz" < "$tmpPath" || pm install -r -d -g -S "${'$'}sz" < "$tmpPath") && install_ok=1
                 fi
@@ -243,8 +245,9 @@ object AppUpdater {
                 fi
                 if [ "${'$'}install_ok" -ne 1 ]; then
                   echo "[UPD] In-place failed; trying clean uninstall + install"
+                  did_clean=1
                   pm uninstall com.pilot.bot
-                  sleep 1
+                  sleep 0.5
                   if [ -n "${'$'}sz" ] && [ "${'$'}sz" -gt 100000 ]; then
                     (cmd package install -g -S "${'$'}sz" < "$tmpPath" || pm install -g -S "${'$'}sz" < "$tmpPath") && install_ok=1
                   fi
@@ -252,21 +255,25 @@ object AppUpdater {
                     (cmd package install -g "$tmpPath" || pm install -g "$tmpPath") && install_ok=1
                   fi
                 fi
-                echo "[UPD] install_ok=${'$'}install_ok"
+                echo "[UPD] install_ok=${'$'}install_ok did_clean=${'$'}did_clean"
                 rm -f "$tmpPath" "$scriptPath"
-                if [ -d /data/local/tmp/pilot_prefs_bak ]; then
+                if [ "${'$'}did_clean" -eq 1 ] && [ -d /data/local/tmp/pilot_prefs_bak ]; then
                   mkdir -p /data/data/com.pilot.bot/shared_prefs
                   cp -rf /data/local/tmp/pilot_prefs_bak/. /data/data/com.pilot.bot/shared_prefs/
                   uid=${'$'}(stat -c "%u:%g" /data/data/com.pilot.bot 2>/dev/null)
                   [ -n "${'$'}uid" ] && chown -R ${'$'}uid /data/data/com.pilot.bot/shared_prefs
-                  restorecon -RF /data/data/com.pilot.bot 2>/dev/null
-                  rm -rf /data/local/tmp/pilot_prefs_bak
+                  restorecon -RF /data/data/com.pilot.bot/shared_prefs 2>/dev/null
                 fi
-                sleep 1
+                rm -rf /data/local/tmp/pilot_prefs_bak
                 mkdir -p /data/data/com.pilot.bot/files
                 date +%s > /data/data/com.pilot.bot/files/pilot_heartbeat.ts 2>/dev/null
-                am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-                echo "[UPD] Done at ${'$'}(date)"
+                cmd appops set com.pilot.bot SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
+                cmd appops set com.pilot.bot READ_CLIPBOARD allow >/dev/null 2>&1
+                # Immediately start PilotService (continues flow & adopts running clones in <1s)
+                am start-foreground-service -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1
+                # Reopen Live Console UI cleanly behind/alongside any running Roblox clones
+                am start -n com.pilot.bot/.MainActivity --activity-no-animation >/dev/null 2>&1
+                echo "[UPD] Fast resume done at ${'$'}(date)"
             """.trimIndent()
             val localSh = File(c.cacheDir, "pilot_do_install.sh")
             localSh.writeText(swapScript)
@@ -330,7 +337,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.5.7"
+    const val APP_VERSION = "v1.5.8"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -5051,10 +5058,13 @@ class PilotService : Service() {
                 ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pilot::Lock")?.apply { acquire() }
         }
 
-        // Fast startup path: seed disk config, connect Hub (or fallback direct bot), and start Rejoiner if armed
+        // Fast parallel startup path: connect Hub AND resume Rejoiner immediately in parallel!
         Thread {
             runCatching { PilotCore.tryAutoSeedFromDisk(this) }
             runCatching { ensureTransportConnected(forceReconnect = false) }
+        }.apply { isDaemon = true; start() }
+
+        Thread {
             runCatching {
                 val cfg = Rejoiner.loadConfig(this)
                 val shouldStartRejoin = cfg.enabled || PilotCore.isRejoinArmedOnDisk()
