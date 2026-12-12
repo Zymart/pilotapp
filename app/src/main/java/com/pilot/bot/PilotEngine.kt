@@ -252,9 +252,12 @@ object PilotCore {
     private const val SHARED_SYNC_PATH = "/sdcard/pilot_sync.txt"
     private const val REJOIN_ARMED_PATH = "/sdcard/pilot_rejoin_armed.flag"
     private const val KEY_POOL_PATH = "/sdcard/pilot_keypool.json"
-    private const val GUARDIAN_SCRIPT = "/data/local/tmp/pilot_guardian.sh"
-    private const val GUARDIAN_STOP_FLAG = "/data/local/tmp/pilot_guardian.stop"
-    private const val HEARTBEAT_FILE = "/data/local/tmp/pilot_heartbeat.ts"
+    private const val GUARDIAN_SCRIPT = "/data/local/tmp/pilot_watchdog.sh"
+    private const val GUARDIAN_STOP_FLAG = "/data/local/tmp/pilot_watchdog.stop"
+    private const val HEARTBEAT_FILE = "/data/data/com.pilot.bot/files/pilot_heartbeat.ts"
+    private const val LEGACY_GUARDIAN_SCRIPT = "/data/local/tmp/pilot_guardian.sh"
+    private const val LEGACY_GUARDIAN_STOP_FLAG = "/data/local/tmp/pilot_guardian.stop"
+    private const val LEGACY_HEARTBEAT_FILE = "/data/local/tmp/pilot_heartbeat.ts"
 
     var logs = "Engine $APP_VERSION initialized.\n"
     var onLog: (() -> Unit)? = null
@@ -353,23 +356,49 @@ object PilotCore {
         return res
     }
 
+    /**
+     * Heartbeat lives in the app's OWN data dir (always writable by the app, readable by root).
+     * Never needs su, so it can't get stuck behind the synchronized SuShell lock â€” this is what
+     * previously let the old guardian think the app was frozen and force-stop it on open.
+     */
     fun touchHeartbeat() {
         val now = System.currentTimeMillis()
         val prev = lastHeartbeatWriteMs.get()
         if (now - prev < 3_000L) return
         if (!lastHeartbeatWriteMs.compareAndSet(prev, now)) return
-
-        val tsStr = (now / 1000L).toString()
-        val wroteDirect = runCatching {
-            File(HEARTBEAT_FILE).writeText(tsStr)
-            true
-        }.getOrDefault(false)
-
-        if (!wroteDirect) {
-            Thread {
-                runCatching { SuShell.exec("echo $tsStr > '$HEARTBEAT_FILE' 2>/dev/null") }
-            }.apply { isDaemon = true; start() }
+        runCatching {
+            val f = File(HEARTBEAT_FILE)
+            f.parentFile?.mkdirs()
+            val tmp = File(f.parentFile, "pilot_heartbeat.tmp")
+            tmp.writeText((now / 1000L).toString())
+            if (!tmp.renameTo(f)) {
+                runCatching { f.delete() }
+                tmp.renameTo(f)
+            }
         }
+    }
+
+    /** One-shot root command in its own su process (does NOT share the SuShell lock). */
+    fun suOneShot(cmd: String, timeoutSec: Long = 12L): String {
+        return runCatching {
+            val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+            val out = StringBuilder()
+            val reader = Thread {
+                runCatching { p.inputStream.bufferedReader().forEachLine { out.append(it).append('\n') } }
+            }.apply { isDaemon = true; start() }
+            val deadline = System.currentTimeMillis() + timeoutSec * 1000L
+            var finished = false
+            while (System.currentTimeMillis() < deadline) {
+                val done = runCatching { p.exitValue(); true }.getOrDefault(false)
+                if (done) { finished = true; break }
+                Thread.sleep(80L)
+            }
+            if (!finished) {
+                runCatching { p.destroy() }
+            }
+            reader.join(500L)
+            out.toString().trim()
+        }.getOrDefault("")
     }
 
     fun startService(c: Context) {
@@ -396,63 +425,67 @@ object PilotCore {
     }
 
     fun startRootGuardian(c: Context) {
-        val myPid = android.os.Process.myPid()
+        if (!guardianInstalledThisProcess.compareAndSet(false, true)) return
         touchHeartbeat()
+        val myPid = android.os.Process.myPid()
         val guardSh = """
             #!/system/bin/sh
             trap '' HUP PIPE INT TERM
-            echo ${'$'}$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
-            echo ${'$'}$ > /dev/cpuset/background/tasks 2>/dev/null
             echo -900 > /proc/${'$'}$/oom_score_adj 2>/dev/null
             rm -f '$GUARDIAN_STOP_FLAG'
+            sleep 20
 
             while [ ! -f '$GUARDIAN_STOP_FLAG' ]; do
-              sleep 5
+              sleep 10
               [ -f '$GUARDIAN_STOP_FLAG' ] && exit 0
 
               pid=${'$'}(pidof com.pilot.bot)
-              now=${'$'}(date +%s)
-              hb=${'$'}(cat '$HEARTBEAT_FILE' 2>/dev/null | tr -dc '0-9')
-              [ -z "${'$'}hb" ] && hb=${'$'}now
-              diff=${'$'}((now - hb))
-
               if [ -z "${'$'}pid" ]; then
-                date +%s > '$HEARTBEAT_FILE'
-                chmod 666 '$HEARTBEAT_FILE' 2>/dev/null
+                rm -f '$HEARTBEAT_FILE' 2>/dev/null
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-              elif [ "${'$'}diff" -gt 90 ]; then
+                sleep 30
+                continue
+              fi
+
+              echo -800 > /proc/${'$'}pid/oom_score_adj 2>/dev/null
+              hb=${'$'}(cat '$HEARTBEAT_FILE' 2>/dev/null | tr -dc '0-9')
+              [ -z "${'$'}hb" ] && continue
+              now=${'$'}(date +%s)
+              diff=${'$'}((now - hb))
+              # Only treat as frozen after 4 full minutes without any heartbeat
+              if [ "${'$'}diff" -gt 240 ]; then
                 am force-stop com.pilot.bot >/dev/null 2>&1
-                sleep 1
-                date +%s > '$HEARTBEAT_FILE'
-                chmod 666 '$HEARTBEAT_FILE' 2>/dev/null
+                rm -f '$HEARTBEAT_FILE' 2>/dev/null
+                sleep 2
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-              else
-                echo -800 > /proc/${'$'}pid/oom_score_adj 2>/dev/null
+                sleep 30
               fi
             done
         """.trimIndent()
-        val local = File(c.cacheDir, "pilot_guardian.sh")
+        val local = File(c.cacheDir, "pilot_watchdog.sh")
         local.writeText(guardSh)
-        val needFreshStart = guardianInstalledThisProcess.compareAndSet(false, true)
-        SuShell.exec(
+        suOneShot(
+            // Retire the legacy guardian (22s/90s force-stop) from older APKs for good
+            "touch '$LEGACY_GUARDIAN_STOP_FLAG' 2>/dev/null; " +
+            "pkill -f 'pilot_guardian[.]sh' 2>/dev/null; " +
+            "rm -f '$LEGACY_GUARDIAN_SCRIPT' '$LEGACY_HEARTBEAT_FILE' 2>/dev/null; " +
+            "pkill -f 'pilot_watchdog[.]sh' 2>/dev/null; " +
             "echo -800 > /proc/$myPid/oom_score_adj 2>/dev/null; " +
             "rm -f '$GUARDIAN_STOP_FLAG'; " +
-            "date +%s > '$HEARTBEAT_FILE'; chmod 666 '$HEARTBEAT_FILE' 2>/dev/null; " +
-            "cp '${local.absolutePath}' '$GUARDIAN_SCRIPT' && chmod 755 '$GUARDIAN_SCRIPT'" +
-            (if (needFreshStart) "; pkill -f pilot_guardian.sh 2>/dev/null" else "")
+            "cp '${local.absolutePath}' '$GUARDIAN_SCRIPT' && chmod 755 '$GUARDIAN_SCRIPT'"
         )
         local.delete()
-
-        val existing = SuShell.exec("pgrep -f pilot_guardian.sh 2>/dev/null").trim()
-        if (existing.isEmpty()) {
-            runCatching {
-                ProcessBuilder("su", "-c", "setsid sh '$GUARDIAN_SCRIPT' </dev/null >/dev/null 2>&1 &").start()
-            }
+        runCatching {
+            ProcessBuilder("su", "-c", "setsid sh '$GUARDIAN_SCRIPT' </dev/null >/dev/null 2>&1 &").start()
         }
     }
 
     fun stopRootGuardian() {
-        SuShell.exec("touch '$GUARDIAN_STOP_FLAG' && pkill -f pilot_guardian.sh 2>/dev/null")
+        guardianInstalledThisProcess.set(false)
+        suOneShot(
+            "touch '$GUARDIAN_STOP_FLAG' '$LEGACY_GUARDIAN_STOP_FLAG' 2>/dev/null; " +
+            "pkill -f 'pilot_watchdog[.]sh' 2>/dev/null; pkill -f 'pilot_guardian[.]sh' 2>/dev/null"
+        )
     }
 
     fun isKeyHost(c: Context): Boolean {

@@ -55,4 +55,49 @@ object CrashGuard {
         runCatching { f.delete() }
         return txt
     }
+
+    /**
+     * Android 11+: asks the system WHY the app's last process died
+     * (crash, ANR, force-stop by root, low memory, native signal...).
+     * Returns "" if the last exit was normal or already reported.
+     */
+    fun describeLastExit(ctx: Context): String {
+        if (android.os.Build.VERSION.SDK_INT < 30) return ""
+        return runCatching {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            val info = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 1).firstOrNull() ?: return ""
+            val prefs = ctx.getSharedPreferences("pilot_crashguard", Context.MODE_PRIVATE)
+            if (prefs.getLong("last_exit_ts", 0L) == info.timestamp) return ""
+            prefs.edit().putLong("last_exit_ts", info.timestamp).apply()
+
+            val reason = when (info.reason) {
+                android.app.ApplicationExitInfo.REASON_CRASH -> "CRASH (Java)"
+                android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH (native)"
+                android.app.ApplicationExitInfo.REASON_ANR -> "ANR (UI froze)"
+                android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW MEMORY"
+                android.app.ApplicationExitInfo.REASON_SIGNALED -> "KILLED BY SIGNAL"
+                android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "FORCE-STOPPED"
+                android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE RESOURCE USE"
+                android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INIT FAILURE"
+                android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY DIED"
+                android.app.ApplicationExitInfo.REASON_PACKAGE_UPDATED -> return "" // normal after installing APK
+                android.app.ApplicationExitInfo.REASON_EXIT_SELF,
+                android.app.ApplicationExitInfo.REASON_USER_STOPPED,
+                android.app.ApplicationExitInfo.REASON_OTHER,
+                android.app.ApplicationExitInfo.REASON_UNKNOWN -> return ""
+                else -> "REASON ${info.reason}"
+            }
+            val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(info.timestamp))
+            var trace = ""
+            if (info.reason == android.app.ApplicationExitInfo.REASON_ANR) {
+                trace = runCatching {
+                    info.traceInputStream?.bufferedReader()?.use { r ->
+                        r.lineSequence().take(45).joinToString("\n")
+                    }.orEmpty()
+                }.getOrDefault("")
+            }
+            "Last close @ $stamp: $reason — ${info.description.orEmpty()}" +
+                (if (trace.isNotBlank()) "\n$trace" else "")
+        }.getOrDefault("")
+    }
 }

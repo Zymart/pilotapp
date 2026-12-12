@@ -134,6 +134,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val lastCrash = CrashGuard.consumeLastCrash(this)
+        val lastExit = CrashGuard.describeLastExit(this)
 
         val uiOk = runCatching {
             PilotCore.touchHeartbeat()
@@ -142,13 +143,16 @@ class MainActivity : Activity() {
             loadFieldsFromPrefs()
         }
         if (uiOk.isFailure) {
-            showSafeModeScreen(uiOk.exceptionOrNull(), lastCrash)
+            showSafeModeScreen(uiOk.exceptionOrNull(), (lastExit + "\n" + lastCrash).trim())
             return
         }
 
-        if (lastCrash.isNotBlank()) {
+        if (lastExit.isNotBlank()) {
+            PilotCore.log("[EXIT-REPORT] " + lastExit.take(2500))
+            showCrashReportDialog(lastExit, lastCrash)
+        } else if (lastCrash.isNotBlank()) {
             PilotCore.log("[CRASH-REPORT] Previous crash:\n" + lastCrash.take(1500))
-            toast("Recovered from a previous crash — see Logs tab")
+            showCrashReportDialog("", lastCrash)
         }
 
         // Seed shared disk config off the UI thread so startup never stutters
@@ -214,6 +218,26 @@ class MainActivity : Activity() {
             if (::rootLayout.isInitialized) {
                 rootLayout.invalidate()
             }
+        }
+    }
+
+    private fun showCrashReportDialog(exitInfo: String, crashTrace: String) {
+        val body = buildString {
+            if (exitInfo.isNotBlank()) append(exitInfo.take(2500)).append("\n\n")
+            if (crashTrace.isNotBlank()) append(crashTrace.take(2500))
+        }.trim()
+        if (body.isEmpty()) return
+        runCatching {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Why the app closed last time")
+                .setMessage(body)
+                .setPositiveButton("Copy") { _, _ ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("PilotCrash", body))
+                    toast("Copied — send it to the developer")
+                }
+                .setNegativeButton("Close", null)
+                .show()
         }
     }
 
