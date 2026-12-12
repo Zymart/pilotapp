@@ -1114,63 +1114,33 @@ object DeltaKeyWatcher {
     }
 
     /**
-     * Writes the Delta key directly into `Delta/Internals/Cache/license` across shared storage
-     * AND every installed Roblox clone's Delta cache folder, kills all Roblox instances first
-     * so nothing overwrites the file on exit, then immediately rejoins all clones!
-     * ZERO UI clicking, ZERO misclicks!
+     * Finds the EXISTING `Delta/Internals/Cache` folder on shared storage (never creates new
+     * folders anywhere!) and writes `safeKey` directly into the `license` file inside it.
+     * Returns the written file path, or empty string if the folder does not exist.
      */
-    private fun writeDeltaLicenseFiles(safeKey: String): Int {
+    private fun writeDeltaLicenseFile(safeKey: String): String {
         val sh = """
-            cnt=0
-            write_lic() {
-              dir="${'$'}1"
-              mkdir -p "${'$'}dir" 2>/dev/null || return
-              printf '%s' '$safeKey' > "${'$'}dir/license" && chmod 666 "${'$'}dir/license" 2>/dev/null && cnt=${'$'}((cnt + 1))
-              # Also overwrite any pre-existing *license* file inside this Cache folder (e.g. license.txt)
-              for ef in "${'$'}dir"/*license* "${'$'}dir"/*License*; do
-                [ -f "${'$'}ef" ] || continue
-                [ "${'$'}ef" = "${'$'}dir/license" ] && continue
-                printf '%s' '$safeKey' > "${'$'}ef" && chmod 666 "${'$'}ef" 2>/dev/null && cnt=${'$'}((cnt + 1))
-              done
-            }
-
-            # 1. Primary shared Delta folder: /storage/emulated/0/Delta/Internals/Cache/license
-            write_lic "/storage/emulated/0/Delta/Internals/Cache"
-
-            # 2. Per-clone Delta folders (Android/data/<pkg>/files/Delta/Internals/Cache & /data/data/<pkg>)
-            for p in ${'$'}(pm list packages 2>/dev/null | grep 'com.roblox.clie' | sed 's/package://'); do
-              if [ -d "/storage/emulated/0/Android/data/${'$'}p" ]; then
-                write_lic "/storage/emulated/0/Android/data/${'$'}p/files/Delta/Internals/Cache"
-                if [ -d "/storage/emulated/0/Android/data/${'$'}p/Delta" ]; then
-                  write_lic "/storage/emulated/0/Android/data/${'$'}p/Delta/Internals/Cache"
-                fi
-              fi
-              if [ -d "/data/data/${'$'}p/files/Delta" ]; then
-                write_lic "/data/data/${'$'}p/files/Delta/Internals/Cache"
-                uid=${'$'}(stat -c '%u:%g' "/data/data/${'$'}p" 2>/dev/null)
-                [ -n "${'$'}uid" ] && chown -R ${'$'}uid "/data/data/${'$'}p/files/Delta/Internals/Cache" 2>/dev/null
-              fi
-            done
-
-            # 3. Any other existing Internals/Cache folder under /storage/emulated/0/Delta
-            for d in ${'$'}(find /storage/emulated/0/Delta -maxdepth 4 -type d -name 'Cache' 2>/dev/null); do
-              case "${'$'}d" in *Internals/Cache)
-                [ "${'$'}d" = "/storage/emulated/0/Delta/Internals/Cache" ] && continue
-                write_lic "${'$'}d"
-                ;;
-              esac
-            done
-
-            echo "WRITTEN:${'$'}cnt"
+            dir="/storage/emulated/0/Delta/Internals/Cache"
+            if [ ! -d "${'$'}dir" ]; then
+              found=${'$'}(find /storage/emulated/0 -maxdepth 4 -type d -ipath '*/Delta/Internals/Cache' 2>/dev/null | head -n 1)
+              [ -n "${'$'}found" ] && dir="${'$'}found"
+            fi
+            if [ -d "${'$'}dir" ]; then
+              lic=${'$'}(find "${'$'}dir" -maxdepth 1 -type f -iname 'license*' 2>/dev/null | head -n 1)
+              target="${'$'}{lic:-${'$'}dir/license}"
+              printf '%s' '$safeKey' > "${'$'}target" && chmod 666 "${'$'}target" 2>/dev/null && echo "WRITTEN:${'$'}target"
+            else
+              echo "NOT_FOUND"
+            fi
         """.trimIndent()
         val out = SuShell.exec(sh)
-        return Regex("""WRITTEN:(\d+)""").find(out)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return Regex("""WRITTEN:(.+)""").find(out)?.groupValues?.get(1)?.trim().orEmpty()
     }
 
     /**
-     * File-based Delta key activation (ZERO screen clicks!):
-     *   1. Kills ALL Roblox clone instances so Delta cannot overwrite the cache file on exit.
-     *   2. Writes the key directly into `Delta/Internals/Cache/license` (shared + all clone paths).
+     * File-based Delta key activation (ZERO screen clicks, ZERO folder creation!):
+     *   1. Kills ALL Roblox clone instances so Delta cannot overwrite the license file on exit.
+     *   2. Finds the existing `Delta/Internals/Cache` folder and writes the key into its `license` file.
      *   3. Clears pending Delta link state, unpauses Auto-Rejoiner, and rejoins ALL logged-in clones!
      */
     fun activateDeltaKeyAndRestartClones(ctx: Context, rawKey: String): Pair<Boolean, String> {
@@ -1190,19 +1160,26 @@ object DeltaKeyWatcher {
         fetching.set(true)
         fetchStartedMs = System.currentTimeMillis()
 
-        // Step 1: Kill all Roblox clones & Chrome FIRST so license file write is 100% atomic and clean
+        // Step 1: Kill all Roblox clones & Chrome FIRST so license file write is atomic
         killDistractingApps()
         val killedCount = Rejoiner.killAllRobloxInstances()
         runCatching { Thread.sleep(350L) }
 
-        // Step 2: Write key directly into Delta/Internals/Cache/license everywhere
-        val writtenCount = writeDeltaLicenseFiles(safeKey)
-        setClipboard(appCtx, safeKey)
-        PilotCore.log("[DELTA-KEY] Killed $killedCount clone(s) & wrote key to $writtenCount Delta/Internals/Cache/license file(s)!")
-
-        // Step 3: Clear pending state, unpause & rejoin all logged-in clones immediately!
+        // Step 2: Find existing Delta/Internals/Cache and overwrite license file (NEVER creates new folders!)
+        val writtenPath = writeDeltaLicenseFile(safeKey)
         fetching.set(false)
         fetchStartedMs = 0L
+
+        if (writtenPath.isEmpty()) {
+            PilotCore.log("[DELTA-KEY] Could not find existing Delta/Internals/Cache folder on /storage/emulated/0!")
+            return false to "Could not find existing `Delta/Internals/Cache` folder on **${PilotCore.getCloud(appCtx)}** (no folders created)."
+        }
+
+        setClipboard(appCtx, safeKey)
+        val shortPath = writtenPath.removePrefix("/storage/emulated/0/")
+        PilotCore.log("[DELTA-KEY] Killed $killedCount clone(s) & pasted key into $shortPath!")
+
+        // Step 3: Clear pending state, unpause & rejoin all logged-in clones immediately!
         clearPendingSentLink(appCtx)
 
         val cfg = Rejoiner.loadConfig(appCtx)
@@ -1217,12 +1194,12 @@ object DeltaKeyWatcher {
                 if (!Rejoiner.isRunning()) {
                     Rejoiner.start(appCtx)
                 } else {
-                    Rejoiner.killAllAndStaggeredRejoin(appCtx, "Delta key written to license -> rejoining all")
+                    Rejoiner.killAllAndStaggeredRejoin(appCtx, "Delta key pasted in license -> rejoining all")
                 }
             }
         }.apply { isDaemon = true; start() }
 
-        val msg = "Wrote Delta key directly to **`Delta/Internals/Cache/license`** (`$writtenCount` file(s)), killed **$killedCount** clone(s), and rejoining all logged-in clones now!"
+        val msg = "Pasted Delta key into **`$shortPath`**, killed **$killedCount** clone(s), and rejoining all logged-in clones now!"
         PilotCore.onAlert?.invoke("✅ Delta Key Installed (${PilotCore.getCloud(appCtx)})", msg)
         return true to msg
     }
