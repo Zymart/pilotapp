@@ -330,7 +330,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.5.0"
+    const val APP_VERSION = "v1.5.1"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -1597,6 +1597,106 @@ object PilotCore {
             } else {
                 rawFile
             }
+        }.getOrDefault(rawFile)
+    }
+
+    /**
+     * Temporarily maximizes a tiled App Cloner FloatingApp window to full screen (via its exact
+     * TouchListenerTop `[ □ ]` maximize button: `x = rect.right - 1.40 * headerH`,
+     * `y = rect.top - 0.50 * headerH`, guaranteed safe from Close button at `right - 1.0 * headerH`),
+     * takes a crisp full-screen screenshot WITHOUT disturbing any other clones, and immediately
+     * restores the clone back to its exact normal size and position!
+     */
+    @Synchronized
+    fun captureMaximizedCloneScreenshot(c: Context, pkg: String): Pair<File?, String> {
+        val isRunning = SuShell.exec("pidof $pkg 2>/dev/null").isNotBlank()
+        if (!isRunning) {
+            return captureFullScreen(c) to "Full Screen (App Closed)"
+        }
+
+        Rejoiner.hold3dRenderForScreenshot(10_000L)
+        if (Rejoiner.loadConfig(c).render3dOff) {
+            runCatching { Thread.sleep(1_800L) }
+        }
+
+        val info = Rejoiner.getLiveDisplayInfo(c)
+        val headerH = info.headerH
+        val origRect = findOuterWindowBounds(pkg)
+            ?: readAppClonerSavedBounds(pkg)
+            ?: Rejoiner.slots[pkg]?.targetBounds
+
+        val alreadyFull = origRect == null || (
+            origRect.width() >= info.landW - 64 &&
+                origRect.height() >= info.landH - info.headerH - info.statusBarH - 64
+            )
+
+        if (alreadyFull) {
+            val rawFile = captureFullScreenRaw(c) ?: return null to "Capture Failed"
+            val outFile = if (origRect != null) cropToCloneWindow(c, rawFile, pkg, explicitBounds = origRect) else encodeDiscordJpegFromRaw(c, rawFile)
+            return outFile to "Full Screen"
+        }
+
+        val orig = origRect!!
+        // Exact TouchListenerTop hitbox from Rolbox Delta Global secondary.dex:
+        //   Close button:    [rect.right - 1.0 * headerH, rect.right]
+        //   Maximize button: [rect.right - 1.8 * headerH, rect.right - 1.0 * headerH] -> center = right - 1.40 * headerH
+        val titleY = (orig.top - (headerH * 0.50f).toInt()).coerceIn(6, info.landH - 6)
+        val titleMidX = ((orig.left + orig.right) / 2).coerceIn(orig.left + 12, (orig.right - headerH * 2).coerceAtLeast(orig.left + 12))
+        val maxX = (orig.right - (headerH * 1.40f).toInt()).coerceIn(orig.left + 8, orig.right - headerH - 4)
+
+        log("[CHECKSTATUS] Maximizing ${pkg.removePrefix("com.roblox.")} from [${orig.left},${orig.top},${orig.right},${orig.bottom}] via tap ($maxX,$titleY)")
+        // Focus title bar safely first (brings window to top without triggering close/maximize), then tap Maximize [□]
+        SuShell.exec("input tap $titleMidX $titleY")
+        runCatching { Thread.sleep(220L) }
+        SuShell.exec("input tap $maxX $titleY")
+        runCatching { Thread.sleep(650L) }
+
+        var maxRect = findOuterWindowBounds(pkg)
+        var didMaximize = maxRect != null && (maxRect.width() > orig.width() + 60 || maxRect.height() > orig.height() + 60)
+        if (!didMaximize) {
+            SuShell.exec("input tap $maxX $titleY")
+            runCatching { Thread.sleep(650L) }
+            maxRect = findOuterWindowBounds(pkg)
+            didMaximize = maxRect != null && (maxRect.width() > orig.width() + 60 || maxRect.height() > orig.height() + 60)
+        }
+
+        if (!didMaximize) {
+            log("[CHECKSTATUS] Maximize tap did not expand window -> falling back to window crop")
+            val rawFile = captureFullScreenRaw(c) ?: return null to "Capture Failed"
+            return cropToCloneWindow(c, rawFile, pkg, explicitBounds = orig) to "Window Crop"
+        }
+
+        // Let Roblox redraw 1-2 crisp full-screen frames before capturing
+        runCatching { Thread.sleep(380L) }
+        val rawFile = captureFullScreenRaw(c)
+
+        // Immediately restore the clone back to its exact normal size & position via the same [□] button
+        val curMax = maxRect!!
+        val restY = (curMax.top - (headerH * 0.50f).toInt()).coerceIn(6, info.landH - 6)
+        val restX = (curMax.right - (headerH * 1.40f).toInt()).coerceIn(curMax.left + 8, curMax.right - headerH - 4)
+        SuShell.exec("input tap $restX $restY")
+        runCatching { Thread.sleep(450L) }
+        val afterRect = findOuterWindowBounds(pkg)
+        if (afterRect != null && (afterRect.width() > orig.width() + 60 || afterRect.height() > orig.height() + 60)) {
+            SuShell.exec("input tap $restX $restY")
+            runCatching { Thread.sleep(350L) }
+        }
+        log("[CHECKSTATUS] Restored ${pkg.removePrefix("com.roblox.")} back to normal size & position")
+
+        if (rawFile == null) return null to "Capture Failed"
+        val outFile = cropToCloneWindow(c, rawFile, pkg, explicitBounds = curMax)
+        return outFile to "Full-Screen (Auto-Maximized & Restored)"
+    }
+
+    private fun encodeDiscordJpegFromRaw(c: Context, rawFile: File): File {
+        return runCatching {
+            val bmp = BitmapFactory.decodeFile(rawFile.absolutePath) ?: return@runCatching rawFile
+            val jpg = encodeDiscordJpeg(c, bmp, "clone")
+            bmp.recycle()
+            if (jpg != null) {
+                rawFile.delete()
+                jpg
+            } else rawFile
         }.getOrDefault(rawFile)
     }
 

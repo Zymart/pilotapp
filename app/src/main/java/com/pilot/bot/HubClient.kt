@@ -516,13 +516,8 @@ class HubClient(private val ctx: Context) {
                 val acc = matches.first()
                 val slot = Rejoiner.slots[acc.pkg]
                 val now = System.currentTimeMillis()
-                val isInGame = slot?.reportedOnline == true || (slot != null && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 90_000L)
-                val nativeImg = if (isInGame) PilotCore.captureNativeRobloxScreenshot(ctx, acc.pkg, acc.user, timeoutMs = 3_000L) else null
-                val (fallbackImg, modeLabel) = if (nativeImg != null) {
-                    (nativeImg as File?) to "Roblox In-Game Capture"
-                } else {
-                    PilotCore.captureCloneWindowScreenshot(ctx, acc.pkg, alreadyWaitedFor3d = isInGame)
-                }
+                val (shotImg, modeLabel) = PilotCore.captureMaximizedCloneScreenshot(ctx, acc.pkg)
+                val fallbackImg = shotImg ?: PilotCore.captureNativeRobloxScreenshot(ctx, acc.pkg, acc.user, timeoutMs = 2_800L)
 
                 val pingAgo = if (slot != null && slot.lastPingMs > 0L) "${(now - slot.lastPingMs) / 1000L}s ago" else "N/A"
                 val fields = mutableListOf(
