@@ -69,7 +69,7 @@ data class RejoinConfig(
     val deltaPlatoUrl: String = "",
     val startupGraceSec: Int = 120,
     val pingTimeoutSec: Int = 300,
-    val staggerDelaySec: Int = 2
+    val staggerDelaySec: Int = 5
 )
 
 object Rejoiner {
@@ -256,7 +256,7 @@ object Rejoiner {
             deltaPlatoUrl = p.getString("rj_delta_url", "").orEmpty(),
             startupGraceSec = p.getInt("rj_startup_grace", 120).coerceIn(120, 360),
             pingTimeoutSec = p.getInt("rj_ping_timeout", 300).coerceIn(180, 600),
-            staggerDelaySec = p.getInt("rj_stagger_sec", 2).coerceIn(1, 10)
+            staggerDelaySec = p.getInt("rj_stagger_sec", 5).coerceIn(3, 12)
         )
     }
 
@@ -1757,7 +1757,17 @@ object Rejoiner {
                     }
                     0, 1 -> {
                         slot.notInGameChecks++
-                        if (slot.notInGameChecks >= 4) {
+                        if (slot.notInGameChecks == 2) {
+                            // WARM NUDGE FIRST (DO NOT KILL!): if Roblox dropped the cold-start deep link
+                            // and landed on Home, sending the direct-join intent into the ALREADY WARM app
+                            // joins the game in ~5 seconds without rebooting or losing cache!
+                            val deepLink = buildLaunchUri(cfg, slot)
+                            if (deepLink.isNotBlank()) {
+                                PilotCore.log("[REJOINER] ${slot.username} on Home/Loading (${slot.memMb}MB) -> sending warm direct-join nudge (no kill!)")
+                                SuShell.exec(buildDirectLaunchShell(slot.pkg, deepLink))
+                            }
+                            slot.gameState = "Joining Game..."
+                        } else if (slot.notInGameChecks >= 4) {
                             val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed 4x by Roblox API)"
                             else "Not in game / Disconnected (${slot.memMb}MB, confirmed 4x by Roblox API)"
                             slot.status = "OFFLINE"
@@ -1766,8 +1776,9 @@ object Rejoiner {
                             slot.gameState = if (presence == 1) "Stuck on Home" else "Disconnected"
                             slot.lastKickReason = reasonDesc.take(160)
                             PilotCore.log("[REJOINER] ${slot.username} $reasonDesc -> rejoining!")
-                            notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
-                            queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = true)
+                            notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone")
+                            // Do NOT wipe cache on simple Home/disconnect rejoin so relaunch stays fast & consistent
+                            queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = false)
                             continue
                         } else {
                             slot.gameState = if (presence == 1) "Joining (${slot.notInGameChecks}/4)..." else "Loading (${slot.notInGameChecks}/4)..."
@@ -1805,41 +1816,45 @@ object Rejoiner {
         }
     }
 
+    /**
+     * Post-launch consistency check — NEVER kills a running/booting clone!
+     * 1. After 6s, retries ONLY if a clone's process completely failed to spawn (Android dropped intent).
+     * 2. After 14s more (20s total), if a clone landed on Roblox Home instead of joining (common when
+     *    cold-booting multiple clones), sends ONE gentle warm direct-join deep-link nudge WITHOUT killing it!
+     */
     private fun postVerifyLaunchedClones(ctx: Context, launched: List<CloneSlot>, expectedLaunchGen: Long) {
         if (launched.isEmpty()) return
-        // Give slower UGPhones 4.5s to spawn processes & Activity surfaces before verifying — NEVER kill a booting clone!
-        if (!sleepWhileLaunchActive(4_500L, expectedLaunchGen)) return
+        if (!sleepWhileLaunchActive(6_000L, expectedLaunchGen)) return
         val cfg = loadConfig(ctx)
-        val infoChk = getLiveDisplayInfo(ctx)
         val alivePkgs = listRunningRobloxPackages()
         for (slot in launched) {
             if (forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return
             ensureCloneTaskFullscreen(slot.pkg)
             if (slot.pkg !in alivePkgs) {
-                // Retry ONCE immediately ONLY if Android completely dropped the launch intent (process dead!)
-                PilotCore.log("[REJOINER-FAST] ${slot.pkg.removePrefix("com.roblox.")} didn't start -> retrying immediately!")
+                PilotCore.log("[REJOINER] ${slot.pkg.removePrefix("com.roblox.")} didn't start -> retrying once!")
                 slot.targetBounds?.let { syncAppClonerBounds(slot.pkg, it) }
-                SuShell.exec(buildDirectLaunchShell(slot.pkg, buildLaunchUri(cfg, slot)))
+                SuShell.exec(
+                    buildDirectLaunchShell(slot.pkg, buildLaunchUri(cfg, slot)) +
+                        "; p=\$(pidof ${slot.pkg} 2>/dev/null); for i in \$p; do echo -800 > /proc/\$i/oom_score_adj 2>/dev/null; done"
+                )
                 slot.lastLaunchMs = System.currentTimeMillis()
-                continue
             }
-            val live = PilotCore.findLiveActivityWindowBounds(slot.pkg)
-            val targetRect = slot.targetBounds
-            if (live != null && targetRect != null) {
-                // ONLY snap back if the clone genuinely escaped off the visible screen edges
-                val isOffScreen = live.right > infoChk.landW + 28 ||
-                    live.left < -20 ||
-                    live.bottom > infoChk.landH + 28
-                if (isOffScreen) {
-                    PilotCore.log("[ARRANGE-FIX] ${slot.pkg.removePrefix("com.roblox.")} off-screen $live (target $targetRect) -> snapping inside screen!")
-                    SuShell.exec("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null; sleep 0.2")
-                    purgeFreeformStacksAndTasks(listOf(slot.pkg))
-                    syncAppClonerBounds(slot.pkg, targetRect)
-                    SuShell.exec(buildDirectLaunchShell(slot.pkg, buildLaunchUri(cfg, slot)))
-                    if (sleepWhileLaunchActive(900L, expectedLaunchGen)) {
-                        ensureCloneTaskFullscreen(slot.pkg)
-                    }
-                    slot.lastLaunchMs = System.currentTimeMillis()
+        }
+
+        // Wait until ~22s after batch launch so cold Splash finishes, then warm-nudge any clone still on Roblox Home!
+        if (!sleepWhileLaunchActive(16_000L, expectedLaunchGen)) return
+        val aliveWarm = listRunningRobloxPackages()
+        for (slot in launched) {
+            if (forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return
+            if (slot.pkg !in aliveWarm) continue
+            if (slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L) continue
+            val presence = checkRobloxPresence(slot, requireAuth = true)
+            if (presence == 1) {
+                val deepLink = buildLaunchUri(cfg, slot)
+                if (deepLink.isNotBlank()) {
+                    PilotCore.log("[REJOINER] ${slot.username} landed on Home after cold boot -> sending warm direct-join intent!")
+                    SuShell.exec(buildDirectLaunchShell(slot.pkg, deepLink))
+                    if (!sleepWhileLaunchActive(2_000L, expectedLaunchGen)) return
                 }
             }
         }
@@ -1933,11 +1948,11 @@ object Rejoiner {
 
             if (launchedOk) {
                 if (isBatchItem) {
-                    // Clean 2s stagger prevents simultaneous 3x RAM spikes from triggering Android 10 lmkd OOM kills!
-                    val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(2, 6) * 1_000L)
+                    // Calm 5s stagger between clones so each clone finishes ActivityProtocolLaunch cleanly without CPU/RAM contention!
+                    val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(3, 12) * 1_000L)
                     sleepWhileLaunchActive(staggerMs, expectedLaunchGen)
                 } else {
-                    // Single-clone rejoin: verify fullscreen & on-screen bounds right away
+                    // Single-clone rejoin: verify it spawned & warm-nudge if it landed on Home (NEVER kills booting clone!)
                     postVerifyLaunchedClones(ctx, listOf(slot), expectedLaunchGen)
                 }
             }

@@ -11,8 +11,8 @@ android {
         applicationId "com.pilot.bot"
         minSdk 24
         targetSdk 34
-        versionCode 35
-        versionName "1.6.8"
+        versionCode 36
+        versionName "1.6.9"
     }
 
     compileOptions {
