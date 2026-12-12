@@ -287,7 +287,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.4.9"
+    const val APP_VERSION = "v1.4.10"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -1303,45 +1303,57 @@ object PilotCore {
 
     fun findOuterWindowBounds(pkg: String): Rect? {
         val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
-        val taskRectRx = Regex("""\b(?:mBounds|bounds|mLastNonFullscreenBounds)=Rect\((\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\)""")
-        var bestOuter: Rect? = null
-        var bestArea = 0
+        val activityHeaderRx = Regex("""\b${Regex.escape(pkg)}/""")
+        var bestActivity: Rect? = null
+        var bestActivityArea = 0
+        var bestBaseApp: Rect? = null
+        var bestBaseAppArea = 0
 
         val winDump = SuShell.exec("dumpsys window windows 2>/dev/null")
         if (winDump.isNotEmpty()) {
-            for (block in winDump.split("Window #")) {
+            for (block in winDump.split("Window #").drop(1)) {
                 if (!pkgRx.containsMatchIn(block)) continue
                 if (block.contains("SurfaceView")) continue
                 if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8") || block.contains("isVisible=false")) continue
 
+                // CRITICAL: Skip App Cloner FloatingWindowManager's full-screen mOverlayView & edge touch overlays!
+                // Those have ty=APPLICATION_OVERLAY / ty=2038 / width=-1 height=-1 and previously fooled
+                // DeltaKeyWatcher and /checkstatus into thinking the clone covered the full screen.
+                if (block.contains("APPLICATION_OVERLAY") ||
+                    block.contains("SYSTEM_ALERT") ||
+                    block.contains("SYSTEM_OVERLAY") ||
+                    block.contains("ty=2038") ||
+                    block.contains("ty=2002") ||
+                    block.contains("ty=2003") ||
+                    block.contains("ty=2006") ||
+                    block.contains("ty=2010")
+                ) {
+                    continue
+                }
+
                 val rect = parseWindowRectFromBlock(block) ?: continue
                 val area = rect.width() * rect.height()
-                if (area > bestArea) {
-                    bestArea = area
-                    bestOuter = rect
+                val header = block.lineSequence().firstOrNull().orEmpty()
+                val isActivityWin = activityHeaderRx.containsMatchIn(header) || activityHeaderRx.containsMatchIn(block)
+                val isBaseApp = block.contains("ty=BASE_APPLICATION") || block.contains("ty=APPLICATION") || block.contains("ty=1 ")
+
+                if (isActivityWin) {
+                    if (area > bestActivityArea) {
+                        bestActivityArea = area
+                        bestActivity = rect
+                    }
+                } else if (isBaseApp) {
+                    if (area > bestBaseAppArea) {
+                        bestBaseAppArea = area
+                        bestBaseApp = rect
+                    }
                 }
             }
         }
-        if (bestOuter != null) return bestOuter
+        if (bestActivity != null) return bestActivity
+        if (bestBaseApp != null) return bestBaseApp
 
-        val actDump = SuShell.exec("dumpsys activity activities 2>/dev/null")
-        for (block in actDump.split(Regex("""Task(?:Record)?\{"""))) {
-            if (!pkgRx.containsMatchIn(block)) continue
-            for (rm in taskRectRx.findAll(block)) {
-                val l = rm.groupValues[1].toIntOrNull() ?: 0
-                val t = rm.groupValues[2].toIntOrNull() ?: 0
-                val r = rm.groupValues[3].toIntOrNull() ?: 0
-                val b = rm.groupValues[4].toIntOrNull() ?: 0
-                val w = r - l
-                val h = b - t
-                if (w >= 140 && h >= 140 && (w * h) > bestArea) {
-                    bestArea = w * h
-                    bestOuter = Rect(l, t, r, b)
-                }
-            }
-        }
-        if (bestOuter != null) return bestOuter
-
+        // Fallback to exact App Cloner FloatingWindowManager saved rect (`app_cloner_current_window_*`)
         return readAppClonerSavedBounds(pkg)
     }
 

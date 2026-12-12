@@ -442,53 +442,68 @@ object Rejoiner {
     }
 
     /**
-     * Destroys stale Android 10 freeform stacks (`windowingMode=5`) and resets any cached
+     * Destroys stale Android 10 freeform stacks (`windowingMode=5`) and resets EVERY cached
      * Roblox `TaskRecord` back to `WINDOWING_MODE_FULLSCREEN (1)` so Android 10 NEVER reuses
      * an old freeform task with a white DecorCaptionView bar or double-offset X coordinate!
      */
     fun purgeFreeformStacksAndTasks(targetPkgs: List<String> = emptyList()) {
         restoreNativeWindowingDefaults(force = true)
-        val dump = SuShell.exec(
-            "am stack list 2>/dev/null; echo '===ACT==='; dumpsys activity activities 2>/dev/null | grep -E 'Stack #|TaskRecord\\{|windowingMode=|com\\.roblox\\.clien' | head -n 120"
-        )
+        val stackList = SuShell.exec("am stack list 2>/dev/null; cmd activity stack list 2>/dev/null")
+        val actDump = SuShell.exec("dumpsys activity activities 2>/dev/null")
         val cmds = mutableListOf<String>()
 
-        // 1. Remove any Android 10 Freeform stack (`windowingMode=5` or `freeform`)
-        val stackBlockRx = Regex("""Stack(?:\s+id=|\s+#)(\d+)[^\n]*""")
-        for (line in dump.lines()) {
-            if (line.contains("windowingMode=5") || line.contains("freeform", ignoreCase = true)) {
-                stackBlockRx.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { sid ->
-                    cmds.add("am stack remove $sid >/dev/null 2>&1; cmd activity stack remove $sid >/dev/null 2>&1")
+        // 1. Parse FULL multi-line stack blocks (in Android 10, `freeform` / `windowingMode=5`
+        //    and `com.roblox.clien*` appear on lines BELOW `Stack id=N` / `Stack #N`).
+        val stackIds = linkedSetOf<Int>()
+        val idStartRx = Regex("""^(\d+)""")
+        for (src in listOf(stackList, actDump)) {
+            for (block in src.split(Regex("""Stack(?:\s+id=|\s+#)""")).drop(1)) {
+                val sid = idStartRx.find(block.trimStart())?.groupValues?.get(1)?.toIntOrNull() ?: continue
+                if (sid <= 1) continue // never touch home/root stack 0 or 1
+                val chunk = block.take(900)
+                val isFreeform = chunk.contains("windowingMode=5") ||
+                    chunk.contains("mWindowingMode=freeform", ignoreCase = true) ||
+                    chunk.contains("freeform", ignoreCase = true)
+                val hasRoblox = chunk.contains("com.roblox.clien")
+                if (isFreeform || hasRoblox) {
+                    stackIds.add(sid)
                 }
             }
         }
 
-        // 2. Force every Roblox clone TaskRecord back to WINDOWING_MODE_FULLSCREEN (1)
+        // 2. Unconditionally force EVERY Roblox clone TaskRecord back to WINDOWING_MODE_FULLSCREEN (1)
         val pkgs = if (targetPkgs.isNotEmpty()) targetPkgs else discoverClones().map { it.pkg }
+        val taskIds = linkedSetOf<Int>()
         for (pkg in pkgs) {
-            val tid = PilotCore.findTaskId(pkg)
-            if (tid != null) {
-                cmds.add("am task set-windowing-mode $tid 1 >/dev/null 2>&1; cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1")
-            }
+            PilotCore.findTaskId(pkg)?.let { taskIds.add(it) }
+        }
+        // Also catch any taskId referenced next to com.roblox.clien in stackList
+        val taskLineRx = Regex("""taskId[=:]\s*(\d+)[^\n]*com\.roblox\.clien""")
+        for (m in taskLineRx.findAll(stackList)) {
+            m.groupValues[1].toIntOrNull()?.let { taskIds.add(it) }
+        }
+
+        for (tid in taskIds) {
+            cmds.add("am task set-windowing-mode $tid 1 >/dev/null 2>&1; cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1")
+        }
+        for (sid in stackIds) {
+            cmds.add("am stack remove $sid >/dev/null 2>&1; cmd activity stack remove $sid >/dev/null 2>&1")
         }
 
         if (cmds.isNotEmpty()) {
             SuShell.exec(cmds.distinct().joinToString("; "))
+            PilotCore.log("[ARRANGE] Purged ${stackIds.size} freeform/stale stack(s) & reset ${taskIds.size} task(s) to fullscreen")
         }
     }
 
     /**
-     * Verifies after launch that Android 10 did not reopen the clone inside a freeform task (`mode 5`).
-     * If it did, immediately switches the task to `WINDOWING_MODE_FULLSCREEN (1)` so the white bar
-     * and off-screen double-offset vanish immediately.
+     * Unconditionally resets the clone's TaskRecord to `WINDOWING_MODE_FULLSCREEN (1)` right after
+     * launch (no-op if already fullscreen; immediately strips Android 10's white DecorCaptionView bar
+     * and fixes off-screen double-offset X if the task reopened in freeform mode 5).
      */
     fun ensureCloneTaskFullscreen(pkg: String) {
         val tid = PilotCore.findTaskId(pkg) ?: return
-        val check = SuShell.exec("dumpsys activity activities 2>/dev/null | grep -E '#$tid\\b|taskId=$tid\\b' -A 3 | head -n 6")
-        if (check.contains("windowingMode=5") || check.contains("freeform", ignoreCase = true)) {
-            SuShell.exec("am task set-windowing-mode $tid 1 >/dev/null 2>&1; cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1")
-            PilotCore.log("[ARRANGE] Reset ${pkg.removePrefix("com.roblox.")} (#$tid) from freeform -> fullscreen task")
-        }
+        SuShell.exec("am task set-windowing-mode $tid 1 >/dev/null 2>&1; cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1")
     }
 
     private fun buildFullscreenLaunchShell(pkg: String, deepLink: String): String {
@@ -1366,24 +1381,19 @@ object Rejoiner {
             }
 
             // Never pinged since launch:
-            // Auto-detect Delta "Welcome Back!" key prompt when a clone is In-Game for 45s+
-            // with zero Lua bridge pings across all clones (Delta blocks autoexec until keyed!).
+            // Auto-detect Delta "Welcome Back!" key prompt when a clone has loaded into Roblox
+            // (40s+ since launch, >=240MB RAM) with zero Lua bridge pings on this slot!
             if (cfg.autoGetDeltaKey &&
-                sinceLaunch >= 45_000L &&
+                sinceLaunch >= 40_000L &&
                 slot.lastPingMs == 0L &&
-                lastAnyBridgePingMs < slot.lastLaunchMs &&
                 !DeltaKeyWatcher.isFetching() &&
-                (now - lastAutoDeltaCheckMs) >= 600_000L &&
-                slot.memMb >= 220
+                (now - lastAutoDeltaCheckMs) >= 120_000L &&
+                slot.memMb >= 240
             ) {
-                val presence = checkRobloxPresence(slot)
-                slot.lastPresenceCheckMs = now
-                if (presence == 2) {
-                    lastAutoDeltaCheckMs = now
-                    PilotCore.log("[DELTA-KEY] ${slot.username} In-Game (${sinceLaunch / 1000L}s) with no Lua ping -> auto-clicking Receive Key!")
-                    DeltaKeyWatcher.tryAutoCaptureOnRunningClone(ctx, slot)
-                    return
-                }
+                lastAutoDeltaCheckMs = now
+                PilotCore.log("[DELTA-KEY] ${slot.username} running (${sinceLaunch / 1000L}s, ${slot.memMb}MB) with no Lua ping -> auto-clicking Receive Key!")
+                DeltaKeyWatcher.tryAutoCaptureOnRunningClone(ctx, slot)
+                return
             }
 
             // Wait until startupGraceSec (default 180s) unless CPU completely deadlocked past 120s AND server confirms not In-Game.

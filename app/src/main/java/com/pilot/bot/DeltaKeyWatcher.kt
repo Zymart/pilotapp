@@ -130,6 +130,34 @@ object DeltaKeyWatcher {
         }.apply { isDaemon = true; start() }
     }
 
+    private fun readClipboardViaRoot(): String {
+        val raw = SuShell.exec(
+            "(service call clipboard 2 s16 com.android.shell i32 0 2>/dev/null; " +
+                "service call clipboard 2 s16 com.android.shell 2>/dev/null)"
+        )
+        if (raw.isBlank()) return ""
+        // Decode UTF-16LE bytes directly from Parcel hex dump: 0x00000000: 00740068 00700074 ...
+        val bytes = mutableListOf<Byte>()
+        for (line in raw.lines()) {
+            val colon = line.indexOf(':')
+            if (colon < 0) continue
+            val hexPart = line.substring(colon + 1).substringBefore('\'')
+            for (word in Regex("""\b([0-9a-fA-F]{8})\b""").findAll(hexPart)) {
+                val v = word.groupValues[1].toLongOrNull(16) ?: continue
+                bytes.add((v and 0xFF).toByte())
+                bytes.add(((v shr 8) and 0xFF).toByte())
+                bytes.add(((v shr 16) and 0xFF).toByte())
+                bytes.add(((v shr 24) and 0xFF).toByte())
+            }
+        }
+        if (bytes.size >= 16) {
+            val decoded = runCatching { String(bytes.toByteArray(), Charsets.UTF_16LE) }.getOrDefault("")
+            val urlHit = Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!${'$'}&'()*+,;=%-]+""").find(decoded)?.value?.trim().orEmpty()
+            if (urlHit.isNotEmpty()) return urlHit
+        }
+        return Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!${'$'}&'()*+,;=%-]+""").find(raw)?.value?.trim().orEmpty()
+    }
+
     fun readClipboard(ctx: Context): String {
         ensureClipboardAccess(ctx)
         var result = ""
@@ -145,6 +173,9 @@ object DeltaKeyWatcher {
             latch.countDown()
         }
         latch.await(1200, TimeUnit.MILLISECONDS)
+        if (result.isBlank()) {
+            result = readClipboardViaRoot()
+        }
         return result
     }
 
@@ -246,8 +277,89 @@ object DeltaKeyWatcher {
     }
 
     /**
+     * Taps Delta's right-docked "Receive Key" button on an already-running clone.
+     * Coordinates verified pixel-by-pixel on Rolbox Delta Global:
+     *   - Welcome Back header (focus tap): rx=0.830, ry=0.210
+     *   - Enter key box:                   rx=0.830, ry=0.467
+     *   - Continue button:                 rx=0.830, ry=0.580
+     *   - Receive Key button:              rx=0.830, ry=0.680 (span 0.646..0.712)
+     */
+    private fun tapReceiveKeyInRunningCloneSync(appCtx: Context, slot: CloneSlot, gen: Long): Boolean {
+        val slotLabel = slot.pkg.removePrefix("com.roblox.")
+        val box = PilotCore.findOuterWindowBounds(slot.pkg)
+            ?: slot.targetBounds
+            ?: run {
+                val info = Rejoiner.getLiveDisplayInfo(appCtx)
+                Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
+            }
+
+        val contentTop = box.top
+        val contentW = box.width().coerceAtLeast(240)
+        val contentH = (box.bottom - contentTop).coerceAtLeast(160)
+
+        PilotCore.log("[DELTA-KEY] Focusing $slotLabel box=[${box.left},${box.top},${box.right},${box.bottom}] (${contentW}x${contentH})")
+
+        // 1. Focus the FloatingApp window safely by tapping the "Welcome Back!" header text
+        val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
+        val focusY = (contentTop + (contentH * 0.210f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+        SuShell.exec("input tap $focusX $focusY")
+        if (!sleepSafe(380L, gen)) return false
+
+        // 2. Clear clipboard & logcat right before clicking Receive Key
+        setClipboard(appCtx, "")
+        detectedPortalUrl = ""
+        SuShell.exec("logcat -c 2>/dev/null")
+
+        // 3. Try XML match inside this clone's exact window bounds first
+        val xmlBtn = findReceiveKeyXmlButton(box)
+        if (xmlBtn != null) {
+            SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
+            if (!sleepSafe(950L, gen)) return false
+            val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
+            if (caught.isNotEmpty()) {
+                SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                lastSentUrl = ""
+                notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
+                return true
+            }
+        }
+
+        // 4. Tap exact measured Receive Key coordinates (rx=0.830, ry=0.680 + tight neighborhood)
+        val quickPoints = listOf(
+            0.830f to 0.680f,
+            0.830f to 0.655f,
+            0.830f to 0.705f,
+            0.785f to 0.680f,
+            0.875f to 0.680f,
+            0.830f to 0.630f,
+            0.830f to 0.730f
+        )
+
+        for ((rx, ry) in quickPoints) {
+            if (cancelFlag.get() || fetchGen.get() != gen) return false
+            val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 8, box.right - 8)
+            val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+            PilotCore.log("[DELTA-KEY] Tap Receive Key $slotLabel @ ($tx,$ty) [rx=$rx,ry=$ry]")
+            SuShell.exec("input tap $tx $ty")
+
+            val waitEnd = System.currentTimeMillis() + 900L
+            while (System.currentTimeMillis() < waitEnd) {
+                val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
+                if (caught.isNotEmpty()) {
+                    SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
+                    lastSentUrl = ""
+                    notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
+                    return true
+                }
+                if (!sleepSafe(300L, gen)) return false
+            }
+        }
+        return false
+    }
+
+    /**
      * Automatically taps Delta's right-docked "Receive Key" button on an already-running clone
-     * (without restarting other clones!) when Auto-Rejoiner detects the account is In-Game
+     * (without restarting other clones!) when Auto-Rejoiner detects a clone is running
      * with no Lua bridge ping. Copies the link to clipboard (kills Chrome if opened) and sends
      * it to Discord with the Put Delta Key button.
      */
@@ -258,74 +370,12 @@ object DeltaKeyWatcher {
         val gen = fetchGen.incrementAndGet()
 
         Thread {
-            var caughtAny = false
             try {
                 ensureClipboardAccess(appCtx)
-                val slotLabel = slot.pkg.removePrefix("com.roblox.")
-                val box = PilotCore.findOuterWindowBounds(slot.pkg)
-                    ?: slot.targetBounds
-                    ?: run {
-                        val info = Rejoiner.getLiveDisplayInfo(appCtx)
-                        Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
-                    }
-
-                // Focus this clone window gently by tapping its center-right area (inside Delta panel)
-                setClipboard(appCtx, "")
-                detectedPortalUrl = ""
-                SuShell.exec("logcat -c 2>/dev/null")
-
-                val contentTop = box.top
-                val contentW = box.width().coerceAtLeast(240)
-                val contentH = (box.bottom - contentTop).coerceAtLeast(180)
-
-                val quickPoints = listOf(
-                    0.835f to 0.61f,
-                    0.835f to 0.58f,
-                    0.835f to 0.64f,
-                    0.800f to 0.61f,
-                    0.870f to 0.61f,
-                    0.835f to 0.55f,
-                    0.835f to 0.67f,
-                    0.500f to 0.66f,
-                    0.420f to 0.66f
-                )
-
-                // First check UI XML for an exact "Receive Key" button inside this clone window
-                val xmlBtn = findReceiveKeyXmlButton(box)
-                if (xmlBtn != null) {
-                    SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
-                    if (!sleepSafe(950L, gen)) return@Thread
-                    val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
-                    if (caught.isNotEmpty()) {
-                        SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                        lastSentUrl = ""
-                        notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
-                        caughtAny = true
-                        return@Thread
-                    }
-                }
-
-                for ((rx, ry) in quickPoints) {
-                    if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
-                    val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 8, box.right - 8)
-                    val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-                    SuShell.exec("input tap $tx $ty")
-
-                    val waitEnd = System.currentTimeMillis() + 900L
-                    while (System.currentTimeMillis() < waitEnd) {
-                        val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
-                        if (caught.isNotEmpty()) {
-                            SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                            lastSentUrl = ""
-                            notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
-                            caughtAny = true
-                            return@Thread
-                        }
-                        if (!sleepSafe(300L, gen)) return@Thread
-                    }
-                }
-                if (!caughtAny) {
-                    PilotCore.log("[DELTA-KEY] Running-clone tap did not copy a link on $slotLabel (Delta may already be keyed or still loading)")
+                val ok = tapReceiveKeyInRunningCloneSync(appCtx, slot, gen)
+                if (!ok) {
+                    val slotLabel = slot.pkg.removePrefix("com.roblox.")
+                    PilotCore.log("[DELTA-KEY] No key link copied on $slotLabel yet (Delta may already be keyed or still loading)")
                 }
             } finally {
                 if (fetchGen.get() == gen) {
@@ -336,8 +386,9 @@ object DeltaKeyWatcher {
     }
 
     /**
-     * Launches an available logged-in Roblox Delta clone on Baseplate, taps Receive Key
-     * to capture the Delta key link, and sends it to the configured !setup Discord webhook.
+     * First tries clicking Receive Key on any already-running clone (instant, zero restart!).
+     * If none copied a link, launches an available logged-in clone on Baseplate, taps Receive Key
+     * to capture the Delta key link, and sends it to the configured Discord Delta Key channel.
      */
     fun fetchDeltaLinkAndNotify(ctx: Context) {
         val appCtx = ctx.applicationContext
@@ -368,24 +419,34 @@ object DeltaKeyWatcher {
                     return@Thread
                 }
 
+                // Step 1: Try tapping Receive Key on any already-running clone first (fast, no restart!)
+                val runningPkgs = SuShell.exec(
+                    "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
+                ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+                for (runningClone in availableClones.filter { it.pkg in runningPkgs }) {
+                    if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
+                    if (tapReceiveKeyInRunningCloneSync(appCtx, runningClone, gen)) {
+                        return@Thread
+                    }
+                }
+
                 val info = Rejoiner.getLiveDisplayInfo(appCtx)
                 val cleanFullRect = Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
 
-                // Exact Delta "Welcome Back!" right-docked panel coordinates first (x≈0.835, y≈0.61),
-                // followed by center-modal fallbacks in case Delta updates its UI layout.
+                // Exact pixel-measured Delta "Welcome Back!" Receive Key button (rx=0.830, ry=0.680),
+                // followed by tight neighborhood and center-modal fallbacks.
                 val relPoints = listOf(
-                    0.835f to 0.61f,
-                    0.835f to 0.58f,
-                    0.835f to 0.64f,
-                    0.800f to 0.61f,
-                    0.870f to 0.61f,
-                    0.835f to 0.55f,
-                    0.835f to 0.67f,
+                    0.830f to 0.680f,
+                    0.830f to 0.655f,
+                    0.830f to 0.705f,
+                    0.785f to 0.680f,
+                    0.875f to 0.680f,
+                    0.830f to 0.630f,
+                    0.830f to 0.730f,
                     0.42f to 0.66f,
                     0.50f to 0.66f,
-                    0.58f to 0.66f,
-                    0.44f to 0.72f,
-                    0.56f to 0.72f
+                    0.58f to 0.66f
                 )
 
                 Rejoiner.purgeFreeformStacksAndTasks(availableClones.map { it.pkg })
@@ -582,9 +643,15 @@ object DeltaKeyWatcher {
             val box = PilotCore.findOuterWindowBounds(targetClone.pkg) ?: cleanFullRect
             val contentTop = box.top
             val contentW = box.width().coerceAtLeast(280)
-            val contentH = (box.bottom - contentTop).coerceAtLeast(240)
+            val contentH = (box.bottom - contentTop).coerceAtLeast(160)
 
-            // 1. Focus the Delta "Enter key" text box (XML EditText or calibrated right-docked Welcome Back panel)
+            // 0. Focus the target clone safely by tapping the "Welcome Back!" header
+            val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
+            val focusY = (contentTop + (contentH * 0.210f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
+            SuShell.exec("input tap $focusX $focusY")
+            runCatching { Thread.sleep(380L) }
+
+            // 1. Focus the Delta "Enter key" text box (exact measured rx=0.830, ry=0.467)
             val xmlInput = findXmlNodeCenter(box) { cls, txt, desc ->
                 cls.contains("edittext") || txt.contains("enter key") || desc.contains("enter key")
             }
@@ -592,9 +659,9 @@ object DeltaKeyWatcher {
                 listOf(xmlInput)
             } else {
                 listOf(
-                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.40f).toInt()),
-                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.37f).toInt()),
-                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.43f).toInt()),
+                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.467f).toInt()),
+                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.440f).toInt()),
+                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.495f).toInt()),
                     (box.left + (contentW * 0.48f).toInt()) to (contentTop + (contentH * 0.48f).toInt())
                 )
             }
@@ -611,7 +678,7 @@ object DeltaKeyWatcher {
                 runCatching { Thread.sleep(450L) }
             }
 
-            // 2. Tap Continue / Verify / Check Key button (right-docked Welcome Back panel first)
+            // 2. Tap Continue / Verify / Check Key button (exact measured rx=0.830, ry=0.580)
             val xmlContinue = findXmlNodeCenter(box) { _, txt, desc ->
                 listOf(txt, desc).any {
                     it.contains("continue") || it.contains("verify") || it.contains("check key") || it.contains("activate")
@@ -621,9 +688,9 @@ object DeltaKeyWatcher {
                 listOf(xmlContinue)
             } else {
                 listOf(
-                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.51f).toInt()),
-                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.48f).toInt()),
-                    (box.left + (contentW * 0.835f).toInt()) to (contentTop + (contentH * 0.54f).toInt()),
+                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.580f).toInt()),
+                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.555f).toInt()),
+                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.605f).toInt()),
                     (box.left + (contentW * 0.58f).toInt()) to (contentTop + (contentH * 0.66f).toInt())
                 )
             }
