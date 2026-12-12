@@ -49,6 +49,7 @@ data class CloneSlot(
     @Volatile var frozenTicks: Int = 0,
     @Volatile var notInGameChecks: Int = 0,
     @Volatile var zeroFpsPings: Int = 0,
+    @Volatile var logoutStrikes: Int = 0,
     @Volatile var targetBounds: Rect? = null
 )
 
@@ -442,25 +443,31 @@ object Rejoiner {
     }
 
     /**
-     * Destroys stale Android 10 freeform stacks (`windowingMode=5`) and resets EVERY cached
-     * Roblox `TaskRecord` back to `WINDOWING_MODE_FULLSCREEN (1)` so Android 10 NEVER reuses
-     * an old freeform task with a white DecorCaptionView bar or double-offset X coordinate!
+     * Destroys ONLY stale Android 10 FREEFORM stacks (`windowingMode=5`) and resets cached
+     * Roblox `TaskRecord`s ONLY for `targetPkgs` — NEVER touching or removing fullscreen stacks
+     * of other currently-running Roblox clones!
      */
     fun purgeFreeformStacksAndTasks(targetPkgs: List<String> = emptyList()) {
         restoreNativeWindowingDefaults(force = true)
+        val targetSet = targetPkgs.toSet()
+        val aliveOtherPkgs = SuShell.exec(
+            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
+        ).lines().map { it.trim() }.filter { it.isNotEmpty() && it !in targetSet }.toSet()
+
         val stackList = SuShell.exec("am stack list 2>/dev/null; cmd activity stack list 2>/dev/null")
         val actDump = SuShell.exec("dumpsys activity activities 2>/dev/null")
         val cmds = mutableListOf<String>()
 
-        // 1. Parse FULL multi-line stack blocks in Android 10 (`freeform` / `windowingMode=5`
-        //    and `com.roblox.clien*` appear on lines BELOW `Stack id=N` / `Stack #N`).
+        // 1. Parse FULL multi-line stack blocks in Android 10.
+        //    CRITICAL: ONLY remove FREEFORM (`windowingMode=5`) stacks, and NEVER remove any stack
+        //    containing a currently alive non-target Roblox clone!
         val stackIds = linkedSetOf<Int>()
         var fullscreenStackId: Int? = null
         val idStartRx = Regex("""^(\d+)""")
         for (src in listOf(stackList, actDump)) {
             for (block in src.split(Regex("""Stack(?:\s+id=|\s+#)""")).drop(1)) {
                 val sid = idStartRx.find(block.trimStart())?.groupValues?.get(1)?.toIntOrNull() ?: continue
-                val chunk = block.take(1000)
+                val chunk = block.take(1200)
                 val isFreeform = chunk.contains("windowingMode=5") ||
                     chunk.contains("mWindowingMode=freeform", ignoreCase = true) ||
                     chunk.contains("freeform", ignoreCase = true)
@@ -468,27 +475,22 @@ object Rejoiner {
                 if (!isFreeform && !isHome && fullscreenStackId == null && sid > 0) {
                     fullscreenStackId = sid
                 }
-                if (sid <= 1 && !isFreeform) continue
-                val hasRoblox = chunk.contains("com.roblox.clien")
-                if (isFreeform || hasRoblox) {
-                    stackIds.add(sid)
-                }
+                if (!isFreeform) continue
+                // Never kill a stack that currently hosts another running Roblox clone
+                if (aliveOtherPkgs.any { chunk.contains(it) }) continue
+                stackIds.add(sid)
             }
         }
 
-        // 2. Collect every Roblox clone taskId
-        val pkgs = if (targetPkgs.isNotEmpty()) targetPkgs else discoverClones().map { it.pkg }
+        // 2. Collect taskIds ONLY for targetPkgs (never non-target running clones!)
+        val pkgs = if (targetPkgs.isNotEmpty()) targetPkgs else discoverClones().map { it.pkg }.filter { it !in aliveOtherPkgs }
         val taskIds = linkedSetOf<Int>()
         for (pkg in pkgs) {
             PilotCore.findTaskId(pkg)?.let { taskIds.add(it) }
         }
-        val taskLineRx = Regex("""taskId[=:]\s*(\d+)[^\n]*com\.roblox\.clien""")
-        for (m in taskLineRx.findAll(stackList)) {
-            m.groupValues[1].toIntOrNull()?.let { taskIds.add(it) }
-        }
 
-        // 3. On Android 10, `am task set-windowing-mode` does not exist — use `am stack move-task`
-        //    + `am stack remove` AND purge persisted freeform XMLs in `/data/system_ce/0/recent_tasks/`.
+        // 3. On Android 10, move target tasks out of freeform, remove ONLY empty/target freeform stacks,
+        //    and purge persisted freeform XMLs ONLY for targetPkgs.
         for (tid in taskIds) {
             if (fullscreenStackId != null && fullscreenStackId !in stackIds) {
                 cmds.add("am stack move-task $tid $fullscreenStackId true >/dev/null 2>&1")
@@ -498,12 +500,14 @@ object Rejoiner {
         for (sid in stackIds) {
             cmds.add("am stack remove $sid >/dev/null 2>&1; cmd activity stack remove $sid >/dev/null 2>&1")
         }
-        // Delete Android 10 persisted freeform TaskRecord XMLs for Roblox clones so they can't reload mode=5
-        cmds.add("for f in /data/system_ce/0/recent_tasks/*_task.xml; do [ -f \"\$f\" ] || continue; grep -q 'com\\.roblox\\.clien' \"\$f\" 2>/dev/null && rm -f \"\$f\"; done")
+        if (pkgs.isNotEmpty()) {
+            val grepPattern = pkgs.joinToString("|") { it.replace(".", "\\.") }
+            cmds.add("for f in /data/system_ce/0/recent_tasks/*_task.xml; do [ -f \"\$f\" ] || continue; grep -qE '$grepPattern' \"\$f\" 2>/dev/null && rm -f \"\$f\"; done")
+        }
 
         if (cmds.isNotEmpty()) {
             SuShell.exec(cmds.distinct().joinToString("; "))
-            PilotCore.log("[ARRANGE] Purged ${stackIds.size} freeform/stale stack(s), ${taskIds.size} task(s) & recent_tasks XML")
+            PilotCore.log("[ARRANGE] Purged ${stackIds.size} freeform stack(s), ${taskIds.size} target task(s) (preserved ${aliveOtherPkgs.size} running clone(s))")
         }
     }
 
@@ -765,6 +769,13 @@ object Rejoiner {
         val hp = ctx.applicationContext.getSharedPreferences("pilot_hist", Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
 
+        // If the Lua bridge JUST pinged from inside this live game, the account is 100% logged in!
+        if (slot.username.isNotBlank() && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 90_000L) {
+            slot.logoutStrikes = 0
+            if (!slot.paused) slot.status = "ACTIVE"
+            return true
+        }
+
         val candidates = SessionVault.extractCookieCandidates(pkg)
         val cached = cookieCheckCache[pkg]
         var cookie = candidates.firstOrNull { cached != null && it == cached.first }
@@ -774,7 +785,7 @@ object Rejoiner {
         val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
 
         if (cookie.length >= 40 || hasDiskSession) {
-            val cachedOk = cookie.length >= 40 && cached != null && cached.first == cookie && (now - cached.third) < 15_000L
+            val cachedOk = cookie.length >= 40 && cached != null && cached.first == cookie && (now - cached.third) < 60_000L
             val skipNet = cookie.length < 40 || cachedOk || (fastCheck && cached != null && cached.first == cookie)
 
             var explicitRevoked = false
@@ -807,6 +818,11 @@ object Rejoiner {
             }
 
             if (explicitRevoked && !hasDiskSession) {
+                slot.logoutStrikes++
+                if (slot.status == "ACTIVE" && slot.logoutStrikes < 3) {
+                    return true
+                }
+                slot.logoutStrikes = 0
                 SessionVault.deleteVault(ctx, pkg)
                 val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
                 handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Session expired or logged out")
@@ -822,6 +838,7 @@ object Rejoiner {
 
             if (resolvedUser.isNotEmpty()) {
                 val prevStatus = slot.status
+                slot.logoutStrikes = 0
                 slot.username = resolvedUser
                 if (diskUid > 0L) slot.userId = diskUid
                 if (!slot.paused) slot.status = "ACTIVE"
@@ -848,6 +865,7 @@ object Rejoiner {
             val (res, restoredUser) = SessionVault.tryRestore(ctx, pkg)
             when (res) {
                 SessionVault.RestoreResult.RESTORED -> {
+                    slot.logoutStrikes = 0
                     slot.username = restoredUser
                     if (!slot.paused) slot.status = "ACTIVE"
                     if (slot.gameState == "Logged Out" || slot.gameState == "Empty") {
@@ -857,6 +875,11 @@ object Rejoiner {
                     return true
                 }
                 SessionVault.RestoreResult.REVOKED -> {
+                    slot.logoutStrikes++
+                    if (slot.status == "ACTIVE" && slot.logoutStrikes < 3) {
+                        return true
+                    }
+                    slot.logoutStrikes = 0
                     val knownUser = histUser.ifEmpty { diskUser }.ifEmpty { slot.username }
                     handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Session logged out / revoked")
                     return false
@@ -865,6 +888,15 @@ object Rejoiner {
             }
         }
 
+        // Require 3 consecutive failed session reads for an ACTIVE slot so a mid-write lock on
+        // appStorage.json / Cookies SQLite never falsely kills a live running Roblox clone!
+        if (slot.status == "ACTIVE" && slot.username.isNotBlank()) {
+            slot.logoutStrikes++
+            if (slot.logoutStrikes < 3) {
+                return true
+            }
+        }
+        slot.logoutStrikes = 0
         val knownUser = histUser.ifEmpty { diskUser }.ifEmpty { slot.username }
         handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = knownUser.isEmpty(), reason = "Logged out (no active session)")
         return false
@@ -1164,7 +1196,7 @@ object Rejoiner {
             PilotCore.log("[REJOINER] Preparing bridge & verifying clone sessions...")
             runCatching { deployBridgeLua(ctx, cfg) }
             runCatching { restorePausedState(ctx) }
-            runCatching { killAllAndStaggeredRejoin(ctx, reason = "Auto-Rejoiner started", alreadyDeployedLua = true) }
+            runCatching { launchMissingAndAttachRunning(ctx, reason = "Auto-Rejoiner started", alreadyDeployedLua = true) }
 
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
@@ -1315,16 +1347,19 @@ object Rejoiner {
 
             val hasFreshPing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
             if (hasFreshPing) {
-                // Only suspect 0-FPS freeze after ~90s of 0 FPS when 3D render isn't disabled, and confirm server isn't In-Game
+                // Lua bridge is actively pinging from INSIDE the live Roblox VM (and detectDisconnectError()
+                // already sends /kick on ErrorPrompt / ErrorCode > 0). NEVER kill on Roblox Presence API
+                // (privacy settings / unauthenticated queries return presence=0/1 even while In-Game!).
+                slot.notInGameChecks = 0
                 if (!cfg.render3dOff && slot.zeroFpsPings >= 45) {
                     val presence = checkRobloxPresence(slot)
                     slot.lastPresenceCheckMs = now
-                    if (presence == 2) {
+                    if (presence == 2 || slot.frozenTicks < 10) {
                         slot.zeroFpsPings = 0
                     } else if (presence == 0 || presence == 1) {
                         val detected = detectOnScreenErrorForSlot(slot.pkg)
                         val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second)
-                        else "Render frozen (0 FPS for 90s+ · Roblox presence=$presence)"
+                        else "Render frozen (0 FPS for 90s+ & 0 CPU · Roblox presence=$presence)"
                         slot.status = "OFFLINE"
                         slot.gameState = "Frozen (0 FPS)"
                         slot.lastKickReason = reasonDesc.take(160)
@@ -1333,30 +1368,6 @@ object Rejoiner {
                         notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                         queueStaggeredLaunch(ctx, slot, "Render frozen (0 FPS)", gen, clearCache = true)
                         continue
-                    }
-                }
-                // Safety net: verify Roblox Presence every 45s in case Lua ping stayed alive on a Disconnected screen.
-                // Require 4 consecutive non-InGame checks (45s*4) so server teleports never false-trigger.
-                if ((now - slot.lastPresenceCheckMs) > 45_000L && sinceLaunch >= startupGraceMs) {
-                    slot.lastPresenceCheckMs = now
-                    val presence = checkRobloxPresence(slot)
-                    if (presence == 2) {
-                        slot.notInGameChecks = 0
-                    } else if (presence == 0 || presence == 1) {
-                        slot.notInGameChecks++
-                        if (slot.notInGameChecks >= 4) {
-                            val detected = detectOnScreenErrorForSlot(slot.pkg)
-                            val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second)
-                            else "Disconnected / Stuck on Home (Roblox presence=$presence for 3m+)"
-                            slot.status = "OFFLINE"
-                            slot.gameState = "Disconnected"
-                            slot.lastKickReason = reasonDesc.take(160)
-                            slot.reportedOnline = false
-                            PilotCore.log("[REJOINER] ${slot.username} disconnected on server ($reasonDesc) -> rejoining")
-                            notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
-                            queueStaggeredLaunch(ctx, slot, "Disconnected (presence=$presence)", gen, clearCache = true)
-                            continue
-                        }
                     }
                 }
                 if (!slot.reportedOnline) {
@@ -1482,22 +1493,34 @@ object Rejoiner {
                         }
                     }
                     0, 1 -> {
-                        slot.notInGameChecks++
-                        if (slot.notInGameChecks >= 4) {
-                            val detected = detectOnScreenErrorForSlot(slot.pkg)
-                            val fallbackDesc = if (presence == 1) "Stuck on Roblox Home / Failed to join server (${sinceLaunch / 1000L}s)"
-                            else "Black screen / offline (${sinceLaunch / 1000L}s since launch, ${slot.memMb}MB)"
-                            val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second) else fallbackDesc
-                            slot.status = "OFFLINE"
-                            slot.reportedOnline = false
-                            slot.gameState = if (presence == 1) "Stuck on Home" else "Black Screen / Offline"
-                            slot.lastKickReason = reasonDesc.take(160)
-                            PilotCore.log("[REJOINER] ${slot.username} ${slot.gameState} ($reasonDesc) -> rejoining")
-                            notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
-                            queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = true)
-                            continue
+                        val detected = detectOnScreenErrorForSlot(slot.pkg)
+                        // If the clone is actively rendering a heavy 3D game (>=380MB RAM, active CPU, no on-screen error),
+                        // Roblox Presence API is likely hidden by privacy settings — DO NOT kill a live playing clone!
+                        if (detected == null && slot.memMb >= 380 && slot.frozenTicks < 10) {
+                            slot.notInGameChecks = 0
+                            slot.status = "ACTIVE"
+                            slot.gameState = "In-Game (Active)"
+                            if (!slot.reportedOnline) {
+                                slot.reportedOnline = true
+                                PilotCore.log("Online Account - ${slot.username} (Active ${slot.memMb}MB)")
+                            }
                         } else {
-                            slot.gameState = if (presence == 1) "Loading / Joining..." else "Checking..."
+                            slot.notInGameChecks++
+                            if (slot.notInGameChecks >= 4) {
+                                val fallbackDesc = if (presence == 1) "Stuck on Roblox Home / Failed to join server (${sinceLaunch / 1000L}s)"
+                                else "Black screen / offline (${sinceLaunch / 1000L}s since launch, ${slot.memMb}MB)"
+                                val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second) else fallbackDesc
+                                slot.status = "OFFLINE"
+                                slot.reportedOnline = false
+                                slot.gameState = if (presence == 1) "Stuck on Home" else "Black Screen / Offline"
+                                slot.lastKickReason = reasonDesc.take(160)
+                                PilotCore.log("[REJOINER] ${slot.username} ${slot.gameState} ($reasonDesc) -> rejoining")
+                                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
+                                queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = true)
+                                continue
+                            } else {
+                                slot.gameState = if (presence == 1) "Loading / Joining..." else "Checking..."
+                            }
                         }
                     }
                     else -> {
@@ -1591,6 +1614,103 @@ object Rejoiner {
 
             val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(1, 10)) * 1000L
             sleepWhileLaunchActive(staggerMs, expectedLaunchGen)
+        }
+    }
+
+    /**
+     * Starts Auto-Rejoiner WITHOUT killing already-running logged-in Roblox clones!
+     * - If 0 clones are running (fresh start), performs a clean tiled launch of all logged-in clones.
+     * - If 1+ clones are ALREADY running (e.g. after app update, Put Delta Key, or service restart),
+     *   adopts running clones peacefully and ONLY launches the logged-in clones that are closed.
+     */
+    fun launchMissingAndAttachRunning(ctx: Context, reason: String = "Auto-Rejoiner started", alreadyDeployedLua: Boolean = false) {
+        val runningPkgs = SuShell.exec(
+            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
+        ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+        if (runningPkgs.isEmpty()) {
+            killAllAndStaggeredRejoin(ctx, reason = reason, alreadyDeployedLua = alreadyDeployedLua)
+            return
+        }
+
+        DeltaKeyWatcher.cancel()
+        forceStopped.set(false)
+        launchingNow.set(true)
+        try {
+            val gen = sessionGeneration.get()
+            val lGen = launchGeneration.incrementAndGet()
+
+            if (!alreadyDeployedLua) {
+                deployBridgeLua(ctx, loadConfig(ctx))
+            }
+
+            val allClones = discoverClones(forceRefresh = true).sortedBy { it.pkg }
+            val eligible = mutableListOf<CloneSlot>()
+            for (s in allClones) {
+                if (s.paused) continue
+                if (hasLoggedInAccount(ctx, s.pkg, fastCheck = true)) {
+                    eligible.add(s)
+                }
+            }
+
+            PilotCore.cachedScan = allClones.map { s ->
+                val st = when {
+                    s.status == "ACTIVE" && s.username.isNotBlank() -> "ACTIVE"
+                    s.username.isNotBlank() -> "LOGGED OUT"
+                    else -> "EMPTY"
+                }
+                AccInfo(s.pkg, s.username.ifBlank { "Empty" }, st)
+            }
+            if (eligible.isEmpty()) return
+
+            val info = getLiveDisplayInfo(ctx)
+            val rects = computeSmartRects(eligible.size, info.landW, info.landH, ctx)
+            val nowTs = System.currentTimeMillis()
+            val missing = mutableListOf<CloneSlot>()
+            var keptCount = 0
+
+            eligible.forEachIndexed { idx, slot ->
+                val r = rects[idx]
+                slot.targetBounds = r
+                if (slot.pkg in runningPkgs) {
+                    keptCount++
+                    if (slot.lastLaunchMs == 0L) slot.lastLaunchMs = nowTs
+                    slot.launchPending = false
+                    slot.launchPendingSinceMs = 0L
+                    slot.status = "ACTIVE"
+                    if (slot.gameState == "Ready" || slot.gameState == "Queued" || slot.gameState == "Closed") {
+                        slot.gameState = "Running"
+                    }
+                } else {
+                    syncAppClonerBounds(slot.pkg, r)
+                    slot.launchPending = true
+                    slot.launchPendingSinceMs = nowTs
+                    slot.lastPingMs = 0L
+                    slot.lastPresenceCheckMs = 0L
+                    slot.lastCpuTicks = -1L
+                    slot.frozenTicks = 0
+                    slot.notInGameChecks = 0
+                    slot.zeroFpsPings = 0
+                    slot.reportedOnline = false
+                    slot.gameState = "Queued"
+                    missing.add(slot)
+                }
+            }
+
+            PilotCore.log("[REJOINER] Preserved $keptCount running clone(s) -> launching ${missing.size} closed clone(s) ($reason)")
+            if (missing.isNotEmpty()) {
+                purgeFreeformStacksAndTasks(missing.map { it.pkg })
+                missing.forEach { slot ->
+                    queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = true, skipAccountVerify = true)
+                }
+            }
+
+            launchExec.execute {
+                launchingNow.set(false)
+            }
+        } catch (t: Throwable) {
+            launchingNow.set(false)
+            throw t
         }
     }
 
