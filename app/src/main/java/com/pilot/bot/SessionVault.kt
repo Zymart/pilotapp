@@ -14,22 +14,33 @@ object SessionVault {
     private fun vaultDir(ctx: Context, pkg: String): File =
         File(ctx.filesDir, "session_vault/${pkg.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
 
-    /** Extracts the raw .ROBLOSECURITY cookie from a clone's WebView SQLite/WAL files. */
-    fun extractCookie(pkg: String): String {
+    /** Extracts candidate .ROBLOSECURITY cookies ordered from newest (Network WAL/DB) to oldest. */
+    fun extractCookieCandidates(pkg: String): List<String> {
+        // Put '-' at the end of [...] so POSIX regcomp never treats '.-%' as an invalid range!
         val cmd = """
             for f in \
-              /data/data/$pkg/app_webview/Default/Network/Cookies \
               /data/data/$pkg/app_webview/Default/Network/Cookies-wal \
-              /data/data/$pkg/app_webview/Default/Cookies \
+              /data/data/$pkg/app_webview/Default/Network/Cookies \
               /data/data/$pkg/app_webview/Default/Cookies-wal \
-              /data/data/$pkg/app_webview/Cookies \
-              /data/data/$pkg/app_webview/Cookies-wal; do
+              /data/data/$pkg/app_webview/Default/Cookies \
+              /data/data/$pkg/app_webview/Cookies-wal \
+              /data/data/$pkg/app_webview/Cookies; do
               if [ -f "${'$'}f" ]; then
-                grep -aoE '_\|WARNING:-DO-NOT-SHARE-THIS\.?--[A-Za-z0-9_.\-%]{40,}' "${'$'}f" 2>/dev/null | tail -n 1
+                grep -aoE '_\|WARNING:-DO-NOT-SHARE-THIS\.?--[A-Za-z0-9_.%-]{40,}' "${'$'}f" 2>/dev/null | tail -n 3
               fi
-            done | tail -n 1
+            done
         """.trimIndent()
-        return SuShell.exec(cmd).trim()
+        val raw = SuShell.exec(cmd)
+        if (raw.isBlank()) return emptyList()
+        return raw.lines()
+            .map { it.trim() }
+            .filter { it.length >= 40 }
+            .distinct()
+    }
+
+    /** Extracts the primary .ROBLOSECURITY cookie from a clone's WebView SQLite/WAL files. */
+    fun extractCookie(pkg: String): String {
+        return extractCookieCandidates(pkg).firstOrNull().orEmpty()
     }
 
     enum class CookieStatus { VALID, REVOKED, NET_ERROR }

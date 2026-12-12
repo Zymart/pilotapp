@@ -303,26 +303,63 @@ object Rejoiner {
         val out = SuShell.exec("am stack list 2>/dev/null; cmd activity stack list 2>/dev/null")
         if (out.isBlank()) return null
         val idRx = Regex("""Stack\s+id=(\d+)""")
+        var curStackId: Int? = null
         for (line in out.lines()) {
-            val m = idRx.find(line) ?: continue
-            if (line.contains("freeform", true) || line.contains("windowingMode=5") || line.contains("mode=5")) {
-                return m.groupValues[1].toIntOrNull()
+            val m = idRx.find(line)
+            if (m != null) {
+                curStackId = m.groupValues[1].toIntOrNull()
+            }
+            if (curStackId != null && (line.contains("freeform", true) || line.contains("windowingMode=5") || line.contains("mode=5"))) {
+                return curStackId
             }
         }
         return null
     }
 
-    private fun buildResizeShellCmd(taskId: Int, r: Rect, freeformStackId: Int? = findFreeformStackId()): String {
+    private fun buildResizeShellCmd(taskId: Int, r: Rect, freeformStackId: Int? = null): String {
         val rectArgs = "${r.left} ${r.top} ${r.right} ${r.bottom}"
         val moveCmd = if (freeformStackId != null) {
-            "(am stack move-task $taskId $freeformStackId true >/dev/null 2>&1 || true); "
+            "(am stack move-task $taskId $freeformStackId true >/dev/null 2>&1 || true); sleep 0.1; "
         } else ""
         return "(am task resizeable $taskId 3 >/dev/null 2>&1 || am task resizeable $taskId 2 >/dev/null 2>&1 || true); " +
             moveCmd +
             "(cmd activity task set-windowing-mode $taskId 5 >/dev/null 2>&1 || " +
             "am task set-windowing-mode $taskId 5 >/dev/null 2>&1 || true); " +
-            "sleep 0.15; " +
             "(am task resize $taskId $rectArgs 2>&1 || cmd activity task resize $taskId $rectArgs 2>&1)"
+    }
+
+    private fun launchFreeformMainActivity(pkg: String) {
+        SuShell.exec(
+            "comp=\$(cmd package resolve-activity --brief '$pkg' 2>/dev/null | tail -n 1); " +
+                "case \"\$comp\" in */*) am start --windowingMode 5 -n \"\$comp\" >/dev/null 2>&1 ;; " +
+                "*) am start --windowingMode 5 -p '$pkg' -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || monkey -p '$pkg' -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 ;; esac"
+        )
+    }
+
+    private fun resizeTaskOrFixFullscreen(pkg: String, initialTaskId: Int, r: Rect): Int? {
+        var tid: Int? = initialTaskId
+        var out = SuShell.exec(buildResizeShellCmd(initialTaskId, r, freeformStackId = null)).trim()
+        if (out.contains("resizeTask not allowed", true)) {
+            val ffStackId = findFreeformStackId()
+            if (ffStackId != null) {
+                out = SuShell.exec(buildResizeShellCmd(initialTaskId, r, freeformStackId = ffStackId)).trim()
+            }
+        }
+        if (out.contains("resizeTask not allowed", true)) {
+            PilotCore.log("[ARRANGE] ${pkg.removePrefix("com.roblox.")} (#$initialTaskId) fullscreen-locked — reopening in freeform")
+            syncAppClonerBounds(pkg, r)
+            SuShell.exec("am force-stop $pkg >/dev/null 2>&1; sleep 0.35")
+            launchFreeformMainActivity(pkg)
+            runCatching { Thread.sleep(1200L) }
+            tid = PilotCore.findTaskId(pkg)
+            if (tid != null) {
+                out = SuShell.exec(buildResizeShellCmd(tid, r, freeformStackId = null)).trim()
+            }
+        }
+        if (out.contains("error", true) || out.contains("exception", true) || out.contains("unknown", true)) {
+            PilotCore.log("[ARRANGE] ${pkg.removePrefix("com.roblox.")} (#$tid): ${out.take(110)}")
+        }
+        return tid
     }
 
     private fun applyBoundsToTaskShell(pkg: String, r: Rect): Boolean {
@@ -333,10 +370,7 @@ object Rejoiner {
             taskId = PilotCore.findTaskId(pkg)
         }
         if (taskId == null) return false
-        val out = SuShell.exec(buildResizeShellCmd(taskId, r)).trim()
-        if (out.contains("error", true) || out.contains("exception", true) || out.contains("unknown", true)) {
-            PilotCore.log("[ARRANGE] Resize $pkg (#$taskId) msg: ${out.take(120)}")
-        }
+        resizeTaskOrFixFullscreen(pkg, taskId, r)
         return true
     }
 
@@ -346,8 +380,11 @@ object Rejoiner {
         val w = max(rawW, rawH)
         val h = min(rawW, rawH)
 
-        val runningPkgs = SuShell.exec("ps -A -o NAME= 2>/dev/null | grep 'com.roblox.clien'").lines()
-            .map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        // Read full package names from /proc/*/cmdline (ps -o NAME= truncates at 15 chars!)
+        val runningPkgs = SuShell.exec(
+            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
+        ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
         val activeClones = discoverClones()
             .filter { !it.paused && (hasLoggedInAccount(ctx, it.pkg, fastCheck = true) || it.pkg in runningPkgs) }
             .sortedBy { it.pkg }
@@ -355,7 +392,6 @@ object Rejoiner {
 
         val rects = computeSmartRects(activeClones.size, w, h)
         var resizedCount = 0
-        var ffStackId = findFreeformStackId()
         activeClones.forEachIndexed { idx, slot ->
             val r = rects[idx]
             slot.targetBounds = r
@@ -363,23 +399,14 @@ object Rejoiner {
 
             var taskId = PilotCore.findTaskId(slot.pkg)
             if (taskId == null && ensureLaunched) {
-                SuShell.exec(
-                    "(am start --windowingMode 5 -p ${slot.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
-                        "monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
-                )
-                runCatching { Thread.sleep(750L) }
+                launchFreeformMainActivity(slot.pkg)
+                runCatching { Thread.sleep(900L) }
                 taskId = PilotCore.findTaskId(slot.pkg)
-            } else if (taskId != null && ensureLaunched) {
-                SuShell.exec("am start --windowingMode 5 -p ${slot.pkg} --activity-reorder-to-front >/dev/null 2>&1")
-                runCatching { Thread.sleep(150L) }
             }
 
             if (taskId != null) {
-                if (ffStackId == null) ffStackId = findFreeformStackId()
-                val out = SuShell.exec(buildResizeShellCmd(taskId, r, ffStackId)).trim()
-                resizedCount++
-                if (out.contains("error", true) || out.contains("exception", true) || out.contains("unknown", true)) {
-                    PilotCore.log("[ARRANGE] ${slot.pkg.removePrefix("com.roblox.")} (#$taskId): ${out.take(100)}")
+                if (resizeTaskOrFixFullscreen(slot.pkg, taskId, r) != null) {
+                    resizedCount++
                 }
             } else {
                 PilotCore.log("[ARRANGE] No taskId yet for ${slot.pkg.removePrefix("com.roblox.")}")
@@ -449,8 +476,8 @@ object Rejoiner {
 
     fun readDiskAccount(pkg: String): Pair<String, Long> {
         val raw = SuShell.exec(
-            "cat '/data/data/$pkg/files/appData/LocalStorage/appStorage.json' 2>/dev/null; " +
-            "grep -rnEI 'UserName|Username|UserId' '/data/data/$pkg/shared_prefs/' 2>/dev/null | head -n 5"
+            "cat '/data/data/$pkg/files/appData/LocalStorage/appStorage.json' '/data/data/$pkg/files/LocalStorage/appStorage.json' 2>/dev/null; " +
+            "grep -rnEI 'UserName|Username|DisplayName|UserId|userId' '/data/data/$pkg/shared_prefs/' 2>/dev/null | head -n 30"
         )
         val userRx = Regex("""(?:UserName|Username)["'>:\s]+([a-zA-Z0-9_]{3,20})""")
         val idRx = Regex("""(?:UserId|userId)["'>:\s]+(-?\d+)""")
@@ -536,41 +563,56 @@ object Rejoiner {
         val hp = ctx.applicationContext.getSharedPreferences("pilot_hist", Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
 
-        val cookie = extractCookieWithWalFallback(pkg)
+        val candidates = SessionVault.extractCookieCandidates(pkg)
+        val cached = cookieCheckCache[pkg]
+        var cookie = candidates.firstOrNull { cached != null && it == cached.first }
+            ?: candidates.firstOrNull().orEmpty()
         val (diskUser, diskUid) = readDiskAccount(pkg)
         val histUser = hp.getString(pkg, "").orEmpty()
         val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
 
         if (cookie.length >= 40 || hasDiskSession) {
-            val cached = cookieCheckCache[pkg]
             val cachedOk = cookie.length >= 40 && cached != null && cached.first == cookie && (now - cached.third) < 15_000L
             val skipNet = cookie.length < 40 || cachedOk || (fastCheck && cached != null && cached.first == cookie)
 
             var explicitRevoked = false
             var netUser: String? = null
             if (!skipNet && cookie.length >= 40) {
-                val outcome = SessionVault.validateCookieDetailed(cookie)
-                when (outcome.status) {
-                    SessionVault.CookieStatus.VALID -> {
-                        netUser = outcome.username
-                        cookieCheckCache[pkg] = Triple(cookie, outcome.username, now)
+                var allRevoked = true
+                for (cand in candidates) {
+                    val outcome = SessionVault.validateCookieDetailed(cand)
+                    when (outcome.status) {
+                        SessionVault.CookieStatus.VALID -> {
+                            cookie = cand
+                            netUser = outcome.username
+                            cookieCheckCache[pkg] = Triple(cand, outcome.username, now)
+                            allRevoked = false
+                            break
+                        }
+                        SessionVault.CookieStatus.NET_ERROR -> {
+                            allRevoked = false
+                            netUser = cached?.second
+                            break
+                        }
+                        SessionVault.CookieStatus.REVOKED -> Unit
                     }
-                    SessionVault.CookieStatus.REVOKED -> {
-                        explicitRevoked = true
-                    }
-                    SessionVault.CookieStatus.NET_ERROR -> {
-                        netUser = cached?.second
-                    }
+                }
+                if (allRevoked) {
+                    explicitRevoked = true
                 }
             } else {
                 netUser = cached?.second
             }
 
-            if (explicitRevoked) {
+            if (explicitRevoked && !hasDiskSession) {
                 SessionVault.deleteVault(ctx, pkg)
                 val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
                 handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Session expired or logged out")
                 return false
+            }
+            if (explicitRevoked && hasDiskSession) {
+                // Cookie file on disk may be stale/unflushed while appStorage.json holds an active session; keep local identity
+                cookieCheckCache.remove(pkg)
             }
 
             val resolvedUser = netUser?.takeIf { it.isNotEmpty() }
