@@ -1721,28 +1721,60 @@ object Rejoiner {
 
                 val cfg = loadConfig(ctx)
                 restoreNativeWindowingDefaults()
+                // Always ensure this slot has valid in-screen tile bounds even if launched individually
+                if (slot.targetBounds == null) {
+                    val infoNow = getLiveDisplayInfo(ctx)
+                    val activeList = discoverClones()
+                        .filter { !it.paused && (it.pkg == slot.pkg || it.username.isNotBlank() || it.status == "ACTIVE") }
+                        .sortedBy { it.pkg }
+                    val idx = activeList.indexOfFirst { it.pkg == slot.pkg }.coerceAtLeast(0)
+                    val computed = computeSmartRects(activeList.size.coerceAtLeast(1), infoNow.landW, infoNow.landH, ctx)
+                    slot.targetBounds = computed.getOrNull(idx)
+                }
                 val targetRect = slot.targetBounds
                 PilotCore.log("[REJOINER] Launching ${slot.username} (${slot.pkg.removePrefix("com.roblox.")}) — $reason")
 
+                val stopCmd = StringBuilder()
+                stopCmd.append("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null; ")
+                if (!alreadyKilled && clearCache) {
+                    stopCmd.append("rm -rf /data/data/${slot.pkg}/cache/* /data/data/${slot.pkg}/code_cache/* 2>/dev/null; ")
+                }
+                stopCmd.append("sleep 0.25")
+                SuShell.exec(stopCmd.toString())
                 if (!alreadyKilled) {
-                    val stopCmd = StringBuilder()
-                    stopCmd.append("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null; ")
-                    if (clearCache) {
-                        stopCmd.append("rm -rf /data/data/${slot.pkg}/cache/* /data/data/${slot.pkg}/code_cache/* 2>/dev/null; ")
-                    }
-                    stopCmd.append("sleep 0.3")
-                    SuShell.exec(stopCmd.toString())
                     purgeFreeformStacksAndTasks(listOf(slot.pkg))
-                    // Write FloatingWindowManager bounds AFTER force-stop so the old process cannot overwrite XML
-                    if (targetRect != null) {
-                        syncAppClonerBounds(slot.pkg, targetRect)
-                    }
+                }
+                // ALWAYS write FloatingWindowManager bounds IMMEDIATELY after force-stop so
+                // persistentApp cannot respawn and overwrite our XML before launch!
+                if (targetRect != null) {
+                    syncAppClonerBounds(slot.pkg, targetRect)
                 }
 
                 val deepLink = buildLaunchUri(cfg, slot)
                 SuShell.exec(buildFullscreenLaunchShell(slot.pkg, deepLink))
-                if (sleepWhileLaunchActive(900L, expectedLaunchGen)) {
+                if (sleepWhileLaunchActive(1_200L, expectedLaunchGen)) {
                     ensureCloneTaskFullscreen(slot.pkg)
+                }
+                // Closed-loop post-launch check: if Android 10 shifted this clone off-screen, auto-correct ONCE
+                if (targetRect != null && sleepWhileLaunchActive(1_400L, expectedLaunchGen)) {
+                    val infoChk = getLiveDisplayInfo(ctx)
+                    val live = PilotCore.findOuterWindowBounds(slot.pkg)
+                    val isOffScreen = live != null && (
+                        live.right > infoChk.landW + 24 ||
+                            live.left < -16 ||
+                            live.bottom > infoChk.landH + 24 ||
+                            (live.width() < infoChk.landW - 60 && abs(live.left - targetRect.left) > 95)
+                        )
+                    if (isOffScreen && live != null) {
+                        PilotCore.log("[ARRANGE-FIX] ${slot.pkg.removePrefix("com.roblox.")} landed off-screen $live (target $targetRect, screen ${infoChk.landW}x${infoChk.landH}) -> correcting!")
+                        SuShell.exec("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null; sleep 0.25")
+                        purgeFreeformStacksAndTasks(listOf(slot.pkg))
+                        syncAppClonerBounds(slot.pkg, targetRect)
+                        SuShell.exec(buildFullscreenLaunchShell(slot.pkg, deepLink))
+                        if (sleepWhileLaunchActive(1_000L, expectedLaunchGen)) {
+                            ensureCloneTaskFullscreen(slot.pkg)
+                        }
+                    }
                 }
 
                 val launchedNow = System.currentTimeMillis()

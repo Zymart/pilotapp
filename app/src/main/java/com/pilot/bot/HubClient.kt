@@ -24,7 +24,8 @@ class HubClient(private val ctx: Context) {
     private val wsClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val schedExec = Executors.newSingleThreadScheduledExecutor()

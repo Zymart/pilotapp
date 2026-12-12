@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -1449,6 +1450,9 @@ class MainActivity : Activity() {
 
         if (rjRunning || (rjArmed && hasBotCfg)) {
             if (blackConsoleContainer.visibility != View.VISIBLE) {
+                // Keep device in Landscape while Auto-Rejoiner is active so tapping Tae ni Tmaryz
+                // NEVER flips the display to Portrait (720px wide) and shoves tiled clones off-screen!
+                runCatching { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
                 rootLayout.blackoutMode = true
                 window.statusBarColor = Color.parseColor("#020408")
                 window.navigationBarColor = Color.parseColor("#020408")
@@ -1457,6 +1461,7 @@ class MainActivity : Activity() {
             }
         } else {
             if (normalHudContainer.visibility != View.VISIBLE) {
+                runCatching { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
                 rootLayout.blackoutMode = false
                 window.statusBarColor = Color.parseColor("#070B16")
                 window.navigationBarColor = Color.parseColor("#070B16")
