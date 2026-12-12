@@ -1531,6 +1531,29 @@ object Rejoiner {
                 continue
             }
 
+            // While waiting for staff to submit a Delta Key Link, keep Rejoiner RUNNING:
+            // - Crashed/closed clones were ALREADY re-opened above (!hasProcess)
+            // - Keep minimized clones open on screen (undo Chrome icon-minimize!)
+            // - Rejoin ONLY if an explicit disconnect/lost-connection error occurred
+            // - NEVER spam rejoin for missing Lua pings while waiting for Delta key!
+            if (DeltaKeyWatcher.hasPendingSentLink(ctx) && slot.lastPingMs == 0L) {
+                slot.gameState = "Waiting for Key"
+                if (tickCount % 3 == 0 && PilotCore.findLiveActivityWindowBounds(slot.pkg) == null) {
+                    PilotCore.restoreMinimizedCloneIfNeeded(slot.pkg)
+                }
+                val errHit = if (tickCount % 4 == 0) detectOnScreenErrorForSlot(slot.pkg) else null
+                if (errHit != null) {
+                    val reasonDesc = describeDisconnectReason(errHit.first, errHit.second)
+                    slot.status = "OFFLINE"
+                    slot.gameState = "Disconnected (${errHit.first})"
+                    slot.lastKickReason = reasonDesc.take(160)
+                    PilotCore.log("[REJOINER] ${slot.username} lost connection while awaiting key ($reasonDesc) -> rejoining")
+                    notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone while awaiting Delta key")
+                    queueStaggeredLaunch(ctx, slot, "Lost connection (${errHit.first})", gen, clearCache = true)
+                }
+                continue
+            }
+
             // Hard OS freeze safeguard: ONLY when CPU is genuinely readable (lastCpuTicks > 0),
             // stayed deadlocked at 0 delta for 30+ ticks (~120s), AND no live Lua bridge ping is arriving!
             val hasFreshPingPre = slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs

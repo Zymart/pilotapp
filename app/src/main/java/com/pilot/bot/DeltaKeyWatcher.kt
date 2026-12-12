@@ -197,13 +197,18 @@ object DeltaKeyWatcher {
         if (cfg.deltaPlatoUrl != clean) {
             Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clean))
         }
-        // Soft-pause Auto-Rejoiner for Delta key wait (distinct from manual user pause — auto-resumes when keyed!)
-        if (!Rejoiner.isPausedForDelta()) {
-            Rejoiner.setPausedForDelta(true)
-            PilotCore.onSlotsChanged?.invoke()
-        }
-        PilotCore.log("[DELTA-KEY] Caught FULL link ($source, len=${clean.length}) -> waiting for staff Put Delta Key")
+        // Keep Auto-Rejoiner RUNNING (do NOT pause!) — kill Chrome & un-minimize all Roblox clones
+        // so they stay open on screen waiting calmly for staff to click Put Delta Key.
+        PilotCore.log("[DELTA-KEY] Caught FULL link ($source, len=${clean.length}) -> closing Chrome, restoring clones & keeping Rejoiner active!")
         Thread {
+            runCatching {
+                PilotCore.killBrowsers()
+                Thread.sleep(350L)
+                val restored = PilotCore.restoreAllMinimizedClones()
+                if (restored > 0) {
+                    PilotCore.log("[DELTA-KEY] Restored $restored minimized Roblox clone(s) back onto screen")
+                }
+            }
             PilotCore.sendDeltaKeyWebhook(ctx, clean, source)
         }.apply { isDaemon = true; start() }
     }
@@ -467,7 +472,14 @@ object DeltaKeyWatcher {
      */
     private fun tapReceiveKeyInRunningCloneSync(appCtx: Context, slot: CloneSlot, gen: Long, forceSend: Boolean = false): Boolean {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
-        val box = resolveBestCloneContentBox(appCtx, slot.pkg, slot.targetBounds)
+        PilotCore.killBrowsers()
+        PilotCore.restoreMinimizedCloneIfNeeded(slot.pkg)
+        val liveBox = PilotCore.findLiveActivityWindowBounds(slot.pkg)
+        if (liveBox == null) {
+            PilotCore.log("[DELTA-KEY] Skipped Receive Key on $slotLabel — window not visible on screen (avoiding Chrome/Home tap)")
+            return false
+        }
+        val box = liveBox
 
         val contentTop = box.top
         val contentW = box.width().coerceAtLeast(240)
@@ -965,12 +977,27 @@ object DeltaKeyWatcher {
      */
     private fun enterKeyAndContinueInClone(appCtx: Context, clone: CloneSlot, safeShellKey: String) {
         val slotLabel = clone.pkg.removePrefix("com.roblox.")
-        val box = resolveBestCloneContentBox(appCtx, clone.pkg, clone.targetBounds)
+        // CRITICAL: Close Chrome and ensure this clone is UN-MINIMIZED & genuinely visible on screen
+        // BEFORE tapping any coordinates, so we NEVER accidentally click Chrome or Android Home icons!
+        PilotCore.killBrowsers()
+        PilotCore.restoreMinimizedCloneIfNeeded(clone.pkg)
+        var liveBox = PilotCore.findLiveActivityWindowBounds(clone.pkg)
+        if (liveBox == null) {
+            runCatching { Thread.sleep(600L) }
+            PilotCore.killBrowsers()
+            PilotCore.restoreMinimizedCloneIfNeeded(clone.pkg)
+            liveBox = PilotCore.findLiveActivityWindowBounds(clone.pkg)
+        }
+        if (liveBox == null) {
+            PilotCore.log("[DELTA-ACTIVATE] Skipped $slotLabel — window not visible on screen (avoiding Home/Chrome tap)")
+            return
+        }
+        val box = liveBox
         val contentTop = box.top
         val contentW = box.width().coerceAtLeast(240)
         val contentH = (box.bottom - contentTop).coerceAtLeast(160)
 
-        PilotCore.log("[DELTA-ACTIVATE] Entering key in $slotLabel (${clone.username}) box=[${box.left},${box.top},${box.right},${box.bottom}]")
+        PilotCore.log("[DELTA-ACTIVATE] Entering key in $slotLabel (${clone.username}) liveBox=[${box.left},${box.top},${box.right},${box.bottom}]")
 
         // 0. Focus this tiled clone safely by pressing its "Welcome Back!" header (does NOT kick to Roblox Home!)
         val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
@@ -987,6 +1014,8 @@ object DeltaKeyWatcher {
                 (contentTop + (contentH * 0.467f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
         )
 
+        // Re-verify Chrome didn't pop up right before typing
+        PilotCore.killBrowsers()
         // Focus EditText, clear any existing text, type key ONCE, press Enter/Done
         SuShell.exec(
             "input swipe $ix $iy $ix $iy 150; sleep 0.5; " +
@@ -1011,8 +1040,9 @@ object DeltaKeyWatcher {
         // Second press slightly higher in case first tap dismissed soft keyboard
         val cy2 = (contentTop + (contentH * 0.565f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
         pressScreen(cx, cy2, holdMs = 150)
+        PilotCore.killBrowsers()
         // Wait for Delta to verify & save key inside this clone
-        runCatching { Thread.sleep(3_500L) }
+        runCatching { Thread.sleep(3_200L) }
     }
 
     /**

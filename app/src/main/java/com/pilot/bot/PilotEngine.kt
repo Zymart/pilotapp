@@ -330,7 +330,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.5.6"
+    const val APP_VERSION = "v1.5.7"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -1384,7 +1384,12 @@ object PilotCore {
         return readPrefixed("app_cloner_current_window_") ?: readPrefixed("free_form_window_")
     }
 
-    fun findOuterWindowBounds(pkg: String): Rect? {
+    /**
+     * Returns ONLY a live, currently-visible Activity/base window Rect for `pkg` from
+     * `dumpsys window windows` (NO fallback to saved SharedPreferences XML).
+     * Returns null when `pkg` is minimized into an App Cloner floating icon or hidden behind Chrome!
+     */
+    fun findLiveActivityWindowBounds(pkg: String): Rect? {
         val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
         val activityHeaderRx = Regex("""\b${Regex.escape(pkg)}/""")
         var bestActivity: Rect? = null
@@ -1393,51 +1398,117 @@ object PilotCore {
         var bestBaseAppArea = 0
 
         val winDump = SuShell.exec("dumpsys window windows 2>/dev/null")
-        if (winDump.isNotEmpty()) {
-            for (block in winDump.split("Window #").drop(1)) {
-                if (!pkgRx.containsMatchIn(block)) continue
-                if (block.contains("SurfaceView")) continue
-                if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8") || block.contains("isVisible=false")) continue
-
-                // CRITICAL: Skip App Cloner FloatingWindowManager's full-screen mOverlayView & edge touch overlays!
-                // Those have ty=APPLICATION_OVERLAY / ty=2038 / width=-1 height=-1 and previously fooled
-                // DeltaKeyWatcher and /checkstatus into thinking the clone covered the full screen.
-                if (block.contains("APPLICATION_OVERLAY") ||
-                    block.contains("SYSTEM_ALERT") ||
-                    block.contains("SYSTEM_OVERLAY") ||
-                    block.contains("ty=2038") ||
-                    block.contains("ty=2002") ||
-                    block.contains("ty=2003") ||
-                    block.contains("ty=2006") ||
-                    block.contains("ty=2010")
-                ) {
-                    continue
+        if (winDump.isEmpty()) return null
+        for (block in winDump.split("Window #").drop(1)) {
+            if (!pkgRx.containsMatchIn(block)) continue
+            if (block.contains("SurfaceView")) continue
+            if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8") || block.contains("isVisible=false")) continue
+            if (block.contains("APPLICATION_OVERLAY") ||
+                block.contains("SYSTEM_ALERT") ||
+                block.contains("SYSTEM_OVERLAY") ||
+                block.contains("ty=2038") ||
+                block.contains("ty=2002") ||
+                block.contains("ty=2003") ||
+                block.contains("ty=2006") ||
+                block.contains("ty=2010")
+            ) {
+                continue
+            }
+            val rect = parseWindowRectFromBlock(block) ?: continue
+            if (rect.width() < 180 || rect.height() < 120) continue
+            val area = rect.width() * rect.height()
+            val header = block.lineSequence().firstOrNull().orEmpty()
+            val isActivityWin = activityHeaderRx.containsMatchIn(header) || activityHeaderRx.containsMatchIn(block)
+            val isBaseApp = block.contains("ty=BASE_APPLICATION") || block.contains("ty=APPLICATION") || block.contains("ty=1 ")
+            if (isActivityWin) {
+                if (area > bestActivityArea) {
+                    bestActivityArea = area
+                    bestActivity = rect
                 }
-
-                val rect = parseWindowRectFromBlock(block) ?: continue
-                val area = rect.width() * rect.height()
-                val header = block.lineSequence().firstOrNull().orEmpty()
-                val isActivityWin = activityHeaderRx.containsMatchIn(header) || activityHeaderRx.containsMatchIn(block)
-                val isBaseApp = block.contains("ty=BASE_APPLICATION") || block.contains("ty=APPLICATION") || block.contains("ty=1 ")
-
-                if (isActivityWin) {
-                    if (area > bestActivityArea) {
-                        bestActivityArea = area
-                        bestActivity = rect
-                    }
-                } else if (isBaseApp) {
-                    if (area > bestBaseAppArea) {
-                        bestBaseAppArea = area
-                        bestBaseApp = rect
-                    }
+            } else if (isBaseApp) {
+                if (area > bestBaseAppArea) {
+                    bestBaseAppArea = area
+                    bestBaseApp = rect
                 }
             }
         }
-        if (bestActivity != null) return bestActivity
-        if (bestBaseApp != null) return bestBaseApp
+        return bestActivity ?: bestBaseApp
+    }
 
-        // Fallback to exact App Cloner FloatingWindowManager saved rect (`app_cloner_current_window_*`)
-        return readAppClonerSavedBounds(pkg)
+    /**
+     * Finds App Cloner's small square minimized floating icon overlay (`FloatingWindowManager$6`)
+     * for `pkg` when Chrome or Home forced the clone to minimize into an icon.
+     */
+    fun findMinimizedIconCenter(pkg: String): Pair<Int, Int>? {
+        val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
+        val winDump = SuShell.exec("dumpsys window windows 2>/dev/null")
+        if (winDump.isEmpty()) return null
+        for (block in winDump.split("Window #").drop(1)) {
+            if (!pkgRx.containsMatchIn(block)) continue
+            if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8") || block.contains("isVisible=false")) continue
+            if (!block.contains("APPLICATION_OVERLAY") && !block.contains("ty=2038") && !block.contains("SYSTEM_ALERT")) continue
+            val rect = parseWindowRectFromBlock(block) ?: continue
+            // Minimized floating icon is a small square (typically ~48-84dp -> 60-220px)
+            if (rect.width() in 40..240 && rect.height() in 40..240 && abs(rect.width() - rect.height()) <= 48) {
+                return rect.centerX() to rect.centerY()
+            }
+        }
+        return null
+    }
+
+    fun killBrowsers() {
+        SuShell.exec(
+            "am force-stop com.android.chrome >/dev/null 2>&1; " +
+                "am force-stop com.android.browser >/dev/null 2>&1; " +
+                "am force-stop org.chromium.webview_shell >/dev/null 2>&1"
+        )
+    }
+
+    /**
+     * Un-minimizes an App Cloner floating Roblox clone if Chrome/Home turned it into an icon,
+     * WITHOUT restarting it or sending ACTION_MAIN (which would kick it to Roblox Home).
+     * Returns true if the clone's live Activity window is visible on screen afterwards.
+     */
+    fun restoreMinimizedCloneIfNeeded(pkg: String): Boolean {
+        if (SuShell.exec("pidof $pkg 2>/dev/null").isBlank()) return false
+        if (findLiveActivityWindowBounds(pkg) != null) return true
+
+        killBrowsers()
+        // 1. Tap the minimized App Cloner floating icon (triggers FloatingWindowManager.onRestore())
+        val iconCenter = findMinimizedIconCenter(pkg)
+        if (iconCenter != null) {
+            log("[RESTORE] Un-minimizing ${pkg.removePrefix("com.roblox.")} icon @ (${iconCenter.first},${iconCenter.second})")
+            SuShell.exec("input tap ${iconCenter.first} ${iconCenter.second}")
+            runCatching { Thread.sleep(650L) }
+            if (findLiveActivityWindowBounds(pkg) != null) return true
+        }
+
+        // 2. Reorder existing Activity task to front without ACTION_MAIN reset
+        val topAct = findTopActivityForPackage(pkg)
+        if (!topAct.isNullOrBlank()) {
+            SuShell.exec("am start -n '$topAct' --activity-reorder-to-front --activity-single-top >/dev/null 2>&1")
+            runCatching { Thread.sleep(650L) }
+            if (findLiveActivityWindowBounds(pkg) != null) return true
+        }
+        return findLiveActivityWindowBounds(pkg) != null
+    }
+
+    fun restoreAllMinimizedClones(): Int {
+        killBrowsers()
+        val runningPkgs = SuShell.exec(
+            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); case \"\$p\" in com.roblox.clien*) echo \"\$p\";; esac; done"
+        ).lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+        var restored = 0
+        for (pkg in runningPkgs) {
+            if (findLiveActivityWindowBounds(pkg) == null) {
+                if (restoreMinimizedCloneIfNeeded(pkg)) restored++
+            }
+        }
+        return restored
+    }
+
+    fun findOuterWindowBounds(pkg: String): Rect? {
+        return findLiveActivityWindowBounds(pkg) ?: readAppClonerSavedBounds(pkg)
     }
 
     private fun findTopActivityForPackage(pkg: String): String? {
