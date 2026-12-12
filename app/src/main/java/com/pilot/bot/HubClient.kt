@@ -921,14 +921,14 @@ class HubClient(private val ctx: Context) {
 
             "pupdate" -> {
                 val apkUrl = args.optString("apk_url").ifBlank { args.optString("url") }.trim()
-                if (apkUrl.isNotEmpty()) {
+                if (apkUrl.isNotEmpty() && !apkUrl.startsWith(AppUpdater.GITHUB_LATEST_APK, ignoreCase = true)) {
                     PilotCore.saveUpdateUrl(ctx, apkUrl)
                 } else if (PilotCore.getUpdateUrl(ctx).isNotEmpty()) {
-                    // Blank /pupdate means pull directly from GitHub latest (clear any stale saved Drive link)
+                    // Blank or built-in GitHub latest URL -> clear any stale saved Drive link
                     PilotCore.saveUpdateUrl(ctx, "")
                 }
                 val msg = AppUpdater.checkAndInstall(ctx, force = true)
-                val ok = msg.contains("Installing", true) || msg.contains("Already up to date", true)
+                val ok = msg.contains("Staged", true) || msg.contains("Installing", true) || msg.contains("Already up to date", true)
                 reply(reqId, ok, "🔄 OTA Update ($cl)", msg, if (ok) 0x22C55E else 0xF59E0B)
             }
 

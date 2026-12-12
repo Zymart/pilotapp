@@ -54,6 +54,8 @@ object DeltaKeyWatcher {
     @Volatile private var lastSentTs: Long = 0L
     @Volatile private var lastHandledClipUrl: String = ""
     @Volatile private var lastPassiveCheckMs: Long = 0L
+    @Volatile private var lastClipboardDumpSig: String = ""
+    @Volatile private var lastPassivePeekMs: Long = 0L
     @Volatile private var detectedPortalUrl: String = ""
     @Volatile private var peekLatch: CountDownLatch? = null
     @Volatile private var peekResult: String = ""
@@ -396,9 +398,11 @@ object DeltaKeyWatcher {
 
     /**
      * Passive background watcher (called every ~4s from PilotService AND Rejoiner watchdog).
-     * Catches manual Receive Key clicks made by the user or staff on ANY Roblox clone even on
-     * Android 10 (where background ClipboardManager listeners are blocked) by reading the
-     * system clipboard non-invasively via root (`service call clipboard`) + logcat!
+     * Catches manual Receive Key clicks made by the user or staff on ANY Roblox clone on Android 10:
+     *   1. Tries root clipboard read (`readClipboardViaRoot`).
+     *   2. Watches `dumpsys clipboard` for any new clipboard write + `logcat` for Delta/Chrome launch
+     *      (even when Android 10 redacts URLs with `...`), and immediately triggers our 60ms invisible
+     *      1x1 `ClipboardPeekActivity` to read the 100% exact untruncated Delta link!
      */
     fun checkPassiveDeltaLink(ctx: Context) {
         if (fetching.get()) return
@@ -411,7 +415,7 @@ object DeltaKeyWatcher {
             lastHandledClipUrl = PilotCore.prefs(appCtx).getString("delta_last_handled_clip", "").orEmpty()
         }
 
-        // 1. Non-invasive root clipboard read (catches manual staff/user Receive Key click in 2-4s!)
+        // 1. Direct root clipboard read (zero UI, catches immediately if ROM allows)
         val clip = readClipboardViaRoot().trim()
         if (isDeltaPortalUrl(clip) && clip != lastHandledClipUrl) {
             detectedPortalUrl = clip
@@ -420,15 +424,48 @@ object DeltaKeyWatcher {
             return
         }
 
-        // 2. Fallback: logcat browser intent check (in case Delta opened browser directly)
-        val logHit = SuShell.exec(
-            "logcat -d -t 25 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
-                "grep -oE 'https?://[^ }\"\\x27]+(platorelay|platoboost|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar|keyrblx)[^ }\"\\x27]*' | tail -n 1"
+        // 2. Check `dumpsys clipboard` metadata change + `logcat` for Delta/browser trigger
+        // (On Android 10, `dumpsys clipboard` shows when a clone wrote to clipboard without revealing text,
+        // and `logcat` shows redacted `https://platorelay.com/...` or Chrome launch!)
+        val clipSig = SuShell.exec(
+            "dumpsys clipboard 2>/dev/null | grep -iE 'primary|ClipData|ClipDescription|com\\.roblox|mPrimaryClip|label=|http' | head -n 14"
         ).trim()
-        if (isDeltaPortalUrl(logHit) && logHit != lastHandledClipUrl) {
-            detectedPortalUrl = logHit
-            markClipHandled(appCtx, logHit)
-            notifyDeltaLinkOnce(appCtx, logHit, "Manual Receive Key", forceSend = true)
+        val clipChanged = clipSig.isNotEmpty() && clipSig != lastClipboardDumpSig
+        val isFirstScan = lastClipboardDumpSig.isEmpty()
+        if (clipSig.isNotEmpty()) lastClipboardDumpSig = clipSig
+
+        val logRecent = SuShell.exec(
+            "logcat -d -t 30 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
+                "grep -iE 'platorelay|platoboost|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar|keyrblx' | tail -n 3"
+        ).trim()
+
+        // Full unredacted URL directly in logcat?
+        val fullLogUrl = Regex("""https?://[^ }"'\s]+(platorelay|platoboost|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\.ink|bstlar|keyrblx)[^ }"'\s]*""")
+            .find(logRecent)?.value.orEmpty().trim()
+        if (isDeltaPortalUrl(fullLogUrl) && fullLogUrl != lastHandledClipUrl) {
+            detectedPortalUrl = fullLogUrl
+            markClipHandled(appCtx, fullLogUrl)
+            notifyDeltaLinkOnce(appCtx, fullLogUrl, "Manual Receive Key", forceSend = true)
+            return
+        }
+
+        // Trigger 60ms invisible ClipboardPeekActivity whenever:
+        //  - Clipboard metadata changed (user/staff just tapped Receive Key and Delta copied the link!), OR
+        //  - Logcat saw a Delta portal intent (even if Android 10 redacted it with `...`!), OR
+        //  - First scan and dumpsys clipboard mentions a Roblox clone wrote the current clip!
+        val shouldPeek = (clipChanged && !isFirstScan) ||
+            logRecent.isNotEmpty() ||
+            (isFirstScan && clipSig.contains("com.roblox.", ignoreCase = true))
+
+        if (shouldPeek && (now - lastPassivePeekMs) >= 4_000L) {
+            lastPassivePeekMs = now
+            val peeked = readClipboardViaPeekActivity(appCtx).trim()
+            if (isDeltaPortalUrl(peeked) && peeked != lastHandledClipUrl) {
+                detectedPortalUrl = peeked
+                markClipHandled(appCtx, peeked)
+                if (logRecent.isNotEmpty()) SuShell.exec("logcat -c 2>/dev/null")
+                notifyDeltaLinkOnce(appCtx, peeked, "Manual Receive Key", forceSend = true)
+            }
         }
     }
 
@@ -474,7 +511,11 @@ object DeltaKeyWatcher {
      * focus (`mCurrentFocus`) BEFORE any coordinate tap is ever sent — preventing misclicks onto
      * Chrome, Discord, Launcher, or another app!
      */
-    private fun ensureCloneFocusedAndUnobstructed(pkg: String, focusHint: Pair<Int, Int>? = null): Rect? {
+    private fun ensureCloneFocusedAndUnobstructed(
+        pkg: String,
+        focusHint: Pair<Int, Int>? = null,
+        visuallyConfirmed: Boolean = false
+    ): Rect? {
         for (attempt in 1..3) {
             killDistractingApps()
             PilotCore.restoreMinimizedCloneIfNeeded(pkg)
@@ -488,7 +529,7 @@ object DeltaKeyWatcher {
                 runCatching { Thread.sleep(450L) }
             }
             val box = PilotCore.findLiveActivityWindowBounds(pkg) ?: continue
-            if (!PilotCore.isPackageUnobstructedOnScreen(pkg, box)) {
+            if (!visuallyConfirmed && !PilotCore.isPackageUnobstructedOnScreen(pkg, box)) {
                 runCatching { Thread.sleep(400L) }
                 continue
             }
@@ -514,11 +555,27 @@ object DeltaKeyWatcher {
                     (box.top + (contentH * 0.16f).toInt()).coerceIn(box.top + 8, box.bottom - 8)
             }
             pressScreen(fx, fy, holdMs = 90)
-            runCatching { Thread.sleep(380L) }
+            runCatching { Thread.sleep(320L) }
             if (isPackageFocused(pkg)) {
                 return PilotCore.findLiveActivityWindowBounds(pkg) ?: box
             }
-            // If another app somehow grabbed focus on that tap, kill it and retry!
+            // On App Cloner floating windows, `dumpsys window windows` often keeps `mCurrentFocus` on a
+            // FloatingWindow/overlay token without printing `pkg`. When live pixel vision ALREADY confirmed
+            // Delta's Welcome Back card (`blueScore >= 14`) right inside `box`, proceed cleanly as long as
+            // no distracting app (Chrome/Discord/Play Store) stole focus!
+            if (visuallyConfirmed) {
+                killDistractingApps()
+                val fg = getFocusedPackage()
+                val rogueFocused = fg.isNotEmpty() &&
+                    !fg.startsWith("com.roblox.") &&
+                    fg != "com.pilot.bot" &&
+                    !fg.contains("launcher", true) &&
+                    !fg.contains("systemui", true) &&
+                    fg != "android"
+                if (!rogueFocused) {
+                    return PilotCore.findLiveActivityWindowBounds(pkg) ?: box
+                }
+            }
             killDistractingApps()
             runCatching { Thread.sleep(350L) }
         }
@@ -854,7 +911,8 @@ object DeltaKeyWatcher {
         }
 
         val focusHint = preVision?.let { it.cx to it.focusY }
-        val box = ensureCloneFocusedAndUnobstructed(slot.pkg, focusHint = focusHint)
+        val visuallyOk = preVision != null && preVision.blueScore >= 14
+        val box = ensureCloneFocusedAndUnobstructed(slot.pkg, focusHint = focusHint, visuallyConfirmed = visuallyOk)
         if (box == null) {
             PilotCore.log("[DELTA-KEY] Skipped Receive Key on $slotLabel — window not focused/visible (avoiding misclick)")
             return false
@@ -864,8 +922,8 @@ object DeltaKeyWatcher {
         val contentH = box.height().coerceAtLeast(160)
         PilotCore.log("[DELTA-KEY] Focused $slotLabel box=[${box.left},${box.top},${box.right},${box.bottom}] (${contentW}x${contentH})")
 
-        // LIVE PIXEL VISION: reuse preVision if box matches, otherwise re-detect on focused box!
-        val vision = detectDeltaWelcomePanel(appCtx, box) ?: preVision
+        // LIVE PIXEL VISION: reuse preVision (already verified!) or re-detect on focused box
+        val vision = preVision ?: detectDeltaWelcomePanel(appCtx, box)
         if (requireVisualCard && (vision == null || vision.blueScore < 14)) {
             PilotCore.log("[DELTA-KEY] Welcome Back card not confirmed on $slotLabel -> zero taps (avoiding misclick)")
             return false
@@ -888,15 +946,18 @@ object DeltaKeyWatcher {
             buildAspectAwareReceiveKeyPoints(box)
         }
 
+        val visionConfirmed = vision != null && vision.blueScore >= 14
         for ((tx, ty) in tapPoints) {
             if (cancelFlag.get() || fetchGen.get() != gen) return false
-            if (!isPackageFocused(slot.pkg)) {
-                ensureCloneFocusedAndUnobstructed(slot.pkg) ?: return false
+            if (visionConfirmed) {
+                killDistractingApps()
+            } else if (!isPackageFocused(slot.pkg)) {
+                ensureCloneFocusedAndUnobstructed(slot.pkg, focusHint = focusHint, visuallyConfirmed = false) ?: return false
             }
             PilotCore.log("[DELTA-KEY] Press Receive Key $slotLabel @ ($tx,$ty) [${if (vision != null) "VISION" else "FALLBACK"}]")
             pressScreen(tx, ty, holdMs = 150)
 
-            if (!sleepSafe(680L, gen)) return false
+            if (!sleepSafe(750L, gen)) return false
             val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
             if (caught.isNotEmpty()) {
                 killDistractingApps()

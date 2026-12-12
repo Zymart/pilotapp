@@ -106,6 +106,9 @@ object SuShell {
 }
 
 object AppUpdater {
+    const val GITHUB_LATEST_PAGE = "https://github.com/Zymart/pilotapp/releases/tag/latest"
+    const val GITHUB_LATEST_APK = "https://github.com/Zymart/pilotapp/releases/download/latest/app-debug.apk"
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -131,11 +134,34 @@ object AppUpdater {
     }
 
     @Suppress("DEPRECATION")
-    private fun getArchiveVersionCode(c: Context, apkPath: String): Long {
+    private fun getArchiveVersionInfo(c: Context, apkPath: String): Pair<Long, String> {
         return runCatching {
-            val pi = c.packageManager.getPackageArchiveInfo(apkPath, 0) ?: return@runCatching 0L
-            if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
-        }.getOrDefault(0L)
+            val pi = c.packageManager.getPackageArchiveInfo(apkPath, 0) ?: return@runCatching (0L to "")
+            val code = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+            val name = pi.versionName.orEmpty()
+            code to name
+        }.getOrDefault(0L to "")
+    }
+
+    /**
+     * Reads `versionCode=` and `versionName=` from the public GitHub HTML release page
+     * (NEVER hits `api.github.com` -> 0% chance of 60 req/hr shared-NAT IP rate limits!).
+     */
+    private fun fetchGithubLatestVersionCode(): Pair<Long, String> {
+        return runCatching {
+            val req = Request.Builder()
+                .url(GITHUB_LATEST_PAGE)
+                .header("User-Agent", "Mozilla/5.0")
+                .header("Cache-Control", "no-cache")
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching (0L to "")
+                val html = resp.body?.string().orEmpty()
+                val vc = Regex("""versionCode\s*=\s*(\d+)""").find(html)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                val vn = Regex("""versionName\s*=\s*([0-9A-Za-z._-]+)""").find(html)?.groupValues?.get(1).orEmpty()
+                vc to vn
+            }
+        }.getOrDefault(0L to "")
     }
 
     @Synchronized
@@ -144,7 +170,9 @@ object AppUpdater {
         updating = true
         try {
             val prefs = c.getSharedPreferences("pilot_cfg", Context.MODE_PRIVATE)
-            val customRaw = PilotCore.getUpdateUrl(c)
+            val rawSaved = PilotCore.getUpdateUrl(c)
+            // Treat built-in GitHub latest APK URL as default (never block versionCode check)
+            val customRaw = if (rawSaved.startsWith(GITHUB_LATEST_APK, ignoreCase = true)) "" else rawSaved
             val lastTag = prefs.getString("last_upd_tag", "") ?: ""
             val installedVerCode = getInstalledVersionCode(c)
 
@@ -166,34 +194,15 @@ object AppUpdater {
                 }.getOrDefault("$downloadUrl|${System.currentTimeMillis() / 3600000}")
                 newTag = sig
             } else {
-                val apiUrl = "https://api.github.com/repos/Zymart/pilotapp/releases/tags/latest"
-                val req = Request.Builder().url(apiUrl)
-                    .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "PilotUpdater").build()
-                val body = runCatching {
-                    http.newCall(req).execute().use { if (it.isSuccessful) it.body?.string() ?: "" else "" }
-                }.getOrDefault("")
-                if (body.isEmpty()) {
-                    PilotCore.log("[UPD] No GitHub release found (set Drive URL or make repo public).")
-                    return "No release found (paste a Google Drive APK link or make repo public)."
-                }
-                val json = JSONObject(body)
-                val relBody = json.optString("body", "")
-                val relName = json.optString("name", "")
-                remoteVerCode = Regex("""versionCode\s*=\s*(\d+)""").find(relBody)?.groupValues?.get(1)?.toLongOrNull()
-                    ?: Regex("""#(\d+)\b""").find(relName)?.groupValues?.get(1)?.toLongOrNull()
-                    ?: 0L
-                val assets = json.optJSONArray("assets")
-                if (assets != null && assets.length() > 0) {
-                    val a = assets.getJSONObject(0)
-                    downloadUrl = a.getString("browser_download_url")
-                    newTag = "gh:${a.optLong("id")}:${a.optString("updated_at")}"
-                }
+                val (vc, vn) = fetchGithubLatestVersionCode()
+                remoteVerCode = vc
+                downloadUrl = GITHUB_LATEST_APK
+                newTag = if (vc > 0L) "gh:vc:$vc:$vn" else "gh:ts:${System.currentTimeMillis() / 60000}"
             }
 
             if (downloadUrl.isEmpty()) return "Invalid update URL."
 
-            // Layer 1 (zero-byte check): If GitHub release versionCode <= installed versionCode, NEVER download!
+            // Layer 1 (zero-byte check): If GitHub release HTML versionCode <= installed versionCode, NEVER download!
             if (customRaw.isEmpty() && remoteVerCode > 0L && installedVerCode > 0L && remoteVerCode <= installedVerCode) {
                 if (newTag.isNotEmpty() && newTag != lastTag) {
                     prefs.edit().putString("last_upd_tag", newTag).apply()
@@ -205,7 +214,7 @@ object AppUpdater {
                 return "Already up to date (${PilotCore.APP_VERSION} #$installedVerCode)."
             }
 
-            PilotCore.log("[UPD] Downloading APK (current ${PilotCore.APP_VERSION} #$installedVerCode)...")
+            PilotCore.log("[UPD] Downloading APK from GitHub CDN (current ${PilotCore.APP_VERSION} #$installedVerCode)...")
             val apkFile = File(c.cacheDir, "pilot_update.apk")
             if (!downloadBinary(downloadUrl, apkFile)) {
                 PilotCore.log("[UPD] Download failed or invalid APK.")
@@ -218,7 +227,7 @@ object AppUpdater {
                     z.getEntry("AndroidManifest.xml") != null && z.getEntry("classes.dex") != null
                 }
             }.getOrDefault(false)
-            val apkVerCode = if (zipOk) getArchiveVersionCode(c, apkFile.absolutePath) else 0L
+            val (apkVerCode, apkVerName) = if (zipOk) getArchiveVersionInfo(c, apkFile.absolutePath) else (0L to "")
             if (!zipOk || apkVerCode <= 0L) {
                 apkFile.delete()
                 PilotCore.log("[UPD] Aborted install — downloaded APK failed integrity check (zipOk=$zipOk, ver=$apkVerCode)")
@@ -233,6 +242,7 @@ object AppUpdater {
                 return "Already up to date (${PilotCore.APP_VERSION} #$installedVerCode)."
             }
 
+            val apkSize = apkFile.length()
             val tmpPath = "/data/local/tmp/pilot_upd.apk"
             val copyRes = SuShell.exec("cp '${apkFile.absolutePath}' '$tmpPath' && chmod 644 '$tmpPath' && [ -s '$tmpPath' ] && echo READY")
             apkFile.delete()
@@ -241,49 +251,79 @@ object AppUpdater {
                 return "Root stage failed: $copyRes"
             }
 
+            // Layer 3 (Atomic PackageInstaller session): stage create + write SYNCHRONOUSLY while alive!
+            // Once install-commit runs, Android system_server completes the APK swap atomically even
+            // after killing our old process, and broadcasts ACTION_MY_PACKAGE_REPLACED -> BootReceiver!
+            val createOut = SuShell.exec(
+                "cmd package install-create -r -d -g -S $apkSize 2>&1 || cmd package install-create -r -g -S $apkSize 2>&1 || cmd package install-create -r -g 2>&1",
+                timeoutMs = 20_000L
+            )
+            val sessionId = Regex("""\[(\d+)\]""").find(createOut)?.groupValues?.get(1).orEmpty()
+            var writeOk = false
+            var writeOut = ""
+            if (sessionId.isNotEmpty()) {
+                writeOut = SuShell.exec(
+                    "cmd package install-write -S $apkSize $sessionId base.apk '$tmpPath' 2>&1",
+                    timeoutMs = 30_000L
+                )
+                if (!writeOut.contains("Success", ignoreCase = true)) {
+                    writeOut = SuShell.exec(
+                        "cat '$tmpPath' | cmd package install-write -S $apkSize $sessionId base.apk - 2>&1",
+                        timeoutMs = 30_000L
+                    )
+                }
+                writeOk = writeOut.contains("Success", ignoreCase = true)
+            }
+            PilotCore.log("[UPD] PackageInstaller stage: sid=$sessionId writeOk=$writeOk (${writeOut.lineSequence().firstOrNull().orEmpty().take(90)})")
+
             val wasRejoinActive = Rejoiner.isRunning() || Rejoiner.loadConfig(c).enabled || PilotCore.isRejoinArmedOnDisk()
             PilotCore.setRejoinArmedOnDisk(wasRejoinActive)
             prefs.edit().putString("last_upd_tag", newTag).commit()
 
-            PilotCore.log("[UPD] Launching safe in-place OTA installer (v#$installedVerCode -> v#$apkVerCode, rejoin=$wasRejoinActive)...")
+            val targetLabel = if (apkVerName.isNotEmpty()) "v$apkVerName (#$apkVerCode)" else "#$apkVerCode"
+            PilotCore.log("[UPD] Committing OTA $targetLabel (was ${PilotCore.APP_VERSION} #$installedVerCode, rejoin=$wasRejoinActive)...")
             val scriptPath = "/data/local/tmp/pilot_do_install.sh"
             val logPath = "/data/local/tmp/pilot_upd.log"
             val svcActionFlag = if (wasRejoinActive) "-a ${PilotService.ACTION_START_REJOIN}" else "-a ${PilotService.ACTION_RECONNECT_BOT}"
+            val commitLine = if (writeOk && sessionId.isNotEmpty()) {
+                """
+                echo "[UPD] Committing session $sessionId..."
+                out=${'$'}(cmd package install-commit $sessionId 2>&1)
+                echo "${'$'}out"
+                case "${'$'}out" in *Success*) install_ok=1;; esac
+                """.trimIndent()
+            } else {
+                ""
+            }
             // SAFE IN-PLACE ONLY: NEVER run `pm uninstall com.pilot.bot`!
-            // Retries in-place `-r -d -g` up to 3x so the app can NEVER vanish from the device!
             val swapScript = """
                 #!/system/bin/sh
                 trap '' HUP PIPE INT TERM
                 exec >"$logPath" 2>&1
-                echo "[UPD] Started at ${'$'}(date)"
-                for cg in /acct/uid_0/tasks /sys/fs/cgroup/cgroup.procs /dev/cpuset/foreground/tasks /dev/stune/foreground/tasks; do
-                  [ -w "${'$'}cg" ] && echo ${'$'}$ > "${'$'}cg" 2>/dev/null
-                done
-                sleep 0.3
-                sz=${'$'}(wc -c < "$tmpPath" 2>/dev/null | tr -dc '0-9')
-                echo "[UPD] APK size=${'$'}sz"
+                echo "[UPD] Started at ${'$'}(date) target=$targetLabel"
+                sleep 1.2
                 install_ok=0
-                for attempt in 1 2 3; do
-                  echo "[UPD] In-place install attempt ${'$'}attempt..."
-                  if [ -n "${'$'}sz" ] && [ "${'$'}sz" -gt 100000 ]; then
-                    out=${'$'}(cmd package install -r -d -g -S "${'$'}sz" < "$tmpPath" 2>&1 || pm install -r -d -g -S "${'$'}sz" < "$tmpPath" 2>&1)
+                $commitLine
+                if [ "${'$'}install_ok" -eq 0 ]; then
+                  for attempt in 1 2; do
+                    echo "[UPD] Fallback in-place install attempt ${'$'}attempt..."
+                    out=${'$'}(pm install -r -d -g "$tmpPath" 2>&1 || pm install -r -g "$tmpPath" 2>&1)
                     echo "${'$'}out"
                     case "${'$'}out" in *Success*) install_ok=1; break;; esac
-                  fi
-                  out2=${'$'}(cmd package install -r -d -g "$tmpPath" 2>&1 || pm install -r -d -g "$tmpPath" 2>&1)
-                  echo "${'$'}out2"
-                  case "${'$'}out2" in *Success*) install_ok=1; break;; esac
-                  sleep 2
-                done
+                    out2=${'$'}(cmd package install -r -g -S "$apkSize" < "$tmpPath" 2>&1)
+                    echo "${'$'}out2"
+                    case "${'$'}out2" in *Success*) install_ok=1; break;; esac
+                    sleep 2
+                  done
+                fi
                 echo "[UPD] install_ok=${'$'}install_ok (NEVER uninstalled)"
                 rm -f "$tmpPath" "$scriptPath"
                 mkdir -p /data/data/com.pilot.bot/files
                 date +%s > /data/data/com.pilot.bot/files/pilot_heartbeat.ts 2>/dev/null
                 cmd appops set com.pilot.bot SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
                 cmd appops set com.pilot.bot READ_CLIPBOARD allow >/dev/null 2>&1
-                # Immediately start PilotService (continues flow & keeps existing app running even if install failed)
+                sleep 1.0
                 am start-foreground-service -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1
-                # Only open MainActivity UI if no Roblox clones are currently running (never cover live Roblox clones!)
                 has_rbx=0
                 for f in /proc/[0-9]*/cmdline; do
                   p=${'$'}(tr '\0' '\n' < "${'$'}f" 2>/dev/null | head -n 1)
@@ -299,14 +339,31 @@ object AppUpdater {
             SuShell.exec("cp '${localSh.absolutePath}' '$scriptPath' && chmod 755 '$scriptPath' && rm -f '$logPath'")
             localSh.delete()
 
-            // Launch in a standalone root shell (never relying on setsid existing on Android 10)
-            val detachCmd = "if command -v setsid >/dev/null 2>&1; then setsid /system/bin/sh '$scriptPath' </dev/null >/dev/null 2>&1 & else nohup /system/bin/sh '$scriptPath' </dev/null >/dev/null 2>&1 & fi; sleep 0.25"
+            // Launch detached installer script
+            val detachCmd = "if command -v setsid >/dev/null 2>&1; then setsid /system/bin/sh '$scriptPath' </dev/null >/dev/null 2>&1 & else nohup /system/bin/sh '$scriptPath' </dev/null >/dev/null 2>&1 & fi"
             runCatching {
                 ProcessBuilder("su", "-c", detachCmd).start()
             }.onFailure {
                 SuShell.exec(detachCmd)
             }
-            return "Installing update & reopening Pilot automatically (was ${PilotCore.APP_VERSION})..."
+
+            // Backup direct commit trigger (in case Android 10 cgroup kills the detached shell):
+            // Runs 2.5s later (after HubClient sends the Discord reply!) and hands sessionId directly
+            // to system_server's PackageInstallerService, which completes swap + fires MY_PACKAGE_REPLACED!
+            if (writeOk && sessionId.isNotEmpty()) {
+                Thread {
+                    runCatching {
+                        Thread.sleep(2_500L)
+                        SuShell.exec("cmd package install-commit $sessionId 2>&1", timeoutMs = 20_000L)
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+
+            return if (writeOk) {
+                "Staged **$targetLabel** (session `$sessionId`) — committing & restarting automatically (was ${PilotCore.APP_VERSION} #$installedVerCode)..."
+            } else {
+                "Installing **$targetLabel** via root fallback (was ${PilotCore.APP_VERSION} #$installedVerCode)..."
+            }
         } finally {
             updating = false
         }
@@ -356,7 +413,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.7.1"
+    const val APP_VERSION = "v1.7.2"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
