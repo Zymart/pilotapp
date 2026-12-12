@@ -189,9 +189,19 @@ object AppUpdater {
                 return "Download failed or link is not a public APK."
             }
 
-            // Layer 2 (APK manifest check): Verify downloaded APK is actually newer than installed app
-            val apkVerCode = getArchiveVersionCode(c, apkFile.absolutePath)
-            if (customRaw.isEmpty() && apkVerCode > 0L && installedVerCode > 0L && apkVerCode <= installedVerCode) {
+            // Layer 2 (APK manifest + ZIP integrity check): NEVER install a corrupt/truncated APK!
+            val zipOk = runCatching {
+                java.util.zip.ZipFile(apkFile).use { z ->
+                    z.getEntry("AndroidManifest.xml") != null && z.getEntry("classes.dex") != null
+                }
+            }.getOrDefault(false)
+            val apkVerCode = if (zipOk) getArchiveVersionCode(c, apkFile.absolutePath) else 0L
+            if (!zipOk || apkVerCode <= 0L) {
+                apkFile.delete()
+                PilotCore.log("[UPD] Aborted install — downloaded APK failed integrity check (zipOk=$zipOk, ver=$apkVerCode)")
+                return "Download corrupted or incomplete — keeping current app safely."
+            }
+            if (customRaw.isEmpty() && installedVerCode > 0L && apkVerCode <= installedVerCode) {
                 apkFile.delete()
                 if (newTag.isNotEmpty()) {
                     prefs.edit().putString("last_upd_tag", newTag).apply()
@@ -212,10 +222,12 @@ object AppUpdater {
             PilotCore.setRejoinArmedOnDisk(wasRejoinActive)
             prefs.edit().putString("last_upd_tag", newTag).commit()
 
-            PilotCore.log("[UPD] Launching fast detached OTA installer (rejoin=$wasRejoinActive)...")
+            PilotCore.log("[UPD] Launching safe in-place OTA installer (v#$installedVerCode -> v#$apkVerCode, rejoin=$wasRejoinActive)...")
             val scriptPath = "/data/local/tmp/pilot_do_install.sh"
             val logPath = "/data/local/tmp/pilot_upd.log"
             val svcActionFlag = if (wasRejoinActive) "-a ${PilotService.ACTION_START_REJOIN}" else "-a ${PilotService.ACTION_RECONNECT_BOT}"
+            // SAFE IN-PLACE ONLY: NEVER run `pm uninstall com.pilot.bot`!
+            // Retries in-place `-r -d -g` up to 3x so the app can NEVER vanish from the device!
             val swapScript = """
                 #!/system/bin/sh
                 trap '' HUP PIPE INT TERM
@@ -225,45 +237,28 @@ object AppUpdater {
                   [ -w "${'$'}cg" ] && echo ${'$'}$ > "${'$'}cg" 2>/dev/null
                 done
                 sleep 0.3
-                rm -rf /data/local/tmp/pilot_prefs_bak
-                cp -rf /data/data/com.pilot.bot/shared_prefs /data/local/tmp/pilot_prefs_bak 2>/dev/null
                 sz=${'$'}(wc -c < "$tmpPath" 2>/dev/null | tr -dc '0-9')
                 echo "[UPD] APK size=${'$'}sz"
                 install_ok=0
-                did_clean=0
-                if [ -n "${'$'}sz" ] && [ "${'$'}sz" -gt 100000 ]; then
-                  (cmd package install -r -d -g -S "${'$'}sz" < "$tmpPath" || pm install -r -d -g -S "${'$'}sz" < "$tmpPath") && install_ok=1
-                fi
-                if [ "${'$'}install_ok" -ne 1 ]; then
-                  (cmd package install -r -d -g "$tmpPath" || pm install -r -d -g "$tmpPath") && install_ok=1
-                fi
-                if [ "${'$'}install_ok" -ne 1 ]; then
-                  echo "[UPD] In-place failed; trying clean uninstall + install"
-                  did_clean=1
-                  pm uninstall com.pilot.bot
-                  sleep 0.5
+                for attempt in 1 2 3; do
+                  echo "[UPD] In-place install attempt ${'$'}attempt..."
                   if [ -n "${'$'}sz" ] && [ "${'$'}sz" -gt 100000 ]; then
-                    (cmd package install -g -S "${'$'}sz" < "$tmpPath" || pm install -g -S "${'$'}sz" < "$tmpPath") && install_ok=1
+                    out=${'$'}(cmd package install -r -d -g -S "${'$'}sz" < "$tmpPath" 2>&1 || pm install -r -d -g -S "${'$'}sz" < "$tmpPath" 2>&1)
+                    echo "${'$'}out"
+                    case "${'$'}out" in *Success*) install_ok=1; break;; esac
                   fi
-                  if [ "${'$'}install_ok" -ne 1 ]; then
-                    (cmd package install -g "$tmpPath" || pm install -g "$tmpPath") && install_ok=1
-                  fi
-                fi
-                echo "[UPD] install_ok=${'$'}install_ok did_clean=${'$'}did_clean"
+                  out2=${'$'}(cmd package install -r -d -g "$tmpPath" 2>&1 || pm install -r -d -g "$tmpPath" 2>&1)
+                  echo "${'$'}out2"
+                  case "${'$'}out2" in *Success*) install_ok=1; break;; esac
+                  sleep 2
+                done
+                echo "[UPD] install_ok=${'$'}install_ok (NEVER uninstalled)"
                 rm -f "$tmpPath" "$scriptPath"
-                if [ "${'$'}did_clean" -eq 1 ] && [ -d /data/local/tmp/pilot_prefs_bak ]; then
-                  mkdir -p /data/data/com.pilot.bot/shared_prefs
-                  cp -rf /data/local/tmp/pilot_prefs_bak/. /data/data/com.pilot.bot/shared_prefs/
-                  uid=${'$'}(stat -c "%u:%g" /data/data/com.pilot.bot 2>/dev/null)
-                  [ -n "${'$'}uid" ] && chown -R ${'$'}uid /data/data/com.pilot.bot/shared_prefs
-                  restorecon -RF /data/data/com.pilot.bot/shared_prefs 2>/dev/null
-                fi
-                rm -rf /data/local/tmp/pilot_prefs_bak
                 mkdir -p /data/data/com.pilot.bot/files
                 date +%s > /data/data/com.pilot.bot/files/pilot_heartbeat.ts 2>/dev/null
                 cmd appops set com.pilot.bot SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
                 cmd appops set com.pilot.bot READ_CLIPBOARD allow >/dev/null 2>&1
-                # Immediately start PilotService (continues flow & brings running clones to front in <1s)
+                # Immediately start PilotService (continues flow & keeps existing app running even if install failed)
                 am start-foreground-service -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1
                 # Only open MainActivity UI if no Roblox clones are currently running (never cover live Roblox clones!)
                 has_rbx=0
@@ -338,7 +333,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.6.3"
+    const val APP_VERSION = "v1.6.4"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
