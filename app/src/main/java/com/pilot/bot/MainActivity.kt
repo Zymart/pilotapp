@@ -122,7 +122,7 @@ class MainActivity : Activity() {
                 syncPowerButton()
                 refreshTelemetry()
             }
-            uiHandler.postDelayed(this, 1200L)
+            uiHandler.postDelayed(this, 650L)
         }
     }
 
@@ -1355,8 +1355,14 @@ class MainActivity : Activity() {
         }
 
         if (Rejoiner.isRunning() || cachedRjEnabled) {
+            val displaySlots = slots.filter { s ->
+                s.status != "LOGGED_OUT" && s.status != "REVOKED" && s.status != "EMPTY" && s.username.isNotBlank()
+            }
+            val onlineDisplayCount = displaySlots.count { s ->
+                s.reportedOnline || (s.lastPingMs > 0L && (now - s.lastPingMs) < 60_000L)
+            }
             val pauseSuffix = if (Rejoiner.isPaused()) "  ·  PAUSED" else ""
-            blackHeaderStatsTv.text = "$activeCount/${slots.size} ONLINE  ·  RAM ${ramPctVal.toInt()}%$pauseSuffix"
+            blackHeaderStatsTv.text = "$onlineDisplayCount/${displaySlots.size} ONLINE  ·  RAM ${ramPctVal.toInt()}%$pauseSuffix"
             val blackStream = PilotCore.getLogs().takeLast(80).joinToString("\n").ifBlank { "Starting clones..." }
             if (blackStream != lastBlackLogText) {
                 lastBlackLogText = blackStream
@@ -1364,7 +1370,6 @@ class MainActivity : Activity() {
                 blackLogScrollView.post { blackLogScrollView.fullScroll(View.FOCUS_DOWN) }
             }
 
-            val displaySlots = slots.filter { it.username.isNotBlank() || it.status != "EMPTY" }.ifEmpty { slots }
             val newCardsSig = displaySlots.joinToString("|") { s ->
                 val pingBucket = if (s.lastPingMs > 0L) ((now - s.lastPingMs) / 3000L).toString() else "w"
                 "${s.pkg}:${s.username}:${s.status}:${s.gameState}:${s.fps}:${s.pingMs}:${s.memMb}:${s.placeId}:${s.reportedOnline}:$pingBucket"
@@ -1373,7 +1378,7 @@ class MainActivity : Activity() {
                 lastBlackCardsSig = newCardsSig
                 blackCardsContainer.removeAllViews()
                 if (displaySlots.isEmpty()) {
-                    blackCardsContainer.addView(buildEmptySlotBanner("No Roblox clone accounts detected yet."))
+                    blackCardsContainer.addView(buildEmptySlotBanner("No active Roblox accounts detected yet."))
                 } else {
                     for (s in displaySlots) {
                         blackCardsContainer.addView(buildLiveSlotCard(s, now, isBlackout = true))

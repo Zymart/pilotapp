@@ -26,9 +26,13 @@ object SessionVault {
         return SuShell.exec(cmd).trim()
     }
 
-    /** Validates a cookie against Roblox auth API. Returns username if valid, null if revoked/expired. */
-    fun validateCookie(cookie: String): String? {
-        if (cookie.length < 40) return null
+    enum class CookieStatus { VALID, REVOKED, NET_ERROR }
+
+    data class CookieCheckOutcome(val status: CookieStatus, val username: String = "")
+
+    /** Validates a cookie against Roblox auth API with distinction between revoked (401/403) vs network errors. */
+    fun validateCookieDetailed(cookie: String): CookieCheckOutcome {
+        if (cookie.length < 40) return CookieCheckOutcome(CookieStatus.REVOKED)
         return runCatching {
             val conn = (URL("https://users.roblox.com/v1/users/authenticated").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -38,13 +42,25 @@ object SessionVault {
                 setRequestProperty("Accept", "application/json")
             }
             val code = conn.responseCode
-            if (code == 200) {
-                val body = conn.inputStream.bufferedReader().readText()
-                JSONObject(body).optString("name").ifEmpty { null }
-            } else {
-                null
+            val res = when (code) {
+                200 -> {
+                    val body = conn.inputStream.bufferedReader().readText()
+                    val name = JSONObject(body).optString("name").orEmpty()
+                    if (name.isNotEmpty()) CookieCheckOutcome(CookieStatus.VALID, name)
+                    else CookieCheckOutcome(CookieStatus.REVOKED)
+                }
+                401, 403 -> CookieCheckOutcome(CookieStatus.REVOKED)
+                else -> CookieCheckOutcome(CookieStatus.NET_ERROR)
             }
-        }.getOrNull()
+            conn.disconnect()
+            res
+        }.getOrDefault(CookieCheckOutcome(CookieStatus.NET_ERROR))
+    }
+
+    /** Validates a cookie against Roblox auth API. Returns username if valid, null if revoked/expired. */
+    fun validateCookie(cookie: String): String? {
+        val out = validateCookieDetailed(cookie)
+        return if (out.status == CookieStatus.VALID) out.username else null
     }
 
     /** Calls POST auth.roblox.com/v2/logout with X-CSRF-Token handshake to kill the session server-side. */

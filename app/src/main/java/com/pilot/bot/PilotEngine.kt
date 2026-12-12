@@ -267,6 +267,7 @@ object PilotCore {
     @Volatile var onDeltaKeyAlert: ((keyUrl: String, source: String) -> Unit)? = null
     @Volatile var onTriggerHostDistribute: (() -> Unit)? = null
     @Volatile var onHandlerIdentityChanged: (() -> Unit)? = null
+    @Volatile var onSlotsChanged: (() -> Unit)? = null
     @Volatile var cachedScan: List<AccInfo> = emptyList()
 
     private val logLines = CopyOnWriteArrayList<String>()
@@ -4630,6 +4631,9 @@ class PilotService : Service() {
         PilotCore.onHandlerIdentityChanged = {
             Thread { runCatching { hub?.ensureConnected(forceReconnect = true) } }.apply { isDaemon = true; start() }
         }
+        PilotCore.onSlotsChanged = {
+            Thread { runCatching { if (hub?.isConnected == true) hub?.sendHelloOrPing("ping") } }.apply { isDaemon = true; start() }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -4723,18 +4727,18 @@ class PilotService : Service() {
 
         var last: List<AccInfo>? = null
         syncExec.scheduleAtFixedRate({
-            if (Rejoiner.isLaunching() || DeltaKeyWatcher.isFetching()) return@scheduleAtFixedRate
+            if (DeltaKeyWatcher.isFetching()) return@scheduleAtFixedRate
             val cur = PilotCore.scanRbx(this)
             if (cur != last) {
                 last = cur
                 cur.forEach {
-                    PilotCore.log("[SYNC] ${it.pkg} -> ${it.user} (${it.status})")
-                    if (it.status == "ACTIVE" && it.user != "Empty") {
-                        SessionVault.snapshot(this, it.pkg, it.user)
-                    }
+                    PilotCore.log("[SYNC] ${it.pkg.removePrefix("com.roblox.")} -> ${it.user} (${it.status})")
+                }
+                if (hub?.isConnected == true) {
+                    runCatching { hub?.sendHelloOrPing("ping") }
                 }
             }
-        }, 12, 25, TimeUnit.SECONDS)
+        }, 3, 4, TimeUnit.SECONDS)
 
         syncExec.scheduleAtFixedRate({
             AppUpdater.checkAndInstall(this, force = false)
