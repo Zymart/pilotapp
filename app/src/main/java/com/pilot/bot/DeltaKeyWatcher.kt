@@ -130,13 +130,62 @@ object DeltaKeyWatcher {
         }
     }
 
-    private fun notifyDeltaLinkOnce(ctx: Context, url: String, source: String) {
+    private const val PENDING_LINK_TTL_MS = 30L * 60_000L
+
+    fun hasPendingSentLink(ctx: Context): Boolean {
+        val p = PilotCore.prefs(ctx)
+        if (!p.getBoolean("delta_link_pending", false)) return false
+        val ts = p.getLong("delta_link_sent_ts", 0L)
+        if (ts <= 0L) return false
+        val age = System.currentTimeMillis() - ts
+        if (age < 0L || age > PENDING_LINK_TTL_MS) {
+            clearPendingSentLink(ctx)
+            return false
+        }
+        return true
+    }
+
+    fun getPendingSentAgeMinutes(ctx: Context): Long {
+        val ts = PilotCore.prefs(ctx).getLong("delta_link_sent_ts", 0L)
+        if (ts <= 0L) return 0L
+        return ((System.currentTimeMillis() - ts).coerceAtLeast(0L)) / 60_000L
+    }
+
+    fun clearPendingSentLink(ctx: Context) {
+        lastSentUrl = ""
+        lastSentTs = 0L
+        PilotCore.prefs(ctx).edit()
+            .putBoolean("delta_link_pending", false)
+            .putLong("delta_link_sent_ts", 0L)
+            .putString("delta_link_sent_url", "")
+            .apply()
+    }
+
+    private fun markLinkSentPending(ctx: Context, url: String, now: Long) {
+        lastSentUrl = url
+        lastSentTs = now
+        PilotCore.prefs(ctx).edit()
+            .putBoolean("delta_link_pending", true)
+            .putLong("delta_link_sent_ts", now)
+            .putString("delta_link_sent_url", url)
+            .apply()
+    }
+
+    private fun notifyDeltaLinkOnce(ctx: Context, url: String, source: String, forceSend: Boolean = false) {
         val clean = url.trim()
         if (!isLikelyCapturedDeltaLink(clean)) return
         val now = System.currentTimeMillis()
-        if (clean == lastSentUrl && (now - lastSentTs) < 60_000L) return
-        lastSentUrl = clean
-        lastSentTs = now
+        if (!forceSend && hasPendingSentLink(ctx)) {
+            val mins = getPendingSentAgeMinutes(ctx)
+            PilotCore.log("[DELTA-KEY] Delta key link already sent (${mins}m ago) & awaiting Put Delta Key — skipping duplicate alert")
+            if (!Rejoiner.isPaused()) {
+                Rejoiner.setPaused(true)
+                PilotCore.onSlotsChanged?.invoke()
+            }
+            return
+        }
+        if (!forceSend && clean == lastSentUrl && (now - lastSentTs) < 60_000L) return
+        markLinkSentPending(ctx, clean, now)
 
         val cfg = Rejoiner.loadConfig(ctx)
         if (cfg.deltaPlatoUrl != clean) {
@@ -406,7 +455,7 @@ object DeltaKeyWatcher {
      *   - Continue button:                 rx=0.830, ry=0.580
      *   - Receive Key button:              rx=0.830, ry=0.680 (span 0.646..0.712)
      */
-    private fun tapReceiveKeyInRunningCloneSync(appCtx: Context, slot: CloneSlot, gen: Long): Boolean {
+    private fun tapReceiveKeyInRunningCloneSync(appCtx: Context, slot: CloneSlot, gen: Long, forceSend: Boolean = false): Boolean {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
         val box = resolveBestCloneContentBox(appCtx, slot.pkg, slot.targetBounds)
 
@@ -435,8 +484,7 @@ object DeltaKeyWatcher {
             val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
             if (caught.isNotEmpty()) {
                 SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                lastSentUrl = ""
-                notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
+                notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]", forceSend = forceSend)
                 return true
             }
         }
@@ -466,8 +514,7 @@ object DeltaKeyWatcher {
             val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
             if (caught.isNotEmpty()) {
                 SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                lastSentUrl = ""
-                notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]")
+                notifyDeltaLinkOnce(appCtx, caught, "${slot.username} [$slotLabel]", forceSend = forceSend)
                 return true
             }
         }
@@ -479,11 +526,16 @@ object DeltaKeyWatcher {
     /**
      * Automatically taps Delta's right-docked "Receive Key" button on an already-running clone
      * (without restarting other clones!) when Auto-Rejoiner detects a clone is running
-     * with no Lua bridge ping. Copies the link to clipboard (kills Chrome if opened) and sends
-     * it to Discord with the Put Delta Key button.
+     * with no Lua bridge ping. Skips automatically if this device already sent an active
+     * Delta Key Link (even after a staff `/rejoin`!).
      */
     fun tryAutoCaptureOnRunningClone(ctx: Context, slot: CloneSlot) {
         val appCtx = ctx.applicationContext
+        if (hasPendingSentLink(appCtx)) {
+            val mins = getPendingSentAgeMinutes(appCtx)
+            PilotCore.log("[DELTA-KEY] Already sent Delta key link (${mins}m ago) — waiting for staff Put Delta Key (skipping duplicate Receive Key)")
+            return
+        }
         if (!fetching.compareAndSet(false, true)) return
         cancelFlag.set(false)
         val gen = fetchGen.incrementAndGet()
@@ -491,7 +543,7 @@ object DeltaKeyWatcher {
         Thread {
             try {
                 ensureClipboardAccess(appCtx)
-                val ok = tapReceiveKeyInRunningCloneSync(appCtx, slot, gen)
+                val ok = tapReceiveKeyInRunningCloneSync(appCtx, slot, gen, forceSend = false)
                 if (!ok) {
                     val slotLabel = slot.pkg.removePrefix("com.roblox.")
                     PilotCore.log("[DELTA-KEY] No key link copied on $slotLabel yet (Delta may already be keyed or still loading)")
@@ -517,8 +569,7 @@ object DeltaKeyWatcher {
             Rejoiner.setPaused(true)
             PilotCore.onSlotsChanged?.invoke()
         }
-        lastSentUrl = ""
-        lastSentTs = 0L
+        clearPendingSentLink(appCtx)
         detectedPortalUrl = ""
         val cfg = Rejoiner.loadConfig(appCtx)
         if (cfg.deltaPlatoUrl.isNotBlank()) {
@@ -617,8 +668,7 @@ object DeltaKeyWatcher {
                     val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true, allowForegroundPeek = true)
                     if (caught.isNotEmpty()) {
                         SuShell.exec("am force-stop com.android.chrome >/dev/null 2>&1")
-                        lastSentUrl = ""
-                        notifyDeltaLinkOnce(appCtx, caught, "Fresh Redo · ${clone.username} [$slotLabel]")
+                        notifyDeltaLinkOnce(appCtx, caught, "Fresh Redo · ${clone.username} [$slotLabel]", forceSend = true)
                         return@Thread
                     }
                 }
@@ -645,7 +695,8 @@ object DeltaKeyWatcher {
         Thread {
             try {
                 ensureClipboardAccess(appCtx)
-                // Always clear stale clipboard so an old expired link is never resent!
+                // Manual /deltalink request: clear previous pending link so a fresh one can be sent
+                clearPendingSentLink(appCtx)
                 clearClipboardEverywhere(appCtx)
                 detectedPortalUrl = ""
 
@@ -665,7 +716,7 @@ object DeltaKeyWatcher {
 
                 for (runningClone in availableClones.filter { it.pkg in runningPkgs }) {
                     if (cancelFlag.get() || fetchGen.get() != gen) return@Thread
-                    if (tapReceiveKeyInRunningCloneSync(appCtx, runningClone, gen)) {
+                    if (tapReceiveKeyInRunningCloneSync(appCtx, runningClone, gen, forceSend = true)) {
                         return@Thread
                     }
                 }
@@ -1057,6 +1108,7 @@ object DeltaKeyWatcher {
             }
 
             // Unpause & ensure Auto-Rejoiner watchdog is active (without killing the freshly keyed clones!)
+            clearPendingSentLink(appCtx)
             val cfg = Rejoiner.loadConfig(appCtx)
             PilotCore.setRejoinArmedOnDisk(true)
             Rejoiner.saveConfig(appCtx, cfg.copy(enabled = true, deltaPlatoUrl = ""))

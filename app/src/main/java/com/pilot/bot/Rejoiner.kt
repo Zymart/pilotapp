@@ -1048,6 +1048,10 @@ object Rejoiner {
         lastAnyBridgePingMs = now
         lastPingUser = user
         lastPingPlaceId = placeId
+        // A live Lua bridge ping proves Delta is now keyed — clear any pending Delta Key Link flag!
+        if (DeltaKeyWatcher.hasPendingSentLink(ctx)) {
+            DeltaKeyWatcher.clearPendingSentLink(ctx)
+        }
 
         val matched = slots.values.firstOrNull { it.username.equals(user, ignoreCase = true) }
             ?: slots.values.firstOrNull { it.username.isBlank() }
@@ -1586,6 +1590,7 @@ object Rejoiner {
                 sinceLaunch >= 40_000L &&
                 slot.lastPingMs == 0L &&
                 !DeltaKeyWatcher.isFetching() &&
+                !DeltaKeyWatcher.hasPendingSentLink(ctx) &&
                 (now - lastAutoDeltaCheckMs) >= 120_000L &&
                 slot.memMb >= 240
             ) {
