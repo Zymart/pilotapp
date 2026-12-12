@@ -182,15 +182,16 @@ object AppUpdater {
                 #!/system/bin/sh
                 trap '' HUP PIPE INT TERM
                 exec >"$logPath" 2>&1
-                echo ${'$'}$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
-                echo ${'$'}$ > /dev/cpuset/background/tasks 2>/dev/null
+                for cg in /acct/uid_0/tasks /sys/fs/cgroup/cgroup.procs /dev/cpuset/foreground/tasks /dev/stune/foreground/tasks; do
+                  [ -w "${'$'}cg" ] && echo ${'$'}$ > "${'$'}cg" 2>/dev/null
+                done
                 sleep 1
                 rm -rf /data/local/tmp/pilot_prefs_bak
                 cp -rf /data/data/com.pilot.bot/shared_prefs /data/local/tmp/pilot_prefs_bak 2>/dev/null
-                if ! pm install -r -d -g "$tmpPath"; then
+                if ! (cmd package install -r -d -g "$tmpPath" || pm install -r -d -g "$tmpPath"); then
                   pm uninstall com.pilot.bot
                   sleep 1
-                  pm install -g "$tmpPath"
+                  cmd package install -g "$tmpPath" || pm install -g "$tmpPath"
                 fi
                 rm -f "$tmpPath" "$scriptPath"
                 if [ -d /data/local/tmp/pilot_prefs_bak ]; then
@@ -210,8 +211,11 @@ object AppUpdater {
             SuShell.exec("cp '${localSh.absolutePath}' '$scriptPath' && chmod 755 '$scriptPath'")
             localSh.delete()
 
-            runCatching {
-                ProcessBuilder("su", "-c", "setsid sh '$scriptPath' </dev/null >/dev/null 2>&1 &").start()
+            val startedDetached = SuShell.exec("nohup setsid sh '$scriptPath' >/dev/null 2>&1 </dev/null & echo LAUNCHED")
+            if (!startedDetached.contains("LAUNCHED")) {
+                runCatching {
+                    ProcessBuilder("su", "-c", "nohup sh '$scriptPath' </dev/null >/dev/null 2>&1 &").start()
+                }
             }
             return "Installing update & reopening Pilot automatically (was ${PilotCore.APP_VERSION})..."
         } finally {
@@ -223,32 +227,47 @@ object AppUpdater {
         return runCatching {
             val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
             http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return false
+                if (!resp.isSuccessful) {
+                    PilotCore.log("[UPD] HTTP ${resp.code} downloading APK")
+                    return false
+                }
                 val ctype = resp.header("Content-Type") ?: ""
                 if (ctype.contains("text/html", ignoreCase = true)) {
                     val html = resp.body?.string() ?: return false
-                    val confirm = Regex("""name="confirm"\s+value="([^"]+)"""").find(html)?.groupValues?.get(1)
+                    val confirm = Regex("""name="confirm"\s+value="([^"]+)"""").find(html)?.groupValues?.get(1) ?: "t"
                     val uuid = Regex("""name="uuid"\s+value="([^"]+)"""").find(html)?.groupValues?.get(1)
                     val id = Regex("""[?&]id=([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
-                    if (!id.isNullOrEmpty() && !confirm.isNullOrEmpty()) {
+                    if (!id.isNullOrEmpty() && !url.contains("confirm=")) {
                         val bypass = "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=$confirm" +
                                 (if (!uuid.isNullOrEmpty()) "&uuid=$uuid" else "")
                         return downloadBinary(bypass, dest)
                     }
                     return false
                 }
-                val bytes = resp.body?.bytes() ?: return false
-                if (bytes.size < 100_000) return false
-                if (bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) return false
-                FileOutputStream(dest).use { it.write(bytes) }
+                val body = resp.body ?: return false
+                body.byteStream().use { input ->
+                    FileOutputStream(dest).use { output ->
+                        input.copyTo(output, bufferSize = 32_768)
+                    }
+                }
+                if (!dest.exists() || dest.length() < 100_000L) return false
+                val hdr = ByteArray(2)
+                dest.inputStream().use { if (it.read(hdr) < 2) return false }
+                if (hdr[0] != 0x50.toByte() || hdr[1] != 0x4B.toByte()) {
+                    dest.delete()
+                    return false
+                }
                 true
             }
-        }.getOrDefault(false)
+        }.getOrElse {
+            PilotCore.log("[UPD] Download error: ${it.message}")
+            false
+        }
     }
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.4.6"
+    const val APP_VERSION = "v1.4.7"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
     private const val SHARED_SYNC_PATH = "/sdcard/pilot_sync.txt"
@@ -701,6 +720,18 @@ object PilotCore {
     fun getUpdateUrl(c: Context) = prefs(c).getString("upd_url", "") ?: ""
     fun getWebhookUrl(c: Context) = prefs(c).getString("webhook_url", "") ?: ""
     fun getAutoSsEnabled(c: Context) = prefs(c).getBoolean("auto_ss_5m", false)
+
+    fun getDeviceId(c: Context): String {
+        val p = prefs(c)
+        val cached = p.getString("hub_device_id", "")?.trim().orEmpty()
+        if (cached.isNotEmpty()) return cached
+        val aid = runCatching {
+            Settings.Secure.getString(c.contentResolver, Settings.Secure.ANDROID_ID)?.trim().orEmpty()
+        }.getOrDefault("")
+        val id = aid.ifEmpty { java.util.UUID.randomUUID().toString().replace("-", "").take(12) }
+        p.edit().putString("hub_device_id", id).apply()
+        return id
+    }
 
     fun getHubUrl(c: Context): String {
         val prefsObj = prefs(c)
@@ -4742,7 +4773,7 @@ class PilotService : Service() {
 
         syncExec.scheduleAtFixedRate({
             AppUpdater.checkAndInstall(this, force = false)
-        }, 5, 30, TimeUnit.MINUTES)
+        }, 25, 900, TimeUnit.SECONDS)
 
         // Automatic whole-device screenshot every 5 minutes to !setup / /pilot_setup webhook/channel
         val autoSsJitterSec = 300L + (abs(PilotCore.getCloud(this).hashCode()) % 20).toLong()

@@ -161,7 +161,7 @@ class HubClient(private val ctx: Context) {
                 retryDelaySec = 5L
                 PilotCore.isHubConnected = true
                 PilotCore.log("[HUB] Connected to Bot-Hosting as $cloud (${PilotCore.APP_VERSION})")
-                sendHelloOrPing("hello")
+                sendHelloOrPing("hello", sockOverride = w)
             }
 
             override fun onMessage(w: WebSocket, text: String) {
@@ -255,12 +255,12 @@ class HubClient(private val ctx: Context) {
         return arr
     }
 
-    private fun sendJson(obj: JSONObject): Boolean {
-        val sock = ws ?: return false
+    private fun sendJson(obj: JSONObject, sockOverride: WebSocket? = null): Boolean {
+        val sock = sockOverride ?: ws ?: return false
         return runCatching { sock.send(obj.toString()) }.getOrDefault(false)
     }
 
-    fun sendHelloOrPing(msgType: String = "ping") {
+    fun sendHelloOrPing(msgType: String = "ping", sockOverride: WebSocket? = null) {
         val cfg = Rejoiner.loadConfig(ctx)
         val roleArr = JSONArray().apply {
             PilotCore.getAllowedIds(ctx).forEach { put(it) }
@@ -268,6 +268,7 @@ class HubClient(private val ctx: Context) {
         val pkt = JSONObject()
             .put("type", msgType)
             .put("device", PilotCore.getCloud(ctx))
+            .put("device_id", PilotCore.getDeviceId(ctx))
             .put("secret", PilotCore.getHubSecret(ctx))
             .put("version", PilotCore.APP_VERSION)
             .put("allowed_roles", roleArr)
@@ -279,7 +280,7 @@ class HubClient(private val ctx: Context) {
             .put("rejoin_paused", Rejoiner.isPaused())
             .put("place_id", cfg.targetPlaceId)
             .put("slots", buildSlotsJson())
-        sendJson(pkt)
+        sendJson(pkt, sockOverride)
     }
 
     fun sendEvent(
@@ -322,10 +323,23 @@ class HubClient(private val ctx: Context) {
                         .joinToString(",")
                     else -> rawRoles?.toString()?.trim().orEmpty()
                 }
-                if (ch.isNotBlank()) PilotCore.saveSsChannel(ctx, ch)
-                if (wh.isNotBlank()) PilotCore.saveWebhookUrl(ctx, wh)
-                if (pkt.has("auto_ss")) PilotCore.saveAutoSsEnabled(ctx, pkt.optBoolean("auto_ss", true))
-                if (pkt.has("allowed_roles")) {
+                var changed = false
+                if (ch.isNotBlank() && ch != PilotCore.getSsChannel(ctx)) {
+                    PilotCore.saveSsChannel(ctx, ch)
+                    changed = true
+                }
+                if (wh.isNotBlank() && wh != PilotCore.getWebhookUrl(ctx)) {
+                    PilotCore.saveWebhookUrl(ctx, wh)
+                    changed = true
+                }
+                if (pkt.has("auto_ss")) {
+                    val autoSsVal = pkt.optBoolean("auto_ss", true)
+                    if (autoSsVal != PilotCore.getAutoSsEnabled(ctx)) {
+                        PilotCore.saveAutoSsEnabled(ctx, autoSsVal)
+                        changed = true
+                    }
+                }
+                if (pkt.has("allowed_roles") && roles != PilotCore.getAllowedIdsRaw(ctx)) {
                     PilotCore.saveConfig(
                         ctx,
                         PilotCore.getCloud(ctx),
@@ -336,9 +350,11 @@ class HubClient(private val ctx: Context) {
                         PilotCore.getWebhookUrl(ctx),
                         PilotCore.getAutoSsEnabled(ctx)
                     )
+                    changed = true
                 }
-                PilotCore.log("[HUB] Synced setup (channel=$ch autoSS=${PilotCore.getAutoSsEnabled(ctx)})")
-                sendHelloOrPing("ping")
+                if (changed) {
+                    PilotCore.log("[HUB] Synced setup (channel=$ch autoSS=${PilotCore.getAutoSsEnabled(ctx)})")
+                }
             }
             "cmd" -> handleCommand(pkt)
         }

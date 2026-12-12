@@ -296,7 +296,9 @@ object Rejoiner {
         // Undo prior AOSP freeform overrides so UGPhone's existing window bar never gets wrapped in a 2nd white caption bar
         SuShell.exec(
             "settings put global enable_freeform_support 0 >/dev/null 2>&1; " +
-                "settings put global force_resizable_activities 0 >/dev/null 2>&1"
+                "settings put global force_resizable_activities 0 >/dev/null 2>&1; " +
+                "settings delete global enable_freeform_support >/dev/null 2>&1; " +
+                "settings delete global force_resizable_activities >/dev/null 2>&1"
         )
     }
 
@@ -1409,6 +1411,9 @@ object Rejoiner {
                             arrangeSmartLayout(ctx, ensureLaunched = false)
                         }
                         if (sleepWhileLaunchActive(2800L, lGen)) {
+                            arrangeSmartLayout(ctx, ensureLaunched = false)
+                        }
+                        if (sleepWhileLaunchActive(4200L, lGen)) {
                             arrangeSmartLayout(ctx, ensureLaunched = false)
                         }
                     }
