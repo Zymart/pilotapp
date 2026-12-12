@@ -58,8 +58,10 @@ data class RejoinConfig(
     val autoStartOnBoot: Boolean = true,
     val targetPlaceId: String = "8304191830",
     val privateServerLinks: String = "",
+    val accountTargets: Map<String, String> = emptyMap(),
     val fpsOptimization: Boolean = true,
     val render3dOff: Boolean = false,
+    val antiAfk: Boolean = true,
     val nousigiKeyPath: String = "",
     val autoGetDeltaKey: Boolean = true,
     val deltaPlatoUrl: String = "",
@@ -71,12 +73,24 @@ data class RejoinConfig(
 object Rejoiner {
     val FAMOUS_GAMES = listOf(
         FamousGame("Anime Adventures", "8304191830"),
-        FamousGame("Blox Fruits", "2753915549"),
+        FamousGame("Anime Pixel Legends", "127888232241302"),
+        FamousGame("Anime Crusaders", "107573139811370"),
         FamousGame("Anime Vanguards", "16146832113"),
+        FamousGame("Anime Defenders", "17017769292"),
+        FamousGame("Anime Last Stand", "12886143095"),
+        FamousGame("Arise Crossover", "87039211657390"),
+        FamousGame("Blox Fruits", "2753915549"),
         FamousGame("Fisch", "16732694052"),
-        FamousGame("Pet Simulator 99", "8737899170"),
-        FamousGame("Steal a Brainrot", "109983668079237"),
         FamousGame("Grow a Garden", "126884695634066"),
+        FamousGame("Steal a Brainrot", "109983668079237"),
+        FamousGame("Pet Simulator 99", "8737899170"),
+        FamousGame("Bubble Gum Simulator INFINITY", "85896571713843"),
+        FamousGame("Jujutsu Infinite", "10450270085"),
+        FamousGame("Dead Rails", "116495829188952"),
+        FamousGame("Blue Lock: Rivals", "18668065416"),
+        FamousGame("99 Nights in the Forest", "79546208627805"),
+        FamousGame("Sol's RNG", "15532962292"),
+        FamousGame("Bee Swarm Simulator", "1537690962"),
         FamousGame("Auto (Last Place ID)", ""),
         FamousGame("Custom Place ID / VIP", "CUSTOM")
     )
@@ -122,6 +136,90 @@ object Rejoiner {
         PilotCore.log(if (paused) "[REJOINER] Paused — watchdog & launches suspended" else "[REJOINER] Resumed")
     }
 
+    fun resolveGameOrTarget(raw: String): String {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return ""
+        if (clean.startsWith("http://", true) || clean.startsWith("https://", true) || clean.all { it.isDigit() }) {
+            return clean
+        }
+        val low = clean.lowercase()
+        val exact = FAMOUS_GAMES.firstOrNull {
+            it.placeId.isNotEmpty() && it.placeId != "CUSTOM" && it.name.equals(clean, ignoreCase = true)
+        }
+        if (exact != null) return exact.placeId
+        val partial = FAMOUS_GAMES.firstOrNull {
+            it.placeId.isNotEmpty() && it.placeId != "CUSTOM" &&
+                (it.name.lowercase().contains(low) || low.contains(it.name.lowercase()))
+        }
+        return partial?.placeId ?: clean
+    }
+
+    fun parseAccountTargetsJson(raw: String): Map<String, String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyMap()
+        val out = linkedMapOf<String, String>()
+        if (trimmed.startsWith("{")) {
+            runCatching {
+                val obj = JSONObject(trimmed)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next().trim().lowercase()
+                    val v = resolveGameOrTarget(obj.optString(k, "").ifBlank { obj.optString(k.uppercase(), "") })
+                    if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+                }
+            }
+            if (out.isNotEmpty()) return out
+        }
+        return parseAccountTargetsLines(trimmed)
+    }
+
+    fun parseAccountTargetsLines(raw: String): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        for (line in raw.lines()) {
+            val s = line.trim()
+            if (s.isEmpty() || s.startsWith("#")) continue
+            val sep = when {
+                s.contains("=") -> '='
+                s.contains(":") && !s.startsWith("http", true) -> ':'
+                else -> continue
+            }
+            val key = s.substringBefore(sep).trim().lowercase()
+            val value = resolveGameOrTarget(s.substringAfter(sep).trim())
+            if (key.isNotEmpty() && value.isNotEmpty()) {
+                out[key] = value
+            }
+        }
+        return out
+    }
+
+    fun serializeAccountTargetsJson(map: Map<String, String>): String {
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            val ck = k.trim().lowercase()
+            val cv = v.trim()
+            if (ck.isNotEmpty() && cv.isNotEmpty()) obj.put(ck, cv)
+        }
+        return obj.toString()
+    }
+
+    fun formatAccountTargetsLines(map: Map<String, String>): String {
+        return map.entries.joinToString("\n") { "${it.key}=${it.value}" }
+    }
+
+    fun resolveTargetForSlot(cfg: RejoinConfig, slot: CloneSlot): String {
+        if (cfg.accountTargets.isEmpty()) return ""
+        val keysToTry = listOf(
+            slot.username.trim().lowercase(),
+            slot.pkg.trim().lowercase(),
+            slot.pkg.removePrefix("com.roblox.").trim().lowercase()
+        ).filter { it.isNotEmpty() }
+        for (k in keysToTry) {
+            val hit = cfg.accountTargets[k]
+            if (!hit.isNullOrBlank()) return resolveGameOrTarget(hit)
+        }
+        return ""
+    }
+
     fun loadConfig(ctx: Context): RejoinConfig {
         val p = PilotCore.prefs(ctx)
         val flagArmed = PilotCore.isRejoinArmedOnDisk()
@@ -130,8 +228,10 @@ object Rejoiner {
             autoStartOnBoot = p.getBoolean("rj_boot", true),
             targetPlaceId = p.getString("rj_place", "8304191830").orEmpty(),
             privateServerLinks = p.getString("rj_vip", "").orEmpty(),
+            accountTargets = parseAccountTargetsJson(p.getString("rj_account_targets", "").orEmpty()),
             fpsOptimization = p.getBoolean("rj_fps", true),
             render3dOff = p.getBoolean("rj_3doff", false),
+            antiAfk = p.getBoolean("rj_anti_afk", true),
             nousigiKeyPath = p.getString("rj_nousigi_key_path", "").orEmpty(),
             autoGetDeltaKey = p.getBoolean("rj_auto_delta", true),
             deltaPlatoUrl = p.getString("rj_delta_url", "").orEmpty(),
@@ -148,8 +248,10 @@ object Rejoiner {
             .putBoolean("rj_boot", cfg.autoStartOnBoot)
             .putString("rj_place", cfg.targetPlaceId.trim())
             .putString("rj_vip", cfg.privateServerLinks.trim())
+            .putString("rj_account_targets", serializeAccountTargetsJson(cfg.accountTargets))
             .putBoolean("rj_fps", cfg.fpsOptimization)
             .putBoolean("rj_3doff", cfg.render3dOff)
+            .putBoolean("rj_anti_afk", cfg.antiAfk)
             .putString("rj_nousigi_key_path", cfg.nousigiKeyPath.trim())
             .putBoolean("rj_auto_delta", cfg.autoGetDeltaKey)
             .putString("rj_delta_url", cfg.deltaPlatoUrl.trim())
@@ -987,7 +1089,7 @@ object Rejoiner {
         val want3dOff = cfg.render3dOff && now > screenshot3dHoldUntilMs
         val wantCapture = pendingLuaCaptureUser.isNotEmpty() && pendingLuaCaptureUser.equals(user, ignoreCase = true)
         if (wantCapture) pendingLuaCaptureUser = ""
-        return """{"ok":true,"fpsOpt":${cfg.fpsOptimization},"render3dOff":$want3dOff,"capture":$wantCapture}"""
+        return """{"ok":true,"fpsOpt":${cfg.fpsOptimization},"render3dOff":$want3dOff,"antiAfk":${cfg.antiAfk},"capture":$wantCapture}"""
     }
 
     fun onBridgeTeleport(user: String) {
@@ -1035,12 +1137,18 @@ object Rejoiner {
 
     private fun mapErrorCodeMeaning(code: String): String = when (code.trim()) {
         "256" -> "Error Code 256 — Lost connection due to unknown network error"
-        "267" -> "Error Code 267 — Kicked from experience / game script"
+        "260" -> "Error Code 260 — Connection timed out / failed to receive server data"
+        "262" -> "Error Code 262 — Error sending/loading player data"
+        "266" -> "Error Code 266 — Connection timed out (network hiccup)"
+        "267" -> "Error Code 267 — Kicked from experience (Failed Data Load / Game Script / Moderator Kick)"
         "268" -> "Error Code 268 — Kicked for unexpected client behavior (10m cooldown)"
         "273" -> "Error Code 273 — Same account launched from another device"
+        "274" -> "Error Code 274 — Game server shut down / maintenance"
         "277" -> "Error Code 277 — Lost connection to Roblox game server"
+        "278" -> "Error Code 278 — Kicked due to 20-minute inactivity (AFK)"
         "279" -> "Error Code 279 — Failed to connect to game server (timeout / ID=17)"
         "280" -> "Error Code 280 — Roblox client version is out of date"
+        "291" -> "Error Code 291 — Player removed from DataModel / kicked"
         "292" -> "Error Code 292 — Low memory disconnect on device"
         "524" -> "Error Code 524 — Not authorized to join this experience (VIP / Private server permission)"
         "529" -> "Error Code 529 — Roblox service unavailable / server error"
@@ -1140,9 +1248,35 @@ object Rejoiner {
             }
             else -> {
                 slot.status = "OFFLINE"
-                val shouldClearCache = cleanCode in setOf("256", "277", "279", "524", "772", "773", "PROMPT")
-                notifyDisconnectAlert(ctx, slot, detailedReason, "Auto-rejoining clone${if (shouldClearCache) " (cache cleared)" else ""}")
-                queueStaggeredLaunch(ctx, slot, "Disconnected ($cleanCode)", clearCache = shouldClearCache)
+                val isDataOrModKick = cleanCode == "267" || cleanCode == "291" ||
+                    cleanMsg.contains("data", true) || cleanMsg.contains("moderator", true) ||
+                    cleanMsg.contains("failed to load", true)
+                val isAfkKick = cleanCode == "278" || cleanMsg.contains("20 minutes", true) || cleanMsg.contains("idle", true)
+                val shouldClearCache = cleanCode in setOf(
+                    "256", "260", "262", "266", "267", "274", "277", "278", "279",
+                    "291", "292", "524", "529", "772", "773", "PROMPT"
+                ) || isDataOrModKick || isAfkKick
+                val actionLabel = when {
+                    isAfkKick -> "Auto-rejoining after 20m AFK kick (cache cleared)"
+                    isDataOrModKick -> "Waiting 6s for DataStore/kick recovery, then auto-rejoining (cache cleared)"
+                    else -> "Auto-rejoining clone${if (shouldClearCache) " (cache cleared)" else ""}"
+                }
+                notifyDisconnectAlert(ctx, slot, detailedReason, actionLabel)
+                if (isDataOrModKick) {
+                    // Brief 6s delay so Roblox DataStore session lock releases cleanly before rejoining
+                    slot.launchPending = true
+                    slot.launchPendingSinceMs = System.currentTimeMillis()
+                    Thread {
+                        runCatching { Thread.sleep(6_000L) }
+                        if (!pausedGlobal.get() && running.get() && !DeltaKeyWatcher.isFetching()) {
+                            queueStaggeredLaunch(ctx, slot, "Kick/DataLoad ($cleanCode)", clearCache = true)
+                        } else {
+                            slot.launchPending = false
+                        }
+                    }.apply { isDaemon = true; start() }
+                } else {
+                    queueStaggeredLaunch(ctx, slot, "Disconnected ($cleanCode)", clearCache = shouldClearCache)
+                }
             }
         }
     }
@@ -1340,6 +1474,21 @@ object Rejoiner {
                 PilotCore.log("[REJOINER] ${slot.username} closed ($reasonDesc) -> rejoining")
                 notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone")
                 queueStaggeredLaunch(ctx, slot, "Closed", gen)
+                continue
+            }
+
+            // Hard OS freeze safeguard: if CPU ticks stay frozen at 0 for 30+ ticks (~120s) even with a process alive
+            if (slot.frozenTicks >= 30 && sinceLaunch >= startupGraceMs) {
+                val detected = detectOnScreenErrorForSlot(slot.pkg)
+                val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second)
+                else "App hard-frozen (0 CPU activity for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
+                slot.status = "OFFLINE"
+                slot.gameState = "Frozen (Hard Hang)"
+                slot.lastKickReason = reasonDesc.take(160)
+                slot.reportedOnline = false
+                PilotCore.log("[REJOINER] ${slot.username} hard-frozen ($reasonDesc) -> rejoining")
+                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
+                queueStaggeredLaunch(ctx, slot, "Hard freeze (${slot.frozenTicks * 4}s)", gen, clearCache = true)
                 continue
             }
 
@@ -1794,13 +1943,25 @@ object Rejoiner {
         }
     }
 
-    private fun buildLaunchUri(cfg: RejoinConfig, slot: CloneSlot): String {
+    internal fun buildLaunchUri(cfg: RejoinConfig, slot: CloneSlot): String {
+        // 1. Per-account Place ID / VIP Link override has highest priority!
+        val acctTarget = resolveTargetForSlot(cfg, slot)
+        if (acctTarget.isNotEmpty()) {
+            if (acctTarget.startsWith("http://", true) || acctTarget.startsWith("https://", true)) {
+                return acctTarget
+            }
+            if (acctTarget.all { it.isDigit() }) {
+                return "roblox://placeId=$acctTarget"
+            }
+        }
+        // 2. Device-wide VIP private server links
         val vips = cfg.privateServerLinks.split(",", "\n").map { it.trim() }.filter { it.isNotBlank() }
         if (vips.isNotEmpty()) {
             val pick = vips[vipIndex++ % vips.size]
             if (pick.startsWith("http", true)) return pick
         }
-        val pid = cfg.targetPlaceId.ifBlank { slot.placeId }
+        // 3. Device-wide Place ID or slot's last known placeId
+        val pid = resolveGameOrTarget(cfg.targetPlaceId).ifBlank { slot.placeId }
         return if (pid.all { it.isDigit() } && pid.isNotBlank()) {
             "roblox://placeId=$pid"
         } else ""
@@ -1808,9 +1969,9 @@ object Rejoiner {
 
     fun deployBridgeLua(ctx: Context, cfg: RejoinConfig) {
         val lua = """
-            -- Pilot v1.4.6 Bridge
-            if getgenv().__PILOT_BRIDGE_V146 then return end
-            getgenv().__PILOT_BRIDGE_V146 = true
+            -- Pilot v1.5.0 Bridge
+            if getgenv().__PILOT_BRIDGE_V150 then return end
+            getgenv().__PILOT_BRIDGE_V150 = true
 
             local Players = game:GetService("Players")
             local RunService = game:GetService("RunService")
@@ -1892,11 +2053,37 @@ object Rejoiner {
                 end)
             end)
 
-            lp.Idled:Connect(function()
+            local antiAfkEnabled = ${cfg.antiAfk}
+            local function pulseAntiAfk()
+                if not antiAfkEnabled then return end
                 pcall(function()
                     VirtualUser:CaptureController()
+                    VirtualUser:Button2Down(Vector2.new(0, 0), workspace.CurrentCamera and workspace.CurrentCamera.CFrame or CFrame.new())
+                    task.wait(0.05)
+                    VirtualUser:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera and workspace.CurrentCamera.CFrame or CFrame.new())
                     VirtualUser:ClickButton2(Vector2.new())
                 end)
+            end
+
+            -- Disable Roblox's built-in 20-minute AFK idle connections if executor supports getconnections
+            if antiAfkEnabled and type(getconnections) == "function" then
+                pcall(function()
+                    for _, conn in ipairs(getconnections(lp.Idled)) do
+                        if conn.Disable then conn:Disable() end
+                    end
+                end)
+            end
+
+            lp.Idled:Connect(function()
+                pulseAntiAfk()
+            end)
+
+            -- Proactive Anti-AFK keepalive every 9 minutes (540s) so 20-minute AFK kick (Code 278) never triggers
+            task.spawn(function()
+                while true do
+                    task.wait(540)
+                    pulseAntiAfk()
+                end
             end)
 
             local fpsApplied = false
@@ -1960,6 +2147,23 @@ object Rejoiner {
                     if ep and ep.Visible then
                         promptVisible = true
                         promptText = extractPromptText(ep)
+                    elseif ov then
+                        -- Also catch non-standard kick / data-load / moderator / AFK prompts inside promptOverlay
+                        local txt = extractPromptText(ov)
+                        local low = string.lower(txt)
+                        if txt ~= "" and (
+                            string.find(low, "disconnected", 1, true)
+                            or string.find(low, "kicked", 1, true)
+                            or string.find(low, "20 minutes", 1, true)
+                            or string.find(low, "lost connection", 1, true)
+                            or string.find(low, "failed to load", 1, true)
+                            or string.find(low, "data", 1, true) and string.find(low, "rejoin", 1, true)
+                            or string.find(low, "moderator", 1, true)
+                            or string.find(low, "shut down", 1, true)
+                        ) then
+                            promptVisible = true
+                            promptText = txt
+                        end
                     end
                 end)
                 if promptVisible and (errMsg ~= "" or promptText ~= "") then
@@ -2032,6 +2236,7 @@ object Rejoiner {
                     if ok and res and res.Body then
                         pcall(function()
                             local data = HttpService:JSONDecode(res.Body)
+                            if data.antiAfk ~= nil then antiAfkEnabled = data.antiAfk end
                             if data.fpsOpt then applyFpsBoost() end
                             pcall(function() RunService:Set3dRenderingEnabled(not data.render3dOff) end)
                             if data.capture then

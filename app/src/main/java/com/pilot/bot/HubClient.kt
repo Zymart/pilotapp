@@ -906,7 +906,156 @@ class HubClient(private val ctx: Context) {
 
             "sync_code" -> {
                 val code = PilotCore.makeCode(ctx, autoRoot = true)
-                reply(reqId, true, "📋 Tae ni Tmaryz Sync Code ($cl)", "Includes **Bot-Hosting Hub + Role IDs + Webhook + Auto-Rejoin**:\n```\n$code\n```", 0x38BDF8)
+                reply(reqId, true, "📋 Tae ni Tmaryz Sync Code ($cl)", "Includes **Bot-Hosting Hub + Role IDs + Webhook + Auto-Rejoin** (won't overwrite Device Name):\n```\n$code\n```", 0x38BDF8)
+            }
+
+            "get_config" -> {
+                val cfg = Rejoiner.loadConfig(ctx)
+                val acctObj = JSONObject()
+                cfg.accountTargets.forEach { (k, v) -> acctObj.put(k, v) }
+                val slotsArr = JSONArray()
+                Rejoiner.discoverClones().sortedBy { it.pkg }.forEach { s ->
+                    slotsArr.put(
+                        JSONObject()
+                            .put("pkg", s.pkg)
+                            .put("short_pkg", s.pkg.removePrefix("com.roblox."))
+                            .put("user", s.username)
+                            .put("status", s.status)
+                            .put("place_id", s.placeId)
+                            .put("assigned_target", Rejoiner.resolveTargetForSlot(cfg, s))
+                    )
+                }
+                val gameName = Rejoiner.FAMOUS_GAMES.firstOrNull { it.placeId == cfg.targetPlaceId && it.placeId.isNotEmpty() }?.name
+                    ?: if (cfg.targetPlaceId.isBlank()) "Auto (Last Place ID)" else "Custom (${cfg.targetPlaceId})"
+                val acctLines = if (cfg.accountTargets.isEmpty()) "_None (all accounts use Default Game)_"
+                else cfg.accountTargets.entries.joinToString("\n") { (k, v) ->
+                    val gLabel = Rejoiner.FAMOUS_GAMES.firstOrNull { it.placeId == v }?.name ?: v
+                    "• `$k` → **$gLabel** (`$v`)"
+                }
+                val desc = buildString {
+                    append("**Default Game:** `$gameName` (`${cfg.targetPlaceId.ifBlank { "Auto" }}`)\n")
+                    append("**VIP Links:** ${if (cfg.privateServerLinks.isBlank()) "`None`" else "`${cfg.privateServerLinks.take(90)}`"}\n")
+                    append("**Auto-Rejoin:** `${if (cfg.enabled) "ON" else "OFF"}` (`Running=${Rejoiner.isRunning()}`, `Paused=${Rejoiner.isPaused()}`)\n")
+                    append("**Anti-AFK (20m Protection):** `${if (cfg.antiAfk) "ON" else "OFF"}`\n")
+                    append("**FPS Boost:** `${if (cfg.fpsOptimization) "ON" else "OFF"}`  •  **3D Render Off:** `${if (cfg.render3dOff) "ON" else "OFF"}`\n")
+                    append("**Delta Key Alert:** `${if (cfg.autoGetDeltaKey) "ON" else "OFF"}`  •  **5m Auto-SS:** `${if (PilotCore.getAutoSsEnabled(ctx)) "ON" else "OFF"}`\n")
+                    append("**Startup Grace:** `${cfg.startupGraceSec}s`  •  **Ping Timeout:** `${cfg.pingTimeoutSec}s`\n")
+                    append("**Nousigi Key Path:** `${cfg.nousigiKeyPath.ifBlank { "Auto-detect" }}`\n\n")
+                    append("**Per-Account Places:**\n$acctLines")
+                }
+                reply(
+                    reqId, true, "⚙️ Configuration ($cl)", desc, 0x38BDF8,
+                    data = JSONObject()
+                        .put("device", cl)
+                        .put("enabled", cfg.enabled)
+                        .put("running", Rejoiner.isRunning())
+                        .put("paused", Rejoiner.isPaused())
+                        .put("target_place_id", cfg.targetPlaceId)
+                        .put("private_server_links", cfg.privateServerLinks)
+                        .put("account_targets", acctObj)
+                        .put("fps_opt", cfg.fpsOptimization)
+                        .put("render_3d_off", cfg.render3dOff)
+                        .put("anti_afk", cfg.antiAfk)
+                        .put("auto_delta", cfg.autoGetDeltaKey)
+                        .put("auto_ss_5m", PilotCore.getAutoSsEnabled(ctx))
+                        .put("startup_grace_sec", cfg.startupGraceSec)
+                        .put("ping_timeout_sec", cfg.pingTimeoutSec)
+                        .put("nousigi_key_path", cfg.nousigiKeyPath)
+                        .put("slots", slotsArr)
+                )
+            }
+
+            "set_config" -> {
+                val cur = Rejoiner.loadConfig(ctx)
+                val nextTargets = LinkedHashMap(cur.accountTargets)
+
+                if (args.optBoolean("clear_all_account_targets", false)) {
+                    nextTargets.clear()
+                }
+                val clearAcct = args.optString("clear_account_target", "").trim().lowercase()
+                if (clearAcct.isNotEmpty()) {
+                    nextTargets.remove(clearAcct)
+                    nextTargets.remove("com.roblox.$clearAcct")
+                }
+                val setAcctObj = args.optJSONObject("set_account_target")
+                if (setAcctObj != null) {
+                    val acctKey = setAcctObj.optString("account", "").trim().lowercase()
+                    val acctValRaw = setAcctObj.optString("target", "").trim()
+                    if (acctKey.isNotEmpty()) {
+                        if (acctValRaw.isEmpty() || acctValRaw.equals("clear", true) || acctValRaw.equals("default", true) || acctValRaw.equals("none", true)) {
+                            nextTargets.remove(acctKey)
+                        } else {
+                            nextTargets[acctKey] = Rejoiner.resolveGameOrTarget(acctValRaw)
+                        }
+                    }
+                }
+                val bulkTargets = args.optJSONObject("account_targets")
+                if (bulkTargets != null) {
+                    val keys = bulkTargets.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next().trim().lowercase()
+                        val v = bulkTargets.optString(k, "").trim()
+                        if (k.isNotEmpty()) {
+                            if (v.isEmpty() || v.equals("clear", true)) nextTargets.remove(k)
+                            else nextTargets[k] = Rejoiner.resolveGameOrTarget(v)
+                        }
+                    }
+                }
+
+                val nextPlace = if (args.has("target_place_id")) {
+                    Rejoiner.resolveGameOrTarget(args.optString("target_place_id", "").trim())
+                } else cur.targetPlaceId
+                val nextVip = if (args.has("private_server_links")) {
+                    val raw = args.optString("private_server_links", "").trim()
+                    if (raw.equals("clear", true) || raw.equals("none", true)) "" else raw
+                } else cur.privateServerLinks
+                val nextEnabled = if (args.has("enabled")) args.optBoolean("enabled") else cur.enabled
+                val nextFps = if (args.has("fps_opt")) args.optBoolean("fps_opt") else cur.fpsOptimization
+                val next3d = if (args.has("render_3d_off")) args.optBoolean("render_3d_off") else cur.render3dOff
+                val nextAfk = if (args.has("anti_afk")) args.optBoolean("anti_afk") else cur.antiAfk
+                val nextDelta = if (args.has("auto_delta")) args.optBoolean("auto_delta") else cur.autoGetDeltaKey
+                val nextGrace = if (args.has("startup_grace_sec")) args.optInt("startup_grace_sec", cur.startupGraceSec).coerceIn(150, 360) else cur.startupGraceSec
+                val nextPing = if (args.has("ping_timeout_sec")) args.optInt("ping_timeout_sec", cur.pingTimeoutSec).coerceIn(120, 360) else cur.pingTimeoutSec
+                val nextKeyPath = if (args.has("nousigi_key_path")) {
+                    val raw = args.optString("nousigi_key_path", "").trim()
+                    if (raw.equals("clear", true) || raw.equals("auto", true)) "" else raw
+                } else cur.nousigiKeyPath
+
+                if (args.has("auto_ss_5m")) {
+                    PilotCore.saveAutoSsEnabled(ctx, args.optBoolean("auto_ss_5m"))
+                }
+
+                val updated = cur.copy(
+                    enabled = nextEnabled,
+                    targetPlaceId = nextPlace,
+                    privateServerLinks = nextVip,
+                    accountTargets = nextTargets,
+                    fpsOptimization = nextFps,
+                    render3dOff = next3d,
+                    antiAfk = nextAfk,
+                    autoGetDeltaKey = nextDelta,
+                    startupGraceSec = nextGrace,
+                    pingTimeoutSec = nextPing,
+                    nousigiKeyPath = nextKeyPath
+                )
+                Rejoiner.saveConfig(ctx, updated)
+                if (args.has("enabled")) {
+                    if (nextEnabled) {
+                        if (!Rejoiner.isRunning()) Rejoiner.start(ctx)
+                    } else {
+                        Rejoiner.stop()
+                        Rejoiner.killAllRobloxInstances()
+                    }
+                }
+                if (args.optBoolean("rejoin_now", false)) {
+                    PilotCore.setRejoinArmedOnDisk(true)
+                    if (!updated.enabled) Rejoiner.saveConfig(ctx, updated.copy(enabled = true))
+                    if (!Rejoiner.isRunning()) Rejoiner.start(ctx)
+                    else Rejoiner.killAllAndStaggeredRejoin(ctx, "Discord /configure Apply & Rejoin")
+                }
+                PilotCore.onSlotsChanged?.invoke()
+                // Return fresh full config snapshot so Discord /configure UI updates immediately
+                handleCommand(JSONObject(pkt.toString()).put("cmd", "get_config"))
             }
 
             else -> reply(reqId, false, "⚠️ Unknown Command", "Unsupported command `$cmd` on **$cl**.")

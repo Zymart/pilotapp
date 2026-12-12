@@ -983,9 +983,12 @@ object DeltaKeyWatcher {
                 ).lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
 
                 val cfgNow = Rejoiner.loadConfig(appCtx)
-                val targetUri = cfgNow.privateServerLinks.split(",", "\n").map { it.trim() }.firstOrNull { it.startsWith("http", true) }
-                    ?: cfgNow.targetPlaceId.trim().takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }?.let { "roblox://placeId=$it" }
+                val fallbackUri = cfgNow.privateServerLinks.split(",", "\n").map { it.trim() }.firstOrNull { it.startsWith("http", true) }
+                    ?: Rejoiner.resolveGameOrTarget(cfgNow.targetPlaceId).takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }?.let { "roblox://placeId=$it" }
                     ?: "roblox://placeId=$BASEPLATE_PLACE_ID"
+
+                fun slotTargetUri(slot: CloneSlot): String =
+                    Rejoiner.buildLaunchUri(cfgNow, slot).ifBlank { fallbackUri }
 
                 val wasRedoBaseplate = redoBaseplateActive
                 redoBaseplateActive = false
@@ -1017,11 +1020,12 @@ object DeltaKeyWatcher {
                     Rejoiner.purgeFreeformStacksAndTasks(clonesToLaunch.map { it.first.pkg })
 
                     clonesToLaunch.forEach { (slot, r) ->
+                        val uri = slotTargetUri(slot)
                         Rejoiner.syncAppClonerBounds(slot.pkg, r)
                         SuShell.exec(
-                            "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p ${slot.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
-                                "am start --activity-clear-task --activity-new-task -p ${slot.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
-                                "am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1)"
+                            "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p ${slot.pkg} -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1 || " +
+                                "am start --activity-clear-task --activity-new-task -p ${slot.pkg} -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1 || " +
+                                "am start -p ${slot.pkg} -a android.intent.action.VIEW -d '$uri' >/dev/null 2>&1)"
                         )
                         slot.lastLaunchMs = System.currentTimeMillis()
                         slot.lastPingMs = 0L
@@ -1040,7 +1044,7 @@ object DeltaKeyWatcher {
                         keyedCount++
                         continue
                     }
-                    waitUntilCloneInGameForKey(clone, targetUri)
+                    waitUntilCloneInGameForKey(clone, slotTargetUri(clone))
                     if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) {
                         keyedCount++
                         continue

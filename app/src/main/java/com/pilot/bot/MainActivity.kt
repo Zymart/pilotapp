@@ -15,14 +15,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
-import android.text.TextWatcher
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.*
 import java.io.File
 
@@ -36,6 +36,7 @@ class MainActivity : Activity() {
     private var currentTab = 0 // 0 = Home, 1 = Config, 2 = Logs
     private var isPopulatingFields = false
     private var safeMode = false
+    private var isOnboardingActive = false
 
     private lateinit var rootLayout: AuroraRootLayout
     private lateinit var normalHudContainer: LinearLayout
@@ -77,7 +78,6 @@ class MainActivity : Activity() {
     private lateinit var syncCodeInput: EditText
     private lateinit var hubUrlInput: EditText
     private lateinit var hubSecretInput: EditText
-    private lateinit var tokenInput: EditText
     private lateinit var allowedIdsInput: EditText
     private lateinit var cloudInput: EditText
     private lateinit var updateUrlInput: EditText
@@ -92,6 +92,8 @@ class MainActivity : Activity() {
     private lateinit var gameSpinner: Spinner
     private lateinit var placeIdInput: EditText
     private lateinit var vipInput: EditText
+    private lateinit var accountTargetsInput: EditText
+    private lateinit var antiAfkSwitch: Switch
     private lateinit var fpsSwitch: Switch
     private lateinit var render3dSwitch: Switch
     private lateinit var keyPathInput: EditText
@@ -138,6 +140,146 @@ class MainActivity : Activity() {
         val lastCrash = CrashGuard.consumeLastCrash(this)
         flowClock.safeRenderMode = CrashGuard.shouldUseSafeRenderMode(this)
 
+        if (!PilotCore.isCloudNameConfirmed(this)) {
+            val gateOk = runCatching {
+                PilotCore.touchHeartbeat()
+                showFirstLaunchNameGate(lastCrash)
+            }
+            if (gateOk.isFailure) {
+                CrashGuard.markUiRenderHealthy(this)
+                showSafeModeScreen(gateOk.exceptionOrNull(), lastCrash)
+                return
+            }
+            flowClock.start()
+            return
+        }
+
+        launchFullAppHud(lastCrash)
+    }
+
+    private fun showFirstLaunchNameGate(lastCrash: String) {
+        isOnboardingActive = true
+        flowClock.clear()
+        val gateRoot = AuroraRootLayout(this, flowClock)
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val centerBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(22), dp(28), dp(22), dp(28))
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = neonCardBg(
+                fillHex = "#E40C1426",
+                sweepColors = CyberPalettes.AURORA,
+                radiusDp = 24,
+                strokeDp = 1.8f,
+                withGlow = true
+            )
+            setPadding(dp(22), dp(24), dp(22), dp(24))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        card.addView(GradientShimmerTextView(this, flowClock).apply {
+            text = APP_BRAND_NAME
+            textSize = 26f
+            letterSpacing = -0.02f
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        })
+        card.addView(TextView(this).apply {
+            text = "FIRST-TIME DEVICE SETUP  ·  ${PilotCore.APP_VERSION}"
+            textSize = 10.5f
+            letterSpacing = 0.10f
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(0, dp(4), 0, dp(16))
+        })
+        card.addView(TextView(this).apply {
+            text = "Enter a unique Device Name for this cloud phone (e.g. Device 13, Ugphone 9).\n\nApplying a Sync Code later will NEVER change this name."
+            textSize = 13f
+            setLineSpacing(dpf(2.5f), 1f)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(0, 0, 0, dp(14))
+        })
+
+        val nameInput = makeInput("e.g. Device 13").apply {
+            textSize = 15f
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE
+        }
+        card.addView(nameInput)
+
+        val submitAction = {
+            val entered = nameInput.text.toString().trim()
+            if (entered.isEmpty()) {
+                toast("Please enter a Device Name first")
+            } else {
+                PilotCore.setCloudName(this@MainActivity, entered)
+                isOnboardingActive = false
+                launchFullAppHud(lastCrash)
+            }
+        }
+
+        nameInput.setOnEditorActionListener { _, actionId, event ->
+            val isEnter = actionId == EditorInfo.IME_ACTION_DONE ||
+                actionId == EditorInfo.IME_ACTION_GO ||
+                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+            if (isEnter) {
+                submitAction()
+                true
+            } else false
+        }
+
+        val enterBtn = NeonActionButton(
+            context = this,
+            clock = flowClock,
+            gradientColors = intArrayOf(
+                Color.parseColor("#0284C7"),
+                Color.parseColor("#4F46E5"),
+                Color.parseColor("#9333EA")
+            ),
+            borderColors = CyberPalettes.AURORA,
+            cornerRadiusPx = dp(16).toFloat(),
+            animateFlow = true
+        ).apply {
+            text = "ENTER  →"
+            textSize = 15f
+            letterSpacing = 0.05f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(54)
+            ).apply { topMargin = dp(16) }
+            setOnClickListener { submitAction() }
+        }
+        card.addView(enterBtn)
+
+        centerBox.addView(card)
+        scroll.addView(centerBox)
+        gateRoot.addView(scroll)
+        setContentView(gateRoot)
+        CrashGuard.markUiRenderHealthy(this)
+    }
+
+    private fun launchFullAppHud(lastCrash: String) {
         val uiOk = runCatching {
             PilotCore.touchHeartbeat()
             cachedRjEnabled = Rejoiner.loadConfig(this).enabled
@@ -176,7 +318,7 @@ class MainActivity : Activity() {
         Thread {
             val seeded = runCatching { PilotCore.tryAutoSeedFromDisk(this) }.getOrDefault(false)
             uiHandler.post {
-                if (isFinishing || isDestroyed || safeMode) return@post
+                if (isFinishing || isDestroyed || safeMode || isOnboardingActive) return@post
                 runCatching {
                     if (seeded) loadFieldsFromPrefs()
                     ensureBotAutoConnected(requestOverlay = true)
@@ -186,6 +328,7 @@ class MainActivity : Activity() {
         }.apply { isDaemon = true; start() }
 
         flowClock.start()
+        uiHandler.removeCallbacks(refreshTick)
         uiHandler.post(refreshTick)
     }
 
@@ -228,7 +371,7 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (safeMode) return
+        if (safeMode || isOnboardingActive) return
         resetRenderCaches()
         if (::rootLayout.isInitialized) {
             rootLayout.invalidate()
@@ -239,6 +382,10 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (safeMode) return
+        if (isOnboardingActive) {
+            flowClock.start()
+            return
+        }
         runCatching {
             PilotCore.touchHeartbeat()
             DeltaKeyWatcher.attach(this)
@@ -318,7 +465,7 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (safeMode) return
+        if (safeMode || isOnboardingActive) return
         runCatching {
             saveFieldsSilent()
             resetRenderCaches()
@@ -682,7 +829,7 @@ class MainActivity : Activity() {
         } else {
             if (!PilotCore.hasBotConnectionConfig(this)) {
                 switchTab(1)
-                toast("Configure Hub URL or Bot Token in Config first!")
+                toast("Configure Bot-Hosting Hub URL in Config first!")
                 return
             }
             cachedRjEnabled = true
@@ -757,22 +904,6 @@ class MainActivity : Activity() {
         botCard.addView(makeFieldLabel("Hub Secret"))
         hubSecretInput = makeInput(PilotCore.DEFAULT_HUB_SECRET, password = true)
         botCard.addView(hubSecretInput)
-
-        botCard.addView(makeFieldLabel("Legacy Bot Token (Optional Fallback · Blank if using Hub)"))
-        tokenInput = makeInput("Leave blank for Central Bot-Hosting Hub", password = true)
-        tokenInput.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                if (isPopulatingFields) return
-                val clean = PilotCore.cleanBotToken(s?.toString().orEmpty())
-                if (clean.length >= 30 && clean.contains(".")) {
-                    uiHandler.removeCallbacks(autoConnectRunnable)
-                    uiHandler.postDelayed(autoConnectRunnable, 450L)
-                }
-            }
-        })
-        botCard.addView(tokenInput)
 
         botCard.addView(makeFieldLabel("Allowed Role IDs (Server Only · Blocks DMs)"))
         allowedIdsInput = makeInput("Role IDs, comma-separated")
@@ -869,9 +1000,21 @@ class MainActivity : Activity() {
         vipInput = makeInput("Comma-separated VIP URLs")
         rjCard.addView(vipInput)
 
+        rjCard.addView(makeFieldLabel("Per-Account Place ID / Game (1 per line: user=placeId)"))
+        accountTargetsInput = makeInput("e.g.\nchokis_mingming=8304191830\nmyalt=Anime Pixel Legends").apply {
+            isSingleLine = false
+            minLines = 2
+            maxLines = 5
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        rjCard.addView(accountTargetsInput)
+
         rjCard.addView(makeDivider())
+        antiAfkSwitch = makeSwitch("Anti-AFK (Prevents 20-Min Idle Kick)")
         fpsSwitch = makeSwitch("FPS Boost & Optimization")
         render3dSwitch = makeSwitch("3D Render Off (auto-ON for screenshots)")
+        rjCard.addView(antiAfkSwitch)
         rjCard.addView(fpsSwitch)
         rjCard.addView(render3dSwitch)
         col.addView(rjCard)
@@ -1195,7 +1338,7 @@ class MainActivity : Activity() {
     }
 
     private fun syncPowerButton() {
-        if (safeMode || !::blackConsoleContainer.isInitialized || !::chipAutoSsTv.isInitialized) return
+        if (safeMode || isOnboardingActive || !::blackConsoleContainer.isInitialized || !::chipAutoSsTv.isInitialized) return
         val svcRunning = PilotCore.isRunning
         val botConnected = PilotCore.isAnyBotOnline
         val hasBotCfg = PilotCore.hasBotConnectionConfig(this)
@@ -1335,7 +1478,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshTelemetry() {
-        if (safeMode || !::slotMatrixContainer.isInitialized || !::blackCardsContainer.isInitialized) return
+        if (safeMode || isOnboardingActive || !::slotMatrixContainer.isInitialized || !::blackCardsContainer.isInitialized) return
         val now = System.currentTimeMillis()
         val slots = Rejoiner.slots.values.sortedBy { it.pkg }
         val activeCount = slots.count { it.status == "ACTIVE" }
@@ -1547,7 +1690,6 @@ class MainActivity : Activity() {
             cachedRjEnabled = cfg.enabled
             hubUrlInput.setText(PilotCore.getHubUrl(this))
             hubSecretInput.setText(PilotCore.getHubSecret(this))
-            tokenInput.setText(PilotCore.getToken(this))
             allowedIdsInput.setText(PilotCore.getAllowedIdsRaw(this))
             cloudInput.setText(PilotCore.getCloud(this))
             cloudBadge.text = "${PilotCore.getCloud(this)}  ·  ${PilotCore.APP_VERSION}"
@@ -1560,6 +1702,8 @@ class MainActivity : Activity() {
             autoRejoinSwitch.isChecked = cfg.enabled
             placeIdInput.setText(cfg.targetPlaceId)
             vipInput.setText(cfg.privateServerLinks)
+            accountTargetsInput.setText(Rejoiner.formatAccountTargetsLines(cfg.accountTargets))
+            antiAfkSwitch.isChecked = cfg.antiAfk
             fpsSwitch.isChecked = cfg.fpsOptimization
             render3dSwitch.isChecked = cfg.render3dOff
             keyPathInput.setText(cfg.nousigiKeyPath)
@@ -1575,16 +1719,15 @@ class MainActivity : Activity() {
     }
 
     private fun saveFieldsSilent() {
-        if (isPopulatingFields) return
+        if (isPopulatingFields || isOnboardingActive || !::cloudInput.isInitialized) return
         val cloud = cloudInput.text.toString().trim().ifBlank { PilotCore.getCloud(this) }
         val hubUrl = hubUrlInput.text.toString().trim()
         val hubSecret = hubSecretInput.text.toString().trim()
-        val tok = tokenInput.text.toString().trim()
         val ids = allowedIdsInput.text.toString().trim()
         val upd = updateUrlInput.text.toString().trim()
         val wh = webhookUrlInput.text.toString().trim()
         val autoSs = autoSs5MinSwitch.isChecked
-        val wantAutoBot = autoStartBotSwitch.isChecked || hubUrl.isNotBlank() || PilotCore.cleanBotToken(tok).length >= 30
+        val wantAutoBot = autoStartBotSwitch.isChecked || hubUrl.isNotBlank()
         val wantRj = autoRejoinSwitch.isChecked
         cachedRjEnabled = wantRj
 
@@ -1596,10 +1739,12 @@ class MainActivity : Activity() {
             prev.copy(
                 enabled = wantRj,
                 autoStartOnBoot = wantAutoBot,
-                targetPlaceId = placeIdInput.text.toString().trim(),
+                targetPlaceId = Rejoiner.resolveGameOrTarget(placeIdInput.text.toString().trim()),
                 privateServerLinks = vipInput.text.toString().trim(),
+                accountTargets = Rejoiner.parseAccountTargetsLines(accountTargetsInput.text.toString()),
                 fpsOptimization = fpsSwitch.isChecked,
                 render3dOff = render3dSwitch.isChecked,
+                antiAfk = antiAfkSwitch.isChecked,
                 nousigiKeyPath = keyPathInput.text.toString().trim(),
                 autoGetDeltaKey = deltaSwitch.isChecked,
                 deltaPlatoUrl = deltaUrlInput.text.toString().trim()
@@ -1608,7 +1753,7 @@ class MainActivity : Activity() {
         PilotCore.saveConfig(
             this,
             cloud,
-            tok,
+            "",
             ids,
             PilotCore.getSsChannel(this),
             upd,

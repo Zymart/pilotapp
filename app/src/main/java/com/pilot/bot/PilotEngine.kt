@@ -330,7 +330,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.4.21"
+    const val APP_VERSION = "v1.5.0"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -728,9 +728,32 @@ object PilotCore {
         return "UG-DE-$suffix"
     }
 
+    fun isCloudNameConfirmed(c: Context): Boolean {
+        val p = prefs(c)
+        if (p.getBoolean("cloud_name_confirmed", false)) return true
+        val f = File("/sdcard/cloud_name.txt")
+        if (f.exists()) {
+            val t = runCatching { f.readText().trim() }.getOrDefault("")
+            if (t.isNotEmpty() && t != "Not Set" && !t.startsWith("UG-DE-")) {
+                p.edit().putBoolean("cloud_name_confirmed", true).apply()
+                return true
+            }
+        }
+        val saved = p.getString("cloud", "")?.trim().orEmpty()
+        if (saved.isNotEmpty() && saved != "Not Set" && !saved.startsWith("UG-DE-")) {
+            p.edit().putBoolean("cloud_name_confirmed", true).apply()
+            return true
+        }
+        return false
+    }
+
     fun setCloudName(c: Context, name: String) {
         val clean = name.trim().ifEmpty { detectDeviceName(c) }
-        prefs(c).edit().putString("cloud", clean).putString("cloud_name", clean).apply()
+        prefs(c).edit()
+            .putString("cloud", clean)
+            .putString("cloud_name", clean)
+            .putBoolean("cloud_name_confirmed", true)
+            .apply()
         runCatching { File("/sdcard/cloud_name.txt").writeText(clean) }
     }
 
@@ -953,6 +976,7 @@ object PilotCore {
         val edit = prefs(c).edit()
             .putString("cloud", cl)
             .putString("cloud_name", cl)
+            .putBoolean("cloud_name_confirmed", true)
             .putString("token", cleanTok)
             .putString("bot_token", cleanTok)
             .putString("allowed_ids", joinedIds)
@@ -1005,8 +1029,10 @@ object PilotCore {
             .put("bt", rj.autoStartOnBoot)
             .put("pid", rj.targetPlaceId)
             .put("vip", rj.privateServerLinks)
+            .put("atg", Rejoiner.serializeAccountTargetsJson(rj.accountTargets))
             .put("fps", rj.fpsOptimization)
             .put("r3d", rj.render3dOff)
+            .put("afk", rj.antiAfk)
             .put("nkp", rj.nousigiKeyPath)
             .put("adk", rj.autoGetDeltaKey)
             .put("durl", rj.deltaPlatoUrl)
@@ -1072,11 +1098,16 @@ object PilotCore {
         if (parsed.has("ass")) edit.putBoolean("auto_ss_5m", parsed.optBoolean("ass", false))
         edit.apply()
 
-        // Applying a sync code ONLY loads configuration — never auto-starts Auto-Rejoiner
+        // Applying a sync code ONLY loads configuration — NEVER overwrites this device's Device Name
+        // and NEVER auto-starts Auto-Rejoiner until the user clicks Start Auto-Rejoin.
         val cur = Rejoiner.loadConfig(c)
         val r = parsed.optJSONObject("rj")
         val nextEnabled = if (forceStartRejoiner) true else false
         setRejoinArmedOnDisk(nextEnabled)
+        val parsedAccountTargets = r?.optString("atg", "")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { Rejoiner.parseAccountTargetsJson(it) }
+            ?: cur.accountTargets
         Rejoiner.saveConfig(
             c,
             cur.copy(
@@ -1084,8 +1115,10 @@ object PilotCore {
                 autoStartOnBoot = r?.optBoolean("bt", cur.autoStartOnBoot) ?: cur.autoStartOnBoot,
                 targetPlaceId = r?.optString("pid", cur.targetPlaceId) ?: cur.targetPlaceId,
                 privateServerLinks = r?.optString("vip", cur.privateServerLinks) ?: cur.privateServerLinks,
+                accountTargets = parsedAccountTargets,
                 fpsOptimization = r?.optBoolean("fps", cur.fpsOptimization) ?: cur.fpsOptimization,
                 render3dOff = r?.optBoolean("r3d", cur.render3dOff) ?: cur.render3dOff,
+                antiAfk = r?.optBoolean("afk", cur.antiAfk) ?: cur.antiAfk,
                 nousigiKeyPath = r?.optString("nkp", cur.nousigiKeyPath) ?: cur.nousigiKeyPath,
                 autoGetDeltaKey = r?.optBoolean("adk", cur.autoGetDeltaKey) ?: cur.autoGetDeltaKey,
                 deltaPlatoUrl = r?.optString("durl", cur.deltaPlatoUrl) ?: cur.deltaPlatoUrl
