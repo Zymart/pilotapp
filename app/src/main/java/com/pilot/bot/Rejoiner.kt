@@ -41,6 +41,7 @@ data class CloneSlot(
     @Volatile var teleportGraceUntilMs: Long = 0L,
     @Volatile var cooldownUntilMs: Long = 0L,
     @Volatile var lastKickReason: String = "",
+    @Volatile var lastDisconnectAlertMs: Long = 0L,
     @Volatile var paused: Boolean = false,
     @Volatile var lastCpuTicks: Long = -1L,
     @Volatile var frozenTicks: Int = 0,
@@ -59,8 +60,8 @@ data class RejoinConfig(
     val nousigiKeyPath: String = "",
     val autoGetDeltaKey: Boolean = false,
     val deltaPlatoUrl: String = "",
-    val startupGraceSec: Int = 110,
-    val pingTimeoutSec: Int = 90,
+    val startupGraceSec: Int = 180,
+    val pingTimeoutSec: Int = 150,
     val staggerDelaySec: Int = 3
 )
 
@@ -130,8 +131,8 @@ object Rejoiner {
             nousigiKeyPath = p.getString("rj_nousigi_key_path", "").orEmpty(),
             autoGetDeltaKey = p.getBoolean("rj_auto_delta", false),
             deltaPlatoUrl = p.getString("rj_delta_url", "").orEmpty(),
-            startupGraceSec = p.getInt("rj_startup_grace", 110).coerceIn(90, 240),
-            pingTimeoutSec = p.getInt("rj_ping_timeout", 90).coerceIn(75, 240),
+            startupGraceSec = p.getInt("rj_startup_grace", 180).coerceIn(150, 360),
+            pingTimeoutSec = p.getInt("rj_ping_timeout", 150).coerceIn(120, 360),
             staggerDelaySec = p.getInt("rj_stagger_sec", 3).coerceIn(2, 10)
         )
     }
@@ -235,66 +236,79 @@ object Rejoiner {
 
     private fun computeSmartRects(count: Int, w: Int, h: Int): List<Rect> {
         if (count <= 0) return emptyList()
-        val topOffset = 36
+        val topOffset = 72
+        val areaBottom = (h - 12).coerceAtLeast(topOffset + 240)
         return when (count) {
             1 -> {
-                val left = (w * 0.08f).toInt()
-                val right = (w * 0.92f).toInt()
-                val bottom = (h * 0.72f).toInt().coerceAtLeast(280)
+                val left = (w * 0.06f).toInt()
+                val right = (w * 0.94f).toInt()
+                val bottom = (h * 0.84f).toInt().coerceAtLeast(280)
                 listOf(Rect(left, topOffset, right, bottom))
             }
             2 -> {
                 val halfW = w / 2
-                val bottom = (h * 0.72f).toInt().coerceAtLeast(260)
+                val bottom = (h * 0.84f).toInt().coerceAtLeast(280)
                 listOf(
-                    Rect(0, topOffset, halfW, bottom),
-                    Rect(halfW, topOffset, w, bottom)
+                    Rect(4, topOffset, halfW - 2, bottom),
+                    Rect(halfW + 2, topOffset, w - 4, bottom)
                 )
             }
             3 -> {
                 val halfW = w / 2
-                val areaBottom = (h * 0.78f).toInt().coerceAtLeast(320)
                 val midY = topOffset + ((areaBottom - topOffset) / 2)
-                val botLeft = (w * 0.25f).toInt()
-                val botRight = (w * 0.75f).toInt()
+                val botLeft = (w * 0.22f).toInt()
+                val botRight = (w * 0.78f).toInt()
                 listOf(
-                    Rect(0, topOffset, halfW, midY),
-                    Rect(halfW, topOffset, w, midY),
-                    Rect(botLeft, midY, botRight, areaBottom)
+                    Rect(4, topOffset, halfW - 2, midY - 2),
+                    Rect(halfW + 2, topOffset, w - 4, midY - 2),
+                    Rect(botLeft, midY + 2, botRight, areaBottom)
                 )
             }
             4 -> {
                 val halfW = w / 2
-                val areaBottom = (h * 0.78f).toInt().coerceAtLeast(320)
                 val midY = topOffset + ((areaBottom - topOffset) / 2)
                 listOf(
-                    Rect(0, topOffset, halfW, midY),
-                    Rect(halfW, topOffset, w, midY),
-                    Rect(0, midY, halfW, areaBottom),
-                    Rect(halfW, midY, w, areaBottom)
+                    Rect(4, topOffset, halfW - 2, midY - 2),
+                    Rect(halfW + 2, topOffset, w - 4, midY - 2),
+                    Rect(4, midY + 2, halfW - 2, areaBottom),
+                    Rect(halfW + 2, midY + 2, w - 4, areaBottom)
                 )
             }
             else -> {
                 val cols = if (count <= 6) 3 else 4
                 val rows = (count + cols - 1) / cols
                 val cellW = (w / cols).coerceAtLeast(200)
-                val areaBottom = (h * 0.82f).toInt().coerceAtLeast(360)
                 val cellH = ((areaBottom - topOffset) / rows).coerceAtLeast(160)
                 (0 until count).map { i ->
                     val r = i / cols
                     val c = i % cols
-                    Rect(c * cellW, topOffset + r * cellH, (c + 1) * cellW, topOffset + (r + 1) * cellH)
+                    Rect(c * cellW + 2, topOffset + r * cellH + 2, (c + 1) * cellW - 2, topOffset + (r + 1) * cellH - 2)
                 }
             }
         }
     }
 
-    private fun applyBoundsToTaskShell(pkg: String, r: Rect) {
-        val taskId = PilotCore.findTaskId(pkg) ?: return
-        SuShell.exec(
-            "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
-                "am task resize $taskId ${r.left} ${r.top} ${r.right} ${r.bottom} >/dev/null 2>&1"
-        )
+    private fun buildResizeShellCmd(taskId: Int, r: Rect): String {
+        val rectArgs = "${r.left} ${r.top} ${r.right} ${r.bottom}"
+        return "(cmd activity task set-windowing-mode $taskId 5 >/dev/null 2>&1 || " +
+            "am task set-windowing-mode $taskId 5 >/dev/null 2>&1 || true); " +
+            "(am task resizeable $taskId 3 >/dev/null 2>&1 || true); " +
+            "sleep 0.12; " +
+            "(am task resize $taskId $rectArgs 2>&1 || cmd activity task resize $taskId $rectArgs 2>&1)"
+    }
+
+    private fun applyBoundsToTaskShell(pkg: String, r: Rect): Boolean {
+        var taskId = PilotCore.findTaskId(pkg)
+        if (taskId == null) {
+            runCatching { Thread.sleep(450L) }
+            taskId = PilotCore.findTaskId(pkg)
+        }
+        if (taskId == null) return false
+        val out = SuShell.exec(buildResizeShellCmd(taskId, r)).trim()
+        if (out.contains("error", true) || out.contains("exception", true) || out.contains("unknown", true)) {
+            PilotCore.log("[ARRANGE] Resize $pkg (#$taskId) msg: ${out.take(120)}")
+        }
+        return true
     }
 
     fun arrangeSmartLayout(ctx: Context, ensureLaunched: Boolean = false): Int {
@@ -302,32 +316,45 @@ object Rejoiner {
         val w = max(rawW, rawH)
         val h = min(rawW, rawH)
 
+        val runningPkgs = SuShell.exec("ps -A -o NAME= 2>/dev/null | grep 'com.roblox.clien'").lines()
+            .map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         val activeClones = discoverClones()
-            .filter { !it.paused && hasLoggedInAccount(ctx, it.pkg, fastCheck = true) }
+            .filter { !it.paused && (hasLoggedInAccount(ctx, it.pkg, fastCheck = true) || it.pkg in runningPkgs) }
             .sortedBy { it.pkg }
         if (activeClones.isEmpty()) return 0
 
         val rects = computeSmartRects(activeClones.size, w, h)
-        val batchCmd = StringBuilder()
+        var resizedCount = 0
         activeClones.forEachIndexed { idx, slot ->
             val r = rects[idx]
             slot.targetBounds = r
             syncAppClonerBounds(slot.pkg, r)
-            if (ensureLaunched) {
-                batchCmd.append("am start --windowingMode 5 -p ${slot.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 0.35; ")
-            }
-            val taskId = PilotCore.findTaskId(slot.pkg)
-            if (taskId != null) {
-                batchCmd.append(
-                    "am task set-windowing-mode $taskId 5 >/dev/null 2>&1; " +
-                    "am task resize $taskId ${r.left} ${r.top} ${r.right} ${r.bottom} >/dev/null 2>&1; "
+
+            var taskId = PilotCore.findTaskId(slot.pkg)
+            if (taskId == null && ensureLaunched) {
+                SuShell.exec(
+                    "(am start --windowingMode 5 -p ${slot.pkg} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
+                        "monkey -p ${slot.pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
                 )
+                runCatching { Thread.sleep(750L) }
+                taskId = PilotCore.findTaskId(slot.pkg)
+            } else if (taskId != null && ensureLaunched) {
+                SuShell.exec("am start --windowingMode 5 -p ${slot.pkg} --activity-reorder-to-front >/dev/null 2>&1")
+                runCatching { Thread.sleep(150L) }
+            }
+
+            if (taskId != null) {
+                val out = SuShell.exec(buildResizeShellCmd(taskId, r)).trim()
+                resizedCount++
+                if (out.contains("error", true) || out.contains("exception", true) || out.contains("unknown", true)) {
+                    PilotCore.log("[ARRANGE] ${slot.pkg.removePrefix("com.roblox.")} (#$taskId): ${out.take(100)}")
+                }
+            } else {
+                PilotCore.log("[ARRANGE] No taskId yet for ${slot.pkg.removePrefix("com.roblox.")}")
             }
         }
-        if (batchCmd.isNotEmpty()) {
-            SuShell.exec(batchCmd.toString())
-        }
-        return activeClones.size
+        PilotCore.log("[ARRANGE] Applied smart bounds to $resizedCount/${activeClones.size} clone(s) (${w}x${h})")
+        return if (resizedCount > 0) resizedCount else activeClones.size
     }
 
     fun arrangeTopClones(ctx: Context): Int = arrangeSmartLayout(ctx, ensureLaunched = false)
@@ -532,13 +559,21 @@ object Rejoiner {
         val matched = slots.values.firstOrNull { it.username.equals(user, ignoreCase = true) }
             ?: slots.values.firstOrNull { it.username.isBlank() }
         if (matched != null) {
+            val prevPlace = matched.placeId
             matched.username = user
-            if (placeId.isNotBlank() && placeId != "0") matched.placeId = placeId
+            if (placeId.isNotBlank() && placeId != "0") {
+                if (prevPlace.isNotBlank() && prevPlace != "0" && prevPlace != placeId) {
+                    matched.teleportGraceUntilMs = max(matched.teleportGraceUntilMs, now + 90_000L)
+                    PilotCore.log("[REJOINER] $user changed place ($prevPlace -> $placeId) — extended load grace")
+                }
+                matched.placeId = placeId
+            }
             if (jobId.isNotBlank()) matched.jobId = jobId
             if (state.isNotBlank()) matched.gameState = state
             if (fps > 0) {
                 matched.fps = fps
                 matched.zeroFpsPings = 0
+                matched.lastKickReason = ""
             } else {
                 matched.fps = 0
                 matched.zeroFpsPings++
@@ -566,11 +601,13 @@ object Rejoiner {
 
     fun onBridgeTeleport(user: String) {
         val slot = slots.values.firstOrNull { it.username.equals(user, ignoreCase = true) } ?: return
-        slot.teleportGraceUntilMs = System.currentTimeMillis() + 90_000L
+        slot.teleportGraceUntilMs = System.currentTimeMillis() + 180_000L
+        slot.lastCpuTicks = -1L
         slot.frozenTicks = 0
         slot.zeroFpsPings = 0
         slot.notInGameChecks = 0
         slot.gameState = "Teleporting"
+        PilotCore.log("[REJOINER] $user teleporting to another place — 180s grace active")
     }
 
     fun hold3dRenderForScreenshot(ms: Long = 8000L) {
@@ -605,35 +642,116 @@ object Rejoiner {
         return done to cid
     }
 
+    private fun mapErrorCodeMeaning(code: String): String = when (code.trim()) {
+        "256" -> "Error Code 256 — Lost connection due to unknown network error"
+        "267" -> "Error Code 267 — Kicked from experience / game script"
+        "268" -> "Error Code 268 — Kicked for unexpected client behavior (10m cooldown)"
+        "273" -> "Error Code 273 — Same account launched from another device"
+        "277" -> "Error Code 277 — Lost connection to Roblox game server"
+        "279" -> "Error Code 279 — Failed to connect to game server (timeout / ID=17)"
+        "280" -> "Error Code 280 — Roblox client version is out of date"
+        "292" -> "Error Code 292 — Low memory disconnect on device"
+        "524" -> "Error Code 524 — Not authorized to join this experience (VIP / Private server permission)"
+        "529" -> "Error Code 529 — Roblox service unavailable / server error"
+        "772" -> "Error Code 772 — Failed to join experience (server full or closed)"
+        "773" -> "Error Code 773 — Teleport failed / restricted place"
+        else -> ""
+    }
+
+    private fun describeDisconnectReason(code: String, msg: String = "", fallback: String = ""): String {
+        val cleanCode = code.trim()
+        val cleanMsg = msg.replace(Regex("""\s+"""), " ").trim()
+        val known = mapErrorCodeMeaning(cleanCode)
+        return when {
+            known.isNotEmpty() && cleanMsg.isNotEmpty() -> "$known\nDetails: `$cleanMsg`"
+            known.isNotEmpty() -> known
+            cleanCode.isNotEmpty() && cleanMsg.isNotEmpty() -> "Error Code $cleanCode — $cleanMsg"
+            cleanCode.isNotEmpty() -> "Disconnected (Code $cleanCode)"
+            cleanMsg.isNotEmpty() -> cleanMsg
+            fallback.isNotEmpty() -> fallback
+            else -> "Unexpected disconnect / session ended"
+        }
+    }
+
+    /**
+     * Checks recent Android logcat / Roblox prompt errors for codes (e.g. Join Error 524, 256, 773)
+     * when Lua bridge wasn't able to report a disconnect directly.
+     */
+    private fun detectOnScreenErrorForSlot(pkg: String): Pair<String, String>? {
+        val out = SuShell.exec(
+            "logcat -d -t 220 2>/dev/null | grep -iE 'Error Code:|ErrorCode|TeleportInitFailed|Join Error|Disconnected' | tail -n 12"
+        )
+        if (out.isBlank()) return null
+        val errCodeRx = Regex("""(?:Error\s*Code|ErrorCode)[:=\s]+(\d{3,4})""", RegexOption.IGNORE_CASE)
+        val hits = errCodeRx.findAll(out).toList()
+        val code = hits.lastOrNull()?.groupValues?.get(1).orEmpty()
+        if (code.isNotEmpty() && code != "0") {
+            val line = out.lines().lastOrNull { it.contains(code) }.orEmpty().take(160)
+            return code to line
+        }
+        return null
+    }
+
+    private fun notifyDisconnectAlert(ctx: Context, slot: CloneSlot, reasonText: String, actionTaken: String) {
+        val now = System.currentTimeMillis()
+        if ((now - slot.lastDisconnectAlertMs) < 20_000L) return
+        slot.lastDisconnectAlertMs = now
+        val user = slot.username.ifBlank { slot.pkg.removePrefix("com.roblox.") }
+        val shortPkg = slot.pkg.removePrefix("com.roblox.")
+        val cl = PilotCore.getCloud(ctx)
+        val placeStr = slot.placeId.ifBlank { "Auto" }
+        val body = "**Device:** `$cl`\n" +
+            "**Account:** `$user` (`$shortPkg`)\n" +
+            "**Reason:** $reasonText\n" +
+            "**Place ID:** `$placeStr`\n" +
+            "**Action:** $actionTaken"
+        PilotCore.runOffMain {
+            PilotCore.onAlert?.invoke("⚠️ Account Disconnected — $user", body)
+        }
+    }
+
     fun onBridgeKick(ctx: Context, user: String, code: String, msg: String) {
+        val cleanCode = code.trim()
+        val cleanMsg = msg.trim()
+        // Ignore bogus empty/code-0 resets fired during Roblox place teleports
+        if ((cleanCode.isBlank() || cleanCode == "0" || cleanCode.equals("PROMPT", true)) && cleanMsg.isBlank()) {
+            return
+        }
         val slot = slots.values.firstOrNull { it.username.equals(user, ignoreCase = true) } ?: return
-        slot.lastKickReason = "$code: $msg"
-        slot.gameState = "Disconnected ($code)"
+        if (System.currentTimeMillis() < slot.teleportGraceUntilMs && cleanCode.equals("PROMPT", true)) {
+            PilotCore.log("[REJOINER] Ignored transient prompt for $user during teleport grace ($cleanMsg)")
+            return
+        }
+
+        val detailedReason = describeDisconnectReason(cleanCode, cleanMsg)
+        slot.lastKickReason = if (cleanCode.isNotEmpty()) "Code $cleanCode: ${cleanMsg.ifBlank { mapErrorCodeMeaning(cleanCode) }}".take(160) else cleanMsg.take(160)
+        slot.gameState = "Disconnected ($cleanCode)"
         slot.reportedOnline = false
         slot.teleportGraceUntilMs = 0L
         slot.lastPingMs = 0L
-        PilotCore.log("[REJOINER] $user disconnected ($code): $msg")
+        PilotCore.log("[REJOINER] $user disconnected ($cleanCode): $cleanMsg")
 
         if (!isBotActive() || !running.get() || pausedGlobal.get() || DeltaKeyWatcher.isFetching()) return
         if (slot.launchPending) return
 
         when {
-            code == "273" || msg.contains("same account", true) -> {
+            cleanCode == "273" || cleanMsg.contains("same account", true) -> {
                 slot.paused = true
                 slot.status = "PAUSED"
                 savePausedState(ctx)
-                PilotCore.onAlert?.invoke("⏸️ Slot Paused (Error 273)", "**$user** opened on another device. Use `!resume $user`.")
+                notifyDisconnectAlert(ctx, slot, detailedReason, "Paused slot (same account on another device). Use `/resume`.")
             }
-            code == "268" -> {
+            cleanCode == "268" -> {
                 slot.cooldownUntilMs = System.currentTimeMillis() + 600_000L
                 slot.status = "COOLDOWN"
                 SuShell.exec("am force-stop ${slot.pkg} && rm -rf /data/data/${slot.pkg}/cache/* 2>/dev/null")
-                PilotCore.onAlert?.invoke("🛡️ Error 268 Cooldown", "**$user** paused for 10m.")
+                notifyDisconnectAlert(ctx, slot, detailedReason, "Paused slot for 10m cooldown + cleared cache.")
             }
             else -> {
                 slot.status = "OFFLINE"
-                val shouldClearCache = code == "256" || code == "773" || code == "277" || code == "279" || code == "PROMPT"
-                queueStaggeredLaunch(ctx, slot, "Disconnected ($code)", clearCache = shouldClearCache)
+                val shouldClearCache = cleanCode in setOf("256", "277", "279", "524", "772", "773", "PROMPT")
+                notifyDisconnectAlert(ctx, slot, detailedReason, "Auto-rejoining clone${if (shouldClearCache) " (cache cleared)" else ""}")
+                queueStaggeredLaunch(ctx, slot, "Disconnected ($cleanCode)", clearCache = shouldClearCache)
             }
         }
     }
@@ -758,8 +876,8 @@ object Rejoiner {
             }
         }
 
-        val startupGraceMs = cfg.startupGraceSec.coerceIn(90, 240) * 1000L
-        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(75, 240) * 1000L
+        val startupGraceMs = cfg.startupGraceSec.coerceIn(150, 360) * 1000L
+        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(120, 360) * 1000L
 
         for (slot in list) {
             if (!isBotActive(gen) || pausedGlobal.get() || DeltaKeyWatcher.isFetching()) return
@@ -815,13 +933,21 @@ object Rejoiner {
                 slot.frozenTicks = 0
             }
 
-            if (sinceLaunch < 20_000L) continue
+            if (sinceLaunch < 25_000L) continue
 
             if (!hasProcess) {
+                val detected = detectOnScreenErrorForSlot(slot.pkg)
+                val reasonDesc = if (detected != null) {
+                    describeDisconnectReason(detected.first, detected.second)
+                } else {
+                    "Roblox app closed or crashed (process exited)"
+                }
                 slot.status = "OFFLINE"
                 slot.gameState = "Closed"
+                slot.lastKickReason = reasonDesc.take(160)
                 slot.reportedOnline = false
-                PilotCore.log("[REJOINER] ${slot.username} closed -> rejoining")
+                PilotCore.log("[REJOINER] ${slot.username} closed ($reasonDesc) -> rejoining")
+                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone")
                 queueStaggeredLaunch(ctx, slot, "Closed", gen)
                 continue
             }
@@ -830,23 +956,28 @@ object Rejoiner {
 
             val hasFreshPing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
             if (hasFreshPing) {
-                // Only suspect 0-FPS freeze after 50s+ of 0 FPS when 3D render isn't disabled, and confirm server isn't In-Game
-                if (!cfg.render3dOff && slot.zeroFpsPings >= 25) {
+                // Only suspect 0-FPS freeze after ~90s of 0 FPS when 3D render isn't disabled, and confirm server isn't In-Game
+                if (!cfg.render3dOff && slot.zeroFpsPings >= 45) {
                     val presence = checkRobloxPresence(slot)
                     slot.lastPresenceCheckMs = now
                     if (presence == 2) {
                         slot.zeroFpsPings = 0
                     } else if (presence == 0 || presence == 1) {
+                        val detected = detectOnScreenErrorForSlot(slot.pkg)
+                        val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second)
+                        else "Render frozen (0 FPS for 90s+ · Roblox presence=$presence)"
                         slot.status = "OFFLINE"
                         slot.gameState = "Frozen (0 FPS)"
+                        slot.lastKickReason = reasonDesc.take(160)
                         slot.reportedOnline = false
-                        PilotCore.log("[REJOINER] ${slot.username} render frozen (0 FPS, presence=$presence) -> rejoining")
+                        PilotCore.log("[REJOINER] ${slot.username} render frozen ($reasonDesc) -> rejoining")
+                        notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                         queueStaggeredLaunch(ctx, slot, "Render frozen (0 FPS)", gen, clearCache = true)
                         continue
                     }
                 }
                 // Safety net: verify Roblox Presence every 45s in case Lua ping stayed alive on a Disconnected screen.
-                // Require 3 consecutive non-InGame checks (45s*3) so server teleports never false-trigger.
+                // Require 4 consecutive non-InGame checks (45s*4) so server teleports never false-trigger.
                 if ((now - slot.lastPresenceCheckMs) > 45_000L && sinceLaunch >= startupGraceMs) {
                     slot.lastPresenceCheckMs = now
                     val presence = checkRobloxPresence(slot)
@@ -854,11 +985,16 @@ object Rejoiner {
                         slot.notInGameChecks = 0
                     } else if (presence == 0 || presence == 1) {
                         slot.notInGameChecks++
-                        if (slot.notInGameChecks >= 3) {
+                        if (slot.notInGameChecks >= 4) {
+                            val detected = detectOnScreenErrorForSlot(slot.pkg)
+                            val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second)
+                            else "Disconnected / Stuck on Home (Roblox presence=$presence for 3m+)"
                             slot.status = "OFFLINE"
                             slot.gameState = "Disconnected"
+                            slot.lastKickReason = reasonDesc.take(160)
                             slot.reportedOnline = false
-                            PilotCore.log("[REJOINER] ${slot.username} disconnected on server (presence=$presence) -> rejoining")
+                            PilotCore.log("[REJOINER] ${slot.username} disconnected on server ($reasonDesc) -> rejoining")
+                            notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                             queueStaggeredLaunch(ctx, slot, "Disconnected (presence=$presence)", gen, clearCache = true)
                             continue
                         }
@@ -874,7 +1010,7 @@ object Rejoiner {
             // Previously had active bridge pings, now silent past pingTimeoutSec (e.g. lag spike, teleport, or hang):
             // NEVER kill if Roblox Presence API says account is still In-Game (presence == 2)!
             if (slot.lastPingMs > 0L && (now - slot.lastPingMs) >= pingTimeoutMs) {
-                if ((now - slot.lastPresenceCheckMs) > 15_000L) {
+                if ((now - slot.lastPresenceCheckMs) > 20_000L) {
                     slot.lastPresenceCheckMs = now
                     val presence = checkRobloxPresence(slot)
                     when (presence) {
@@ -889,24 +1025,32 @@ object Rejoiner {
                         }
                         0, 1 -> {
                             slot.notInGameChecks++
-                            if (slot.notInGameChecks >= 2) {
+                            if (slot.notInGameChecks >= 3) {
                                 val silentSec = (now - slot.lastPingMs) / 1000L
+                                val detected = detectOnScreenErrorForSlot(slot.pkg)
+                                val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second)
+                                else "Bridge ping timed out (${silentSec}s) & account offline on Roblox (presence=$presence)"
                                 slot.status = "OFFLINE"
                                 slot.gameState = "Frozen (${silentSec}s)"
+                                slot.lastKickReason = reasonDesc.take(160)
                                 slot.reportedOnline = false
-                                PilotCore.log("[REJOINER] ${slot.username} lost ping & offline (${silentSec}s, presence=$presence) -> rejoining")
+                                PilotCore.log("[REJOINER] ${slot.username} lost ping & offline ($reasonDesc) -> rejoining")
+                                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                                 queueStaggeredLaunch(ctx, slot, "Frozen / Ping timeout (${silentSec}s)", gen, clearCache = true)
                                 continue
                             }
                         }
                         else -> {
                             // Presence unavailable: only rejoin if ping has been silent for 2x timeout AND CPU is idle
-                            if ((now - slot.lastPingMs) >= pingTimeoutMs * 2L && slot.frozenTicks >= 10) {
+                            if ((now - slot.lastPingMs) >= pingTimeoutMs * 2L && slot.frozenTicks >= 12) {
                                 val silentSec = (now - slot.lastPingMs) / 1000L
+                                val reasonDesc = "App froze / bridge silent for ${silentSec}s (${slot.memMb}MB, 0 CPU activity)"
                                 slot.status = "OFFLINE"
                                 slot.gameState = "Frozen (${silentSec}s)"
+                                slot.lastKickReason = reasonDesc.take(160)
                                 slot.reportedOnline = false
                                 PilotCore.log("[REJOINER] ${slot.username} froze / lost ping (${silentSec}s, ${slot.memMb}MB) -> rejoining")
+                                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                                 queueStaggeredLaunch(ctx, slot, "Frozen / Ping timeout (${silentSec}s)", gen, clearCache = true)
                                 continue
                             }
@@ -917,9 +1061,9 @@ object Rejoiner {
             }
 
             // Never pinged since launch (e.g. late autoexec / slow device / teleporting):
-            // Wait until startupGraceSec (default 110s) unless CPU completely deadlocked past 75s AND server confirms not In-Game.
-            if (sinceLaunch >= 75_000L && slot.frozenTicks >= 12) {
-                if ((now - slot.lastPresenceCheckMs) > 15_000L) {
+            // Wait until startupGraceSec (default 180s) unless CPU completely deadlocked past 120s AND server confirms not In-Game.
+            if (sinceLaunch >= 120_000L && slot.frozenTicks >= 18) {
+                if ((now - slot.lastPresenceCheckMs) > 20_000L) {
                     slot.lastPresenceCheckMs = now
                     val presence = checkRobloxPresence(slot)
                     if (presence == 2) {
@@ -932,10 +1076,15 @@ object Rejoiner {
                             PilotCore.log("Online Account - ${slot.username} (In-Game)")
                         }
                     } else if ((presence == 0 || presence == 1) && sinceLaunch >= startupGraceMs) {
+                        val detected = detectOnScreenErrorForSlot(slot.pkg)
+                        val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second)
+                        else "Frozen / black screen after launch (0 CPU ${slot.frozenTicks * 4}s, presence=$presence)"
                         slot.status = "OFFLINE"
                         slot.gameState = "Black Screen / Frozen"
+                        slot.lastKickReason = reasonDesc.take(160)
                         slot.reportedOnline = false
-                        PilotCore.log("[REJOINER] ${slot.username} frozen/black screen (CPU idle ${slot.frozenTicks * 4}s, presence=$presence) -> rejoining")
+                        PilotCore.log("[REJOINER] ${slot.username} frozen/black screen ($reasonDesc) -> rejoining")
+                        notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                         queueStaggeredLaunch(ctx, slot, "Frozen / Black screen", gen, clearCache = true)
                         continue
                     }
@@ -944,7 +1093,7 @@ object Rejoiner {
 
             if (sinceLaunch < startupGraceMs) continue
 
-            if ((now - slot.lastPresenceCheckMs) > 18_000L) {
+            if ((now - slot.lastPresenceCheckMs) > 22_000L) {
                 slot.lastPresenceCheckMs = now
                 val presence = checkRobloxPresence(slot)
                 when (presence) {
@@ -960,11 +1109,17 @@ object Rejoiner {
                     }
                     0, 1 -> {
                         slot.notInGameChecks++
-                        if (slot.notInGameChecks >= 3) {
+                        if (slot.notInGameChecks >= 4) {
+                            val detected = detectOnScreenErrorForSlot(slot.pkg)
+                            val fallbackDesc = if (presence == 1) "Stuck on Roblox Home / Failed to join server (${sinceLaunch / 1000L}s)"
+                            else "Black screen / offline (${sinceLaunch / 1000L}s since launch, ${slot.memMb}MB)"
+                            val reasonDesc = if (detected != null) describeDisconnectReason(detected.first, detected.second) else fallbackDesc
                             slot.status = "OFFLINE"
                             slot.reportedOnline = false
                             slot.gameState = if (presence == 1) "Stuck on Home" else "Black Screen / Offline"
-                            PilotCore.log("[REJOINER] ${slot.username} ${slot.gameState} (${sinceLaunch / 1000L}s since launch, ${slot.memMb}MB) -> rejoining")
+                            slot.lastKickReason = reasonDesc.take(160)
+                            PilotCore.log("[REJOINER] ${slot.username} ${slot.gameState} ($reasonDesc) -> rejoining")
+                            notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                             queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = true)
                             continue
                         } else {
@@ -973,11 +1128,14 @@ object Rejoiner {
                     }
                     else -> {
                         // Presence API unavailable & no bridge ping: only rejoin on truly dead low-memory shell after prolonged wait
-                        if (slot.memMb in 1..120 && slot.frozenTicks >= 12 && sinceLaunch >= startupGraceMs + 45_000L) {
+                        if (slot.memMb in 1..120 && slot.frozenTicks >= 16 && sinceLaunch >= startupGraceMs + 60_000L) {
+                            val reasonDesc = "Stuck on black/loading screen (${slot.memMb}MB RAM, no ping for ${(sinceLaunch / 1000L)}s)"
                             slot.status = "OFFLINE"
                             slot.gameState = "Black Screen"
+                            slot.lastKickReason = reasonDesc.take(160)
                             slot.reportedOnline = false
-                            PilotCore.log("[REJOINER] ${slot.username} stuck on black/loading screen (${slot.memMb}MB, no ping) -> rejoining")
+                            PilotCore.log("[REJOINER] ${slot.username} $reasonDesc -> rejoining")
+                            notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                             queueStaggeredLaunch(ctx, slot, "Stuck black/loading screen", gen, clearCache = true)
                             continue
                         }
@@ -1046,8 +1204,11 @@ object Rejoiner {
                 SuShell.exec(launchCmd.toString())
 
                 if (targetRect != null) {
-                    sleepWhileLaunchActive(450L, expectedLaunchGen)
-                    applyBoundsToTaskShell(slot.pkg, targetRect)
+                    sleepWhileLaunchActive(1400L, expectedLaunchGen)
+                    if (!applyBoundsToTaskShell(slot.pkg, targetRect)) {
+                        sleepWhileLaunchActive(1200L, expectedLaunchGen)
+                        applyBoundsToTaskShell(slot.pkg, targetRect)
+                    }
                 }
 
                 val launchedNow = System.currentTimeMillis()
@@ -1149,6 +1310,9 @@ object Rejoiner {
                         if (sleepWhileLaunchActive(1800L, lGen)) {
                             arrangeSmartLayout(ctx, ensureLaunched = false)
                         }
+                        if (sleepWhileLaunchActive(2800L, lGen)) {
+                            arrangeSmartLayout(ctx, ensureLaunched = false)
+                        }
                     }
                 } finally {
                     launchingNow.set(false)
@@ -1246,7 +1410,13 @@ object Rejoiner {
                 end)
             end
 
-            lp.OnTeleport:Connect(function()
+            local isTeleporting = false
+            lp.OnTeleport:Connect(function(tpState)
+                if tpState == Enum.TeleportState.Failed then
+                    isTeleporting = false
+                    return
+                end
+                isTeleporting = true
                 pcall(function()
                     req({ Url = "http://127.0.0.1:8765/teleport?user=" .. enc(lp.Name), Method = "GET" })
                 end)
@@ -1287,6 +1457,18 @@ object Rejoiner {
             end
             if ${cfg.fpsOptimization} then applyFpsBoost() end
 
+            local function extractPromptText(ep)
+                local parts = {}
+                pcall(function()
+                    for _, desc in ipairs(ep:GetDescendants()) do
+                        if desc:IsA("TextLabel") and desc.Visible and desc.Text and desc.Text ~= "" then
+                            table.insert(parts, desc.Text)
+                        end
+                    end
+                end)
+                return table.concat(parts, " | ")
+            end
+
             local function detectDisconnectError()
                 local codeVal = 0
                 local errMsg = ""
@@ -1298,22 +1480,29 @@ object Rejoiner {
                 if codeVal > 0 then
                     return tostring(codeVal), errMsg
                 end
-                local hasPrompt = false
+                local promptVisible = false
+                local promptText = ""
                 pcall(function()
                     local cg = game:GetService("CoreGui")
                     local pg = cg and cg:FindFirstChild("RobloxPromptGui")
                     local ov = pg and pg:FindFirstChild("promptOverlay")
                     local ep = ov and ov:FindFirstChild("ErrorPrompt")
-                    if ep and ep.Visible then hasPrompt = true end
+                    if ep and ep.Visible then
+                        promptVisible = true
+                        promptText = extractPromptText(ep)
+                    end
                 end)
-                if hasPrompt then
-                    return "PROMPT", (errMsg ~= "" and errMsg or "Disconnected prompt visible")
+                if promptVisible and (errMsg ~= "" or promptText ~= "") then
+                    local full = (errMsg ~= "" and errMsg or promptText)
+                    local parsedCode = string.match(full, "Error Code:%s*(%d+)")
+                    return (parsedCode or "PROMPT"), full
                 end
                 return "", ""
             end
 
             local lastKickSentAt = 0
             local function notifyKick(code, msg)
+                if (code == "" or code == "0" or code == "PROMPT") and (msg == nil or msg == "") then return end
                 local tNow = os.clock()
                 if (tNow - lastKickSentAt) < 4 then return end
                 lastKickSentAt = tNow
@@ -1323,10 +1512,13 @@ object Rejoiner {
             end
 
             GuiService.ErrorMessageChanged:Connect(function(msg)
-                local code = ""
-                pcall(function() code = tostring(GuiService:GetErrorCode().Value) end)
-                if code == "" or code == "0" then code = "PROMPT" end
-                notifyKick(code, msg)
+                if msg == nil or msg == "" then return end
+                task.delay(2.0, function()
+                    local c, m = detectDisconnectError()
+                    if c ~= "" then
+                        notifyKick(c, m ~= "" and m or msg)
+                    end
+                end)
             end)
 
             local frames = 0

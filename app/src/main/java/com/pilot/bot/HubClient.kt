@@ -443,6 +443,7 @@ class HubClient(private val ctx: Context) {
 
             "checkstatus" -> {
                 val query = args.optString("account").ifBlank { args.optString("target") }.trim()
+                PilotCore.log("[HUB-CHECKSTATUS] query='${query.ifBlank { "ALL" }}'")
                 val list = PilotCore.scanRbx(ctx)
                 val q = query.lowercase()
                 val candidates = linkedMapOf<String, AccInfo>()
@@ -453,12 +454,43 @@ class HubClient(private val ctx: Context) {
                     }
                 }
                 val all = candidates.values.toList()
-                val matches = all.filter { it.user.equals(q, true) }.ifEmpty {
-                    all.filter { it.user.lowercase().contains(q) }
+
+                if (q.isEmpty() || q == "all") {
+                    if (all.isEmpty()) {
+                        reply(reqId, false, "⚠️ No Accounts Found ($cl)", "No logged-in accounts found on **$cl**.", 0xF59E0B)
+                        return
+                    }
+                    val now = System.currentTimeMillis()
+                    val slotFields = all.take(12).map { acc ->
+                        val s = Rejoiner.slots[acc.pkg]
+                        val pingAgo = if (s != null && s.lastPingMs > 0L) "${(now - s.lastPingMs) / 1000L}s ago" else "No ping"
+                        val state = s?.gameState?.ifBlank { acc.status } ?: acc.status
+                        val fpsPing = if (s != null) "${s.fps} FPS • ${s.pingMs}ms • ${s.memMb}MB" else "—"
+                        val errInfo = s?.lastKickReason?.takeIf { it.isNotBlank() }?.let { "\nLast: `$it`" } ?: ""
+                        Triple(
+                            "${if (acc.status == "ACTIVE") "🟢" else "🔴"} ${acc.user} (${acc.pkg.removePrefix("com.roblox.")})",
+                            "**$state** • $fpsPing\nPing: `$pingAgo`$errInfo",
+                            true
+                        )
+                    }
+                    val fullImg = PilotCore.captureFullScreen(ctx)
+                    reply(
+                        reqId, true,
+                        "📊 Fleet Status — $cl (${all.size} account(s))",
+                        "Showing all active/logged accounts and live screen capture.",
+                        0x38BDF8, slotFields, imageFile = fullImg,
+                        data = JSONObject().put("slots", buildSlotsJson())
+                    )
+                    fullImg?.delete()
+                    return
+                }
+
+                val matches = all.filter {
+                    it.user.equals(q, true) || it.pkg.equals(q, true) || it.pkg.endsWith(".$q", true)
                 }.ifEmpty {
-                    all.filter { PilotCore.similarity(q, it.user.lowercase()) >= 0.45 }
+                    all.filter { it.user.lowercase().contains(q) || it.pkg.lowercase().contains(q) }
                 }.ifEmpty {
-                    if (q.isEmpty()) all else emptyList()
+                    all.filter { PilotCore.similarity(q, it.user.lowercase()) >= 0.40 }
                 }
 
                 if (matches.isEmpty()) {
@@ -467,18 +499,26 @@ class HubClient(private val ctx: Context) {
                 }
                 val acc = matches.first()
                 val slot = Rejoiner.slots[acc.pkg]
-                val isInGame = slot?.reportedOnline == true || (slot != null && slot.lastPingMs > 0L && (System.currentTimeMillis() - slot.lastPingMs) < 65_000L)
-                val nativeImg = if (isInGame) PilotCore.captureNativeRobloxScreenshot(ctx, acc.pkg, acc.user) else null
-                val (fallbackImg, modeLabel) = if (nativeImg != null) nativeImg to "Roblox In-Game Capture"
-                else PilotCore.captureCloneWindowScreenshot(ctx, acc.pkg, alreadyWaitedFor3d = isInGame)
+                val now = System.currentTimeMillis()
+                val isInGame = slot?.reportedOnline == true || (slot != null && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 90_000L)
+                val nativeImg = if (isInGame) PilotCore.captureNativeRobloxScreenshot(ctx, acc.pkg, acc.user, timeoutMs = 3_000L) else null
+                val (fallbackImg, modeLabel) = if (nativeImg != null) {
+                    (nativeImg as File?) to "Roblox In-Game Capture"
+                } else {
+                    PilotCore.captureCloneWindowScreenshot(ctx, acc.pkg, alreadyWaitedFor3d = isInGame)
+                }
 
-                val pingAgo = if (slot != null && slot.lastPingMs > 0L) "${(System.currentTimeMillis() - slot.lastPingMs) / 1000L}s ago" else "N/A"
-                val fields = listOf(
+                val pingAgo = if (slot != null && slot.lastPingMs > 0L) "${(now - slot.lastPingMs) / 1000L}s ago" else "N/A"
+                val fields = mutableListOf(
                     Triple("Device", "**$cl**", true),
                     Triple("Slot", "`${acc.pkg.removePrefix("com.roblox.")}`", true),
-                    Triple("Status", if (acc.status == "ACTIVE") "🟢 Online" else "🔴 Logged Out", true),
-                    Triple("FPS / Ping", "`${slot?.fps ?: 0} FPS` • `${slot?.pingMs ?: 0}ms` ($pingAgo)", true)
+                    Triple("Status", "${if (acc.status == "ACTIVE") "🟢" else "🔴"} ${slot?.gameState?.ifBlank { acc.status } ?: acc.status}", true),
+                    Triple("Place / Job", "`${slot?.placeId?.ifBlank { "Auto" } ?: "Auto"}` • `${slot?.jobId?.take(10)?.ifBlank { "—" } ?: "—"}`", true),
+                    Triple("FPS / Ping / RAM", "`${slot?.fps ?: 0} FPS` • `${slot?.pingMs ?: 0}ms` • `${slot?.memMb ?: 0}MB` ($pingAgo)", true)
                 )
+                if (!slot?.lastKickReason.isNullOrBlank()) {
+                    fields.add(Triple("Last Disconnect", "`${slot?.lastKickReason}`", false))
+                }
                 if (fallbackImg != null) {
                     reply(
                         reqId, true,

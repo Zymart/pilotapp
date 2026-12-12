@@ -1116,11 +1116,29 @@ object PilotCore {
     }
 
     fun findTaskId(pkg: String): Int? {
+        val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
+
+        // 1. Android 9/10/11 stack list ("taskId=55: com.roblox.clienw/...")
+        val stackList = SuShell.exec("am stack list 2>/dev/null; cmd activity stack list 2>/dev/null")
+        if (stackList.isNotEmpty()) {
+            val stackTaskRx = Regex("""taskId[=:]\s*(\d+)""")
+            var lastTaskId: Int? = null
+            for (line in stackList.lines()) {
+                val tm = stackTaskRx.find(line)
+                if (tm != null) {
+                    val tid = tm.groupValues[1].toIntOrNull()
+                    if (pkgRx.containsMatchIn(line) && tid != null) return tid
+                    lastTaskId = tid
+                } else if (pkgRx.containsMatchIn(line) && lastTaskId != null) {
+                    return lastTaskId
+                }
+            }
+        }
+
+        // 2. Fallback: dumpsys activity activities & recents (TaskRecord / Task blocks)
         val dump = SuShell.exec("dumpsys activity activities 2>/dev/null; echo '---RECENTS---'; dumpsys activity recents 2>/dev/null")
         if (dump.isEmpty()) return null
-        val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
-        // Supports both Android 11+ (Task{hex #id}) and Android 7-10 (TaskRecord{hex #id})
-        val taskRx = Regex("""Task(?:Record)?\{[a-f0-9]+\s+#(\d+)""")
+        val taskRx = Regex("""Task(?:Record)?\{[^\n]*?#(\d+)""")
         for (line in dump.lines()) {
             if (pkgRx.containsMatchIn(line) && (line.contains("Task{") || line.contains("TaskRecord{"))) {
                 val tm = taskRx.find(line)
@@ -1129,10 +1147,12 @@ object PilotCore {
         }
         for (block in dump.split(Regex("""Task(?:Record)?\{"""))) {
             if (!pkgRx.containsMatchIn(block)) continue
-            val idMatch = Regex("""^[a-f0-9]+\s+#(\d+)""").find(block)
+            val idMatch = Regex("""^[a-f0-9A-F]+\s+#(\d+)""").find(block.trimStart())
+                ?: Regex("""#(\d+)\b""").find(block.lineSequence().firstOrNull().orEmpty())
+                ?: Regex("""\bm?TaskId=(\d+)""").find(block)
             if (idMatch != null) return idMatch.groupValues[1].toIntOrNull()
         }
-        // Extra fallback for Android 10 ActivityRecord lines ("... com.pkg/... t123}")
+        // 3. Extra fallback for Android 10 ActivityRecord lines ("... com.pkg/... t123}")
         val actTaskRx = Regex("""ActivityRecord\{[^\n]*\b${Regex.escape(pkg)}/[^\n]*\bt(\d+)\}""")
         val am = actTaskRx.find(dump)
         if (am != null) return am.groupValues[1].toIntOrNull()
@@ -1508,12 +1528,12 @@ object PilotCore {
     }
 
     @Synchronized
-    fun captureNativeRobloxScreenshot(c: Context, pkg: String, user: String): File? {
+    fun captureNativeRobloxScreenshot(c: Context, pkg: String, user: String, timeoutMs: Long = 3_200L): File? {
         val minEpochSec = (System.currentTimeMillis() / 1000L) - 2L
         Rejoiner.requestLuaNativeCapture(user)
-        val (luaSignaled, cid) = Rejoiner.awaitLuaCaptureDone(5_500L)
+        val (luaSignaled, cid) = Rejoiner.awaitLuaCaptureDone(timeoutMs)
         if (luaSignaled) {
-            runCatching { Thread.sleep(350L) }
+            runCatching { Thread.sleep(300L) }
         }
         return findRecentNativeRobloxCapture(c, pkg, minEpochSec, cid)
     }
