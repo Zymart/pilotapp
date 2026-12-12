@@ -21,10 +21,16 @@ import kotlin.math.min
  * and gateway rate-limit / token-reset storms.
  */
 class HubClient(private val ctx: Context) {
+    companion object {
+        private val singletonLock = Any()
+        @Volatile private var activeClient: HubClient? = null
+    }
+
     private val wsClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(15, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .pingInterval(45, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -40,11 +46,20 @@ class HubClient(private val ctx: Context) {
     @Volatile private var activeEndpointKey = ""
     @Volatile private var socketSeqId = 0L
     @Volatile private var lastDialMs = 0L
+    @Volatile private var connectedAtMs = 0L
+    @Volatile private var lastPingSentMs = 0L
     @Volatile private var retryDelaySec = 5L
     @Volatile var isConnected = false
         private set
 
     fun start() {
+        synchronized(singletonLock) {
+            val prev = activeClient
+            if (prev != null && prev !== this) {
+                runCatching { prev.stop() }
+            }
+            activeClient = this
+        }
         alive = true
         hbTask?.cancel(true)
         hbTask = schedExec.scheduleAtFixedRate({
@@ -53,11 +68,14 @@ class HubClient(private val ctx: Context) {
                     sendHelloOrPing("ping")
                 }
             }
-        }, 20, 20, TimeUnit.SECONDS)
+        }, 30, 30, TimeUnit.SECONDS)
         ensureConnected(forceReconnect = false)
     }
 
     fun stop() {
+        synchronized(singletonLock) {
+            if (activeClient === this) activeClient = null
+        }
         alive = false
         isConnected = false
         connecting = false
@@ -159,7 +177,7 @@ class HubClient(private val ctx: Context) {
                 }
                 connecting = false
                 isConnected = true
-                retryDelaySec = 5L
+                connectedAtMs = System.currentTimeMillis()
                 PilotCore.isHubConnected = true
                 PilotCore.log("[HUB] Connected to Bot-Hosting as $cloud (${PilotCore.APP_VERSION})")
                 sendHelloOrPing("hello", sockOverride = w)
@@ -179,6 +197,12 @@ class HubClient(private val ctx: Context) {
                 connecting = false
                 isConnected = false
                 PilotCore.isHubConnected = false
+                val uptimeMs = if (connectedAtMs > 0L) System.currentTimeMillis() - connectedAtMs else 0L
+                if (uptimeMs >= 30_000L) {
+                    retryDelaySec = 5L
+                } else if (code == 4000) {
+                    retryDelaySec = retryDelaySec.coerceAtLeast(15L)
+                }
                 PilotCore.log("[HUB] Disconnected ($code${if (reason.isNotBlank()) ": $reason" else ""}) — retrying in ${retryDelaySec}s")
                 scheduleReconnect()
             }
@@ -189,6 +213,10 @@ class HubClient(private val ctx: Context) {
                 connecting = false
                 isConnected = false
                 PilotCore.isHubConnected = false
+                val uptimeMs = if (connectedAtMs > 0L) System.currentTimeMillis() - connectedAtMs else 0L
+                if (uptimeMs >= 30_000L) {
+                    retryDelaySec = 5L
+                }
                 PilotCore.log("[HUB] Connect error (${t.message?.take(70) ?: "network"}) — retrying in ${retryDelaySec}s")
                 scheduleReconnect()
             }
@@ -199,12 +227,13 @@ class HubClient(private val ctx: Context) {
     private fun scheduleReconnect() {
         if (!alive) return
         if (reconnectTask != null && reconnectTask?.isDone == false) return
-        val delay = retryDelaySec.coerceIn(5L, 30L)
-        retryDelaySec = (delay * 2L).coerceAtMost(30L)
+        val delay = retryDelaySec.coerceIn(5L, 60L)
+        retryDelaySec = (delay * 2L).coerceAtMost(60L)
+        val jitter = (Math.random() * 3.0).toLong()
         reconnectTask = schedExec.schedule({
             reconnectTask = null
             connect()
-        }, delay, TimeUnit.SECONDS)
+        }, delay + jitter, TimeUnit.SECONDS)
     }
 
     private fun buildSlotsJson(): JSONArray {
@@ -262,6 +291,9 @@ class HubClient(private val ctx: Context) {
     }
 
     fun sendHelloOrPing(msgType: String = "ping", sockOverride: WebSocket? = null) {
+        val now = System.currentTimeMillis()
+        if (msgType == "ping" && (now - lastPingSentMs) < 8_000L) return
+        lastPingSentMs = now
         val cfg = Rejoiner.loadConfig(ctx)
         val roleArr = JSONArray().apply {
             PilotCore.getAllowedIds(ctx).forEach { put(it) }
