@@ -100,6 +100,8 @@ object Rejoiner {
     private val cookieCheckCache = ConcurrentHashMap<String, Triple<String, String, Long>>()
     private val running = AtomicBoolean(false)
     private val pausedGlobal = AtomicBoolean(false)
+    private val pausedForDelta = AtomicBoolean(false)
+    @Volatile private var pausedForDeltaSinceMs: Long = 0L
     private val forceStopped = AtomicBoolean(false)
     private val launchingNow = AtomicBoolean(false)
     private val sessionGeneration = AtomicLong(0L)
@@ -128,12 +130,27 @@ object Rejoiner {
     @Volatile private var lastAutoDeltaCheckMs: Long = 0L
 
     fun isRunning(): Boolean = running.get()
-    fun isPaused(): Boolean = pausedGlobal.get()
+    fun isPaused(): Boolean = pausedGlobal.get() || pausedForDelta.get()
+    fun isPausedForDelta(): Boolean = pausedForDelta.get()
     fun isLaunching(): Boolean = launchingNow.get()
 
     fun setPaused(paused: Boolean) {
         pausedGlobal.set(paused)
-        PilotCore.log(if (paused) "[REJOINER] Paused — watchdog & launches suspended" else "[REJOINER] Resumed")
+        if (!paused) {
+            pausedForDelta.set(false)
+            pausedForDeltaSinceMs = 0L
+        }
+        PilotCore.log(if (paused) "[REJOINER] Paused by user — watchdog & launches suspended" else "[REJOINER] Resumed")
+    }
+
+    fun setPausedForDelta(paused: Boolean) {
+        val was = pausedForDelta.getAndSet(paused)
+        pausedForDeltaSinceMs = if (paused) System.currentTimeMillis() else 0L
+        if (paused && !was) {
+            PilotCore.log("[REJOINER] Waiting for Delta key (auto-resumes once keyed)")
+        } else if (!paused && was) {
+            PilotCore.log("[REJOINER] Resumed after Delta key wait")
+        }
     }
 
     fun resolveGameOrTarget(raw: String): String {
@@ -1048,9 +1065,14 @@ object Rejoiner {
         lastAnyBridgePingMs = now
         lastPingUser = user
         lastPingPlaceId = placeId
-        // A live Lua bridge ping proves Delta is now keyed — clear any pending Delta Key Link flag!
+        // A live Lua bridge ping proves Delta is now keyed — auto-clear pending link & auto-unpause Delta wait!
         if (DeltaKeyWatcher.hasPendingSentLink(ctx)) {
             DeltaKeyWatcher.clearPendingSentLink(ctx)
+        }
+        if (pausedForDelta.get() && !DeltaKeyWatcher.isFetching()) {
+            setPausedForDelta(false)
+            PilotCore.log("[SELF-HEAL] Live Lua ping from $user -> auto-resumed Rejoiner!")
+            PilotCore.onSlotsChanged?.invoke()
         }
 
         val matched = slots.values.firstOrNull { it.username.equals(user, ignoreCase = true) }
@@ -1325,6 +1347,8 @@ object Rejoiner {
         }
         forceStopped.set(false)
         pausedGlobal.set(false)
+        pausedForDelta.set(false)
+        pausedForDeltaSinceMs = 0L
         val gen = sessionGeneration.incrementAndGet()
         if (!running.compareAndSet(false, true)) return
 
@@ -1339,7 +1363,23 @@ object Rejoiner {
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
                 if (!sleepWhileActive(4_000L, gen)) break
-                if (!pausedGlobal.get() && !DeltaKeyWatcher.isFetching()) {
+                val nowLoop = System.currentTimeMillis()
+                // Self-healing #1: recover if DeltaKeyWatcher ever hangs for > 3 minutes
+                if (DeltaKeyWatcher.isFetchingStuck()) {
+                    PilotCore.log("[SELF-HEAL] DeltaKeyWatcher hung >3m — resetting so Rejoiner can recover!")
+                    DeltaKeyWatcher.cancel()
+                    setPausedForDelta(false)
+                }
+                // Self-healing #2: if waiting for Delta key > 15m with no key submitted, auto-resume cleanly
+                if (pausedForDelta.get() && !DeltaKeyWatcher.isFetching() &&
+                    pausedForDeltaSinceMs > 0L && (nowLoop - pausedForDeltaSinceMs) > 15L * 60_000L
+                ) {
+                    PilotCore.log("[SELF-HEAL] Delta-key pause timed out (15m) — auto-resuming watchdog!")
+                    DeltaKeyWatcher.clearPendingSentLink(ctx)
+                    setPausedForDelta(false)
+                    PilotCore.onSlotsChanged?.invoke()
+                }
+                if (!isPaused() && !DeltaKeyWatcher.isFetching()) {
                     runCatching { tickWatchdog(ctx, gen, tickCount++) }
                 }
             }
@@ -1350,6 +1390,8 @@ object Rejoiner {
     fun stop() {
         forceStopped.set(true)
         pausedGlobal.set(false)
+        pausedForDelta.set(false)
+        pausedForDeltaSinceMs = 0L
         sessionGeneration.incrementAndGet()
         launchGeneration.incrementAndGet()
         running.set(false)
@@ -1434,7 +1476,9 @@ object Rejoiner {
             }
 
             if (slot.launchPending) {
-                if (slot.launchPendingSinceMs > 0L && (now - slot.launchPendingSinceMs) > 45_000L) {
+                // Never clear launchPending early while the staggered launch queue is actively working
+                val stuckLimitMs = if (launchingNow.get()) 120_000L else 75_000L
+                if (slot.launchPendingSinceMs > 0L && (now - slot.launchPendingSinceMs) > stuckLimitMs) {
                     PilotCore.log("[REJOINER] Cleared stuck launchPending for ${slot.username}")
                     slot.launchPending = false
                     slot.launchPendingSinceMs = 0L
@@ -1594,7 +1638,9 @@ object Rejoiner {
             // Never pinged since launch:
             // Auto-detect Delta "Welcome Back!" key prompt when a clone has loaded into Roblox
             // (40s+ since launch, >=240MB RAM) with zero Lua bridge pings on this slot!
+            val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
             if (cfg.autoGetDeltaKey &&
+                !anyLaunchInFlight &&
                 sinceLaunch >= 40_000L &&
                 slot.lastPingMs == 0L &&
                 !DeltaKeyWatcher.isFetching() &&
@@ -1714,7 +1760,7 @@ object Rejoiner {
         clearCache: Boolean = false,
         skipAccountVerify: Boolean = false
     ) {
-        if (pausedGlobal.get() || DeltaKeyWatcher.isFetching()) {
+        if (isPaused() || DeltaKeyWatcher.isFetching()) {
             slot.launchPending = false
             slot.launchPendingSinceMs = 0L
             return
@@ -1725,7 +1771,8 @@ object Rejoiner {
         slot.reportedOnline = false
         launchExec.execute {
             try {
-                if (forceStopped.get() || pausedGlobal.get() || DeltaKeyWatcher.isFetching() || launchGeneration.get() != expectedLaunchGen) return@execute
+                if (forceStopped.get() || isPaused() || DeltaKeyWatcher.isFetching() || launchGeneration.get() != expectedLaunchGen) return@execute
+                slot.launchPendingSinceMs = System.currentTimeMillis()
                 if (running.get() && expectedGen != sessionGeneration.get()) return@execute
                 if (slot.paused || (!skipAccountVerify && !hasLoggedInAccount(ctx, slot.pkg, fastCheck = true))) {
                     PilotCore.log("[REJOINER] Skipped ${slot.username.ifBlank { slot.pkg }} (${slot.gameState})")

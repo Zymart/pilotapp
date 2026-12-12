@@ -44,6 +44,10 @@ object DeltaKeyWatcher {
     @Volatile private var peekResult: String = ""
 
     @Volatile private var redoBaseplateActive: Boolean = false
+    @Volatile private var fetchStartedMs: Long = 0L
+
+    fun isFetchingStuck(): Boolean =
+        fetching.get() && fetchStartedMs > 0L && (System.currentTimeMillis() - fetchStartedMs) > 180_000L
 
     fun onPeekClipboardResult(text: String) {
         peekResult = text.trim()
@@ -66,6 +70,7 @@ object DeltaKeyWatcher {
         cancelFlag.set(true)
         fetchGen.incrementAndGet()
         fetching.set(false)
+        fetchStartedMs = 0L
     }
 
     fun isDeltaPortalUrl(raw: String): Boolean {
@@ -121,7 +126,12 @@ object DeltaKeyWatcher {
                     }.getOrDefault("")
                     if (isDeltaPortalUrl(clip)) {
                         detectedPortalUrl = clip
-                        notifyDeltaLinkOnce(appCtx, clip, "Clipboard")
+                        // Passive clipboard listener: NEVER auto-pause or spam if clones are already actively pinging!
+                        val hasLiveBridge = Rejoiner.lastAnyBridgePingMs > 0L &&
+                            (System.currentTimeMillis() - Rejoiner.lastAnyBridgePingMs) < 90_000L
+                        if (!hasLiveBridge) {
+                            notifyDeltaLinkOnce(appCtx, clip, "Clipboard")
+                        }
                     }
                 }
             }.onFailure {
@@ -178,10 +188,6 @@ object DeltaKeyWatcher {
         if (!forceSend && hasPendingSentLink(ctx)) {
             val mins = getPendingSentAgeMinutes(ctx)
             PilotCore.log("[DELTA-KEY] Delta key link already sent (${mins}m ago) & awaiting Put Delta Key — skipping duplicate alert")
-            if (!Rejoiner.isPaused()) {
-                Rejoiner.setPaused(true)
-                PilotCore.onSlotsChanged?.invoke()
-            }
             return
         }
         if (!forceSend && clean == lastSentUrl && (now - lastSentTs) < 60_000L) return
@@ -191,12 +197,12 @@ object DeltaKeyWatcher {
         if (cfg.deltaPlatoUrl != clean) {
             Rejoiner.saveConfig(ctx, cfg.copy(deltaPlatoUrl = clean))
         }
-        // Pause Auto-Rejoiner while waiting for staff to submit the Delta key via "Put Delta Key"
-        if (!Rejoiner.isPaused()) {
-            Rejoiner.setPaused(true)
+        // Soft-pause Auto-Rejoiner for Delta key wait (distinct from manual user pause — auto-resumes when keyed!)
+        if (!Rejoiner.isPausedForDelta()) {
+            Rejoiner.setPausedForDelta(true)
             PilotCore.onSlotsChanged?.invoke()
         }
-        PilotCore.log("[DELTA-KEY] Caught FULL link ($source, len=${clean.length}) -> Auto-Rejoiner PAUSED until key is submitted")
+        PilotCore.log("[DELTA-KEY] Caught FULL link ($source, len=${clean.length}) -> waiting for staff Put Delta Key")
         Thread {
             PilotCore.sendDeltaKeyWebhook(ctx, clean, source)
         }.apply { isDaemon = true; start() }
@@ -359,6 +365,10 @@ object DeltaKeyWatcher {
     }
 
     fun checkLogcatForDeltaLink(ctx: Context) {
+        // Never fire passive logcat Delta alerts when clones are already keyed & sending live Lua pings
+        if (Rejoiner.lastAnyBridgePingMs > 0L && (System.currentTimeMillis() - Rejoiner.lastAnyBridgePingMs) < 90_000L) {
+            return
+        }
         val logHit = SuShell.exec(
             "logcat -d -t 25 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
             "grep -oE 'https?://[^ }\"\\x27]+(platorelay|platoboost|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar)[^ }\"\\x27]*' | tail -n 1"
@@ -493,9 +503,9 @@ object DeltaKeyWatcher {
         //    using 150ms stationary touch so Roblox/Delta ImGui registers the click across frames.
         val quickPoints = listOf(
             0.830f to 0.680f,
+            0.785f to 0.680f,
             0.830f to 0.655f,
             0.830f to 0.705f,
-            0.785f to 0.680f,
             0.875f to 0.680f,
             0.830f to 0.630f,
             0.830f to 0.730f,
@@ -537,6 +547,7 @@ object DeltaKeyWatcher {
             return
         }
         if (!fetching.compareAndSet(false, true)) return
+        fetchStartedMs = System.currentTimeMillis()
         cancelFlag.set(false)
         val gen = fetchGen.incrementAndGet()
 
@@ -551,6 +562,7 @@ object DeltaKeyWatcher {
             } finally {
                 if (fetchGen.get() == gen) {
                     fetching.set(false)
+                    fetchStartedMs = 0L
                 }
             }
         }.apply { isDaemon = true; start() }
@@ -564,9 +576,9 @@ object DeltaKeyWatcher {
     fun redoFreshDeltaLink(ctx: Context) {
         val appCtx = ctx.applicationContext
         cancel()
-        // Pause Auto-Rejoiner so it doesn't launch other clones while grabbing a fresh key link
-        if (!Rejoiner.isPaused()) {
-            Rejoiner.setPaused(true)
+        // Soft-pause Auto-Rejoiner for Delta wait (auto-resumes once keyed or timed out)
+        if (!Rejoiner.isPausedForDelta()) {
+            Rejoiner.setPausedForDelta(true)
             PilotCore.onSlotsChanged?.invoke()
         }
         clearPendingSentLink(appCtx)
@@ -577,6 +589,7 @@ object DeltaKeyWatcher {
         }
 
         if (!fetching.compareAndSet(false, true)) return
+        fetchStartedMs = System.currentTimeMillis()
         cancelFlag.set(false)
         val gen = fetchGen.incrementAndGet()
 
@@ -689,6 +702,7 @@ object DeltaKeyWatcher {
     fun fetchDeltaLinkAndNotify(ctx: Context) {
         val appCtx = ctx.applicationContext
         if (!fetching.compareAndSet(false, true)) return
+        fetchStartedMs = System.currentTimeMillis()
         cancelFlag.set(false)
         val gen = fetchGen.incrementAndGet()
 
@@ -895,27 +909,41 @@ object DeltaKeyWatcher {
      */
     private fun waitUntilCloneInGameForKey(clone: CloneSlot, targetUri: String) {
         val slotLabel = clone.pkg.removePrefix("com.roblox.")
-        var sentDeepLink = false
+        var sentDeepLinkCount = 0
         val start = System.currentTimeMillis()
-        val deadline = start + 50_000L
+        val deadline = start + 35_000L
 
         while (System.currentTimeMillis() < deadline) {
             // Already pinging Lua bridge -> already keyed and in-game!
             if (clone.lastPingMs > clone.lastLaunchMs && clone.lastPingMs > 0L) return
 
             val mem = getCloneMemMb(clone.pkg)
+            // Self-heal: if this clone died/crashed while waiting, relaunch it immediately!
+            if (mem == 0 && SuShell.exec("pidof ${clone.pkg} 2>/dev/null").isBlank()) {
+                PilotCore.log("[DELTA-ACTIVATE] $slotLabel closed while waiting -> auto-relaunching...")
+                clone.targetBounds?.let { Rejoiner.syncAppClonerBounds(clone.pkg, it) }
+                SuShell.exec(
+                    "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p ${clone.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
+                        "am start -p ${clone.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1)"
+                )
+                clone.lastLaunchMs = System.currentTimeMillis()
+                runCatching { Thread.sleep(5_000L) }
+                Rejoiner.ensureCloneTaskFullscreen(clone.pkg)
+                continue
+            }
+
             val presence = Rejoiner.checkRobloxPresence(clone)
             val elapsedSec = (System.currentTimeMillis() - start) / 1000L
 
-            if (presence == 2 && mem >= 260) {
-                PilotCore.log("[DELTA-ACTIVATE] $slotLabel is IN-GAME (${mem}MB, ${elapsedSec}s) -> waiting 5s for Delta UI...")
-                runCatching { Thread.sleep(5_000L) }
+            if ((presence == 2 && mem >= 220) || (mem >= 320 && elapsedSec >= 8L)) {
+                PilotCore.log("[DELTA-ACTIVATE] $slotLabel is IN-GAME (${mem}MB, ${elapsedSec}s) -> waiting 4s for Delta UI...")
+                runCatching { Thread.sleep(4_000L) }
                 return
             }
 
-            // If clone is on Roblox Home (presence == 1) or low RAM after 10s, push VIEW deep-link so it joins the game!
-            if (!sentDeepLink && (presence == 1 || (elapsedSec >= 10L && mem in 1..320))) {
-                sentDeepLink = true
+            // If clone is on Roblox Home (presence == 1) or low RAM after 9s, push VIEW deep-link so it joins the game!
+            if (sentDeepLinkCount < 2 && (presence == 1 || (elapsedSec >= 9L && mem in 1..280))) {
+                sentDeepLinkCount++
                 PilotCore.log("[DELTA-ACTIVATE] $slotLabel is on Home (${mem}MB, presence=$presence) -> joining game via deep-link...")
                 SuShell.exec(
                     "(am start --windowingMode 1 -p ${clone.pkg} -a android.intent.action.VIEW -d '$targetUri' >/dev/null 2>&1 || " +
@@ -925,14 +953,7 @@ object DeltaKeyWatcher {
                 continue
             }
 
-            // Fallback if Presence API is rate-limited (-1) but RAM confirms game loaded (>= 450MB)
-            if (presence < 0 && mem >= 450 && elapsedSec >= 18L) {
-                PilotCore.log("[DELTA-ACTIVATE] $slotLabel loaded (${mem}MB) -> waiting 4s for Delta UI...")
-                runCatching { Thread.sleep(4_000L) }
-                return
-            }
-
-            runCatching { Thread.sleep(3_000L) }
+            runCatching { Thread.sleep(2_500L) }
         }
         PilotCore.log("[DELTA-ACTIVATE] $slotLabel wait timeout -> proceeding to enter key")
     }
@@ -1020,6 +1041,7 @@ object DeltaKeyWatcher {
 
         cancel()
         fetching.set(true)
+        fetchStartedMs = System.currentTimeMillis()
         val safeShellKey = cleanKey.replace(Regex("[^A-Za-z0-9_\\-.:=]"), "")
 
         Thread {
@@ -1107,15 +1129,26 @@ object DeltaKeyWatcher {
                 }
             } finally {
                 fetching.set(false)
+                fetchStartedMs = 0L
+                clearPendingSentLink(appCtx)
+                // Give all clones a clean fresh startup grace window so watchdog stays calm & never panics
+                val resumeTs = System.currentTimeMillis()
+                for (clone in clones) {
+                    clone.lastLaunchMs = resumeTs
+                    clone.launchPending = false
+                    clone.launchPendingSinceMs = 0L
+                    clone.frozenTicks = 0
+                    clone.notInGameChecks = 0
+                    clone.zeroFpsPings = 0
+                }
+                val cfg = Rejoiner.loadConfig(appCtx)
+                PilotCore.setRejoinArmedOnDisk(true)
+                Rejoiner.saveConfig(appCtx, cfg.copy(enabled = true, deltaPlatoUrl = ""))
+                Rejoiner.setPausedForDelta(false)
+                Rejoiner.setPaused(false)
+                PilotCore.onSlotsChanged?.invoke()
             }
 
-            // Unpause & ensure Auto-Rejoiner watchdog is active (without killing the freshly keyed clones!)
-            clearPendingSentLink(appCtx)
-            val cfg = Rejoiner.loadConfig(appCtx)
-            PilotCore.setRejoinArmedOnDisk(true)
-            Rejoiner.saveConfig(appCtx, cfg.copy(enabled = true, deltaPlatoUrl = ""))
-            Rejoiner.setPaused(false)
-            PilotCore.onSlotsChanged?.invoke()
             PilotCore.log("[DELTA-ACTIVATE] Entered key & pressed Continue on $keyedCount/${clones.size} clone(s) — Auto-Rejoiner RESUMED!")
             PilotCore.onAlert?.invoke(
                 "✅ Delta Key Activated ($keyedCount/${clones.size} Clones)",
