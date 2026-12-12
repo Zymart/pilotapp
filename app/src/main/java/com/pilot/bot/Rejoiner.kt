@@ -1534,16 +1534,37 @@ object Rejoiner {
             }
         }
 
-        // Lightweight ActivityRecord check every 3rd tick (6s): a clone behind MainActivity or
-        // minimized into an icon STILL has a live ActivityRecord — ONLY a dead persistentApp
-        // zombie has ZERO ActivityRecord in `dumpsys activity activities`!
-        val checkActivitiesThisTick = (tickCount % 3 == 0)
-        val liveActivityPkgs: Set<String>? = if (checkActivitiesThisTick) {
-            val rawAct = SuShell.exec(
-                "dumpsys activity activities 2>/dev/null | grep -oE 'com\\.roblox\\.clie[a-zA-Z0-9._]*/' | tr -d '/' | sort -u"
-            )
-            rawAct.lines().map { it.trim() }.filter { it.startsWith("com.roblox.clie") }.toSet()
+        // Shared single `dumpsys window windows` pass every 3rd tick (6s):
+        // Checks for a REAL Roblox game/main window (ActivityNativeMain, MainGameActivity, ActivitySplash,
+        // or minimized floating icon) — IGNORING ghost `ActivityProtocolLaunch` trampolines!
+        val checkWindowsThisTick = (tickCount % 3 == 0)
+        val liveWindowPkgs: Set<String>? = if (checkWindowsThisTick) {
+            val winDump = SuShell.exec("dumpsys window windows 2>/dev/null")
+            if (winDump.isBlank()) null else {
+                val found = HashSet<String>()
+                val pkgLineRx = Regex("""\b(com\.roblox\.clie[a-zA-Z0-9._]*)\b""")
+                for (block in winDump.split("Window #").drop(1)) {
+                    val header = block.lineSequence().firstOrNull().orEmpty()
+                    if (header.contains("ActivityProtocolLaunch")) continue
+                    val m = pkgLineRx.find(header) ?: pkgLineRx.find(block) ?: continue
+                    val p = m.groupValues[1]
+                    val isRealGameWin = header.contains("$p/com.roblox.client.") ||
+                        block.contains("ty=BASE_APPLICATION") ||
+                        block.contains("ty=APPLICATION") ||
+                        block.contains("ty=1 ") ||
+                        block.contains("APPLICATION_OVERLAY") ||
+                        block.contains("ty=2038")
+                    if (isRealGameWin) found.add(p)
+                }
+                found
+            }
         } else null
+
+        // Common-sense Delta Key detection: ALL clones share ONE Delta license file!
+        // If ANY 1 clone on this phone is actively pinging the Lua bridge, Delta is 100% KEYED!
+        val anyCloneActivelyKeyed = list.any { s ->
+            s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 180_000L
+        }
 
         val startupGraceMs = cfg.startupGraceSec.coerceIn(120, 360) * 1000L
         val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(180, 600) * 1000L
@@ -1605,8 +1626,8 @@ object Rejoiner {
                 } else {
                     slot.frozenTicks = 0
                 }
-                if (liveActivityPkgs != null) {
-                    if (slot.pkg in liveActivityPkgs) {
+                if (liveWindowPkgs != null) {
+                    if (slot.pkg in liveWindowPkgs) {
                         slot.noWindowTicks = 0
                     } else {
                         slot.noWindowTicks++
@@ -1637,18 +1658,19 @@ object Rejoiner {
                 continue
             }
 
-            // Dead `persistentApp` zombie detector: ONLY after 60s+ (never kill a booting clone!),
-            // tiny <=145MB RAM, and ZERO ActivityRecord in ActivityTaskManager for 3 checks!
-            if (sinceLaunch >= 60_000L && slot.noWindowTicks >= 3 && slot.memMb in 1..145) {
-                val reasonDesc = "Clone exited to zombie background process (${slot.memMb}MB, no Activity)"
+            // Missing-window / dead zombie detector: if after 45s a clone has NO real Roblox game
+            // window and NO minimized icon in `dumpsys window windows` for 3 checks (~18s),
+            // it's a dead persistentApp zombie or ghost ActivityProtocolLaunch -> kill & rejoin!
+            if (sinceLaunch >= 45_000L && slot.noWindowTicks >= 3) {
+                val reasonDesc = "Clone has no live window on screen (${slot.memMb}MB, zombie/closed)"
                 slot.status = "OFFLINE"
-                slot.gameState = "Zombie/Closed"
+                slot.gameState = "No Window"
                 slot.lastKickReason = reasonDesc
                 slot.reportedOnline = false
                 slot.noWindowTicks = 0
-                PilotCore.log("[REJOINER] ${slot.username} dead zombie process (${slot.memMb}MB, no Activity) -> instant rejoin!")
-                notifyDisconnectAlert(ctx, slot, reasonDesc, "Instant auto-rejoining clone")
-                queueStaggeredLaunch(ctx, slot, "Zombie/No Activity", gen)
+                PilotCore.log("[REJOINER] ${slot.username} missing from screen (${slot.memMb}MB, no live window) -> rejoining!")
+                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining missing clone")
+                queueStaggeredLaunch(ctx, slot, "No Live Window", gen)
                 continue
             }
 
@@ -1723,11 +1745,28 @@ object Rejoiner {
                 continue
             }
 
-            // ROBLOX API-FIRST HEALTH CHECK (NEVER depends on Lua bridge pings!):
+            // COMMON-SENSE SIBLING-KEYED RULE:
+            // If ANOTHER clone on this phone is ALREADY pinging the Lua bridge, Delta is 100% KEYED!
+            // -> NEVER check/click Receive Key on this clone!
+            // -> If this clone NEVER sent even 1 ping since launch after 150s+, Delta failed to inject/load
+            //    on this clone -> simply kill ONLY this clone and rejoin it!
+            if (anyCloneActivelyKeyed && slot.lastPingMs < slot.lastLaunchMs && sinceLaunch >= max(startupGraceMs, 150_000L)) {
+                val reasonDesc = "No executor ping after ${sinceLaunch / 1000L}s while sibling clone is keyed & active (${slot.memMb}MB)"
+                slot.status = "OFFLINE"
+                slot.reportedOnline = false
+                slot.gameState = "No Ping -> Rejoin"
+                slot.lastKickReason = reasonDesc.take(160)
+                PilotCore.log("[REJOINER] ${slot.username} didn't ping (${sinceLaunch / 1000L}s) while Delta is keyed -> killing & rejoining this clone!")
+                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining unpinged clone")
+                queueStaggeredLaunch(ctx, slot, "No Ping (Delta Keyed)", gen, clearCache = false)
+                continue
+            }
+
+            // ROBLOX API-FIRST HEALTH CHECK:
             // Check Roblox's own authenticated Presence API every 30s.
-            //   - presence == 2 (IN-GAME) -> 100% healthy forever, even if Lua script NEVER pings!
+            //   - presence == 2 (IN-GAME) -> healthy (even if Lua script stopped pinging after teleporting into a match!)
             //   - presence == -1 (API unavailable) -> keep alive (NEVER false-rejoin!)
-            //   - presence == 0 or 1 (Offline/Home) 4 consecutive times (~2m+) -> genuinely disconnected/stuck -> rejoin!
+            //   - presence == 0 or 1 (Offline/Home) -> warm nudge at 2/4, rejoin at 4/4!
             if ((now - slot.lastPresenceCheckMs) > 30_000L) {
                 slot.lastPresenceCheckMs = now
                 val presence = checkRobloxPresence(slot, requireAuth = true)
@@ -1740,10 +1779,11 @@ object Rejoiner {
                             slot.reportedOnline = true
                             PilotCore.log("Online Account - ${slot.username} (Roblox API In-Game, ${slot.memMb}MB)")
                         }
-                        // ONLY check for Delta Welcome Back card AFTER 120s+ grace AND Roblox API confirms IN-GAME (2)!
-                        // Vision-only check: NEVER taps a single pixel unless Delta's Welcome Back card is literally visible!
+                        // ONLY check for Delta Welcome Back card when ZERO clones on this phone are keyed/pinging,
+                        // AFTER 120s+ grace AND Roblox API confirms IN-GAME (2)!
                         val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
-                        if (cfg.autoGetDeltaKey &&
+                        if (!anyCloneActivelyKeyed &&
+                            cfg.autoGetDeltaKey &&
                             slot.lastPingMs == 0L &&
                             !anyLaunchInFlight &&
                             !DeltaKeyWatcher.isFetching() &&
@@ -1966,14 +2006,46 @@ object Rejoiner {
      * - If 1+ visible clones are ALREADY running, preserves them and launches ONLY the missing/closed clones.
      */
     fun launchMissingAndAttachRunning(ctx: Context, reason: String = "Auto-Rejoiner started", alreadyDeployedLua: Boolean = false) {
-        val runningPkgs = listRunningRobloxPackages()
-        // Only count a clone as genuinely running if it ALSO has a live ActivityRecord in ActivityTaskManager
-        // (dead persistentApp zombie services have ZERO ActivityRecord!)
-        val liveActPkgs = if (runningPkgs.isEmpty()) emptySet() else {
-            SuShell.exec("dumpsys activity activities 2>/dev/null | grep -oE 'com\\.roblox\\.clie[a-zA-Z0-9._]*/' | tr -d '/' | sort -u")
-                .lines().map { it.trim() }.filter { it.startsWith("com.roblox.clie") }.toSet()
+        // Check BOTH real RAM (>=220MB) AND a real live game window/icon in `dumpsys window windows`
+        // (ignoring ghost `ActivityProtocolLaunch` trampolines & dead persistentApp zombies!)
+        val memOut = SuShell.exec(
+            "for f in /proc/[0-9]*/cmdline; do p=\$(tr '\\0' '\\n' < \"\$f\" 2>/dev/null | head -n 1); " +
+                "case \"\$p\" in com.roblox.clie*) d=\${f%/cmdline}; rss=0; " +
+                "while read -r k v _; do [ \"\$k\" = 'VmRSS:' ] && { rss=\$((v / 1024)); break; }; done < \"\$d/status\" 2>/dev/null; " +
+                "echo \"\$p:\$rss\";; esac; done"
+        )
+        val liveRssMap = HashMap<String, Int>()
+        for (line in memOut.lines()) {
+            val idx = line.indexOf(':')
+            if (idx > 0) {
+                val p = line.substring(0, idx).trim()
+                val mb = line.substring(idx + 1).trim().toIntOrNull() ?: 0
+                if (p.isNotEmpty() && mb > (liveRssMap[p] ?: -1)) liveRssMap[p] = mb
+            }
         }
-        val visibleRunningPkgs = runningPkgs.intersect(liveActPkgs)
+        val winDump = if (liveRssMap.isEmpty()) "" else SuShell.exec("dumpsys window windows 2>/dev/null")
+        val realWindowPkgs = HashSet<String>()
+        if (winDump.isNotBlank()) {
+            val pkgLineRx = Regex("""\b(com\.roblox\.clie[a-zA-Z0-9._]*)\b""")
+            for (block in winDump.split("Window #").drop(1)) {
+                val header = block.lineSequence().firstOrNull().orEmpty()
+                if (header.contains("ActivityProtocolLaunch")) continue
+                val m = pkgLineRx.find(header) ?: pkgLineRx.find(block) ?: continue
+                val p = m.groupValues[1]
+                val isRealWin = header.contains("$p/com.roblox.client.") ||
+                    block.contains("ty=BASE_APPLICATION") ||
+                    block.contains("ty=APPLICATION") ||
+                    block.contains("ty=1 ") ||
+                    block.contains("APPLICATION_OVERLAY") ||
+                    block.contains("ty=2038")
+                if (isRealWin) realWindowPkgs.add(p)
+            }
+        }
+        // Only preserve a clone if it has BOTH >=220MB RAM AND a real visible/minimized game window!
+        val visibleRunningPkgs = liveRssMap.entries
+            .filter { (pkg, mb) -> mb >= 220 && pkg in realWindowPkgs }
+            .map { it.key }
+            .toSet()
 
         if (visibleRunningPkgs.isEmpty()) {
             killAllAndStaggeredRejoin(ctx, reason = reason, alreadyDeployedLua = alreadyDeployedLua)

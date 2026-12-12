@@ -356,7 +356,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.6.9"
+    const val APP_VERSION = "v1.7.0"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -1469,11 +1469,15 @@ object PilotCore {
                 if (idx >= 0) {
                     val snippet = block.substring(idx, min(block.length, idx + 180))
                     val m = compRx.find(snippet)
-                    if (m != null) return m.groupValues[1]
+                    val comp = m?.groupValues?.get(1).orEmpty()
+                    // NEVER return ActivityProtocolLaunch (trampoline with no URI instantly exits!)
+                    if (comp.isNotEmpty() && !comp.contains("ActivityProtocolLaunch")) return comp
                 }
             }
-            val fallback = compRx.find(block)
-            if (fallback != null) return fallback.groupValues[1]
+            for (m in compRx.findAll(block)) {
+                val comp = m.groupValues[1]
+                if (!comp.contains("ActivityProtocolLaunch")) return comp
+            }
         }
         return null
     }
