@@ -131,10 +131,16 @@ object DeltaKeyWatcher {
     }
 
     private fun readClipboardViaRoot(): String {
-        val raw = SuShell.exec(
-            "(service call clipboard 2 s16 com.android.shell i32 0 2>/dev/null; " +
-                "service call clipboard 2 s16 com.android.shell 2>/dev/null)"
-        )
+        // CRITICAL: On Android 10+ (API 29+), IClipboard transaction #2 is clearPrimaryClip()!
+        // Transaction #3 is getPrimaryClip(). Calling #2 on Android 10 WIPES the clipboard!
+        val sdk = android.os.Build.VERSION.SDK_INT
+        val cmd = when {
+            sdk >= 34 -> "service call clipboard 3 s16 com.android.shell s16 '' i32 0 i32 0 2>/dev/null"
+            sdk >= 31 -> "service call clipboard 3 s16 com.android.shell s16 '' i32 0 2>/dev/null"
+            sdk >= 29 -> "service call clipboard 3 s16 com.android.shell i32 0 2>/dev/null"
+            else -> "service call clipboard 2 s16 com.android.shell 2>/dev/null"
+        }
+        val raw = SuShell.exec(cmd)
         if (raw.isBlank()) return ""
         // Decode UTF-16LE bytes directly from Parcel hex dump: 0x00000000: 00740068 00700074 ...
         val bytes = mutableListOf<Byte>()
@@ -156,6 +162,29 @@ object DeltaKeyWatcher {
             if (urlHit.isNotEmpty()) return urlHit
         }
         return Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!${'$'}&'()*+,;=%-]+""").find(raw)?.value?.trim().orEmpty()
+    }
+
+    /**
+     * Stationary press-and-release (`input swipe X Y X Y 150`).
+     * Roblox / Delta ImGui at 15-30 FPS frequently drops 0ms `input tap`; a 150ms press
+     * spans 3-5 frames so Receive Key / Enter key / Continue register reliably.
+     */
+    private fun pressScreen(x: Int, y: Int, holdMs: Int = 150) {
+        SuShell.exec("input swipe $x $y $x $y $holdMs")
+    }
+
+    private fun resolveBestCloneContentBox(appCtx: Context, pkg: String, slotBounds: Rect?): Rect {
+        val info = Rejoiner.getLiveDisplayInfo(appCtx)
+        val saved = PilotCore.readAppClonerSavedBounds(pkg)
+        val live = PilotCore.findOuterWindowBounds(pkg)
+        val liveLooksFull = live != null && live.width() >= info.landW - 32 && live.height() >= info.landH - 64
+        val savedIsTiled = saved != null && saved.width() < info.landW - 80
+        return when {
+            live != null && !(liveLooksFull && savedIsTiled) -> live
+            saved != null -> saved
+            slotBounds != null -> slotBounds
+            else -> Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
+        }
     }
 
     fun readClipboard(ctx: Context): String {
@@ -286,12 +315,7 @@ object DeltaKeyWatcher {
      */
     private fun tapReceiveKeyInRunningCloneSync(appCtx: Context, slot: CloneSlot, gen: Long): Boolean {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
-        val box = PilotCore.findOuterWindowBounds(slot.pkg)
-            ?: slot.targetBounds
-            ?: run {
-                val info = Rejoiner.getLiveDisplayInfo(appCtx)
-                Rect(8, info.statusBarH + info.headerH + 4, info.landW - 12, info.landH - 8)
-            }
+        val box = resolveBestCloneContentBox(appCtx, slot.pkg, slot.targetBounds)
 
         val contentTop = box.top
         val contentW = box.width().coerceAtLeast(240)
@@ -299,13 +323,13 @@ object DeltaKeyWatcher {
 
         PilotCore.log("[DELTA-KEY] Focusing $slotLabel box=[${box.left},${box.top},${box.right},${box.bottom}] (${contentW}x${contentH})")
 
-        // 1. Focus the FloatingApp window safely by tapping the "Welcome Back!" header text
+        // 1. Focus the FloatingApp window safely by pressing the "Welcome Back!" header text
         val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
         val focusY = (contentTop + (contentH * 0.210f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-        SuShell.exec("input tap $focusX $focusY")
-        if (!sleepSafe(380L, gen)) return false
+        pressScreen(focusX, focusY, holdMs = 90)
+        if (!sleepSafe(420L, gen)) return false
 
-        // 2. Clear clipboard & logcat right before clicking Receive Key
+        // 2. Clear clipboard & logcat right before pressing Receive Key
         setClipboard(appCtx, "")
         detectedPortalUrl = ""
         SuShell.exec("logcat -c 2>/dev/null")
@@ -313,7 +337,7 @@ object DeltaKeyWatcher {
         // 3. Try XML match inside this clone's exact window bounds first
         val xmlBtn = findReceiveKeyXmlButton(box)
         if (xmlBtn != null) {
-            SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
+            pressScreen(xmlBtn.first, xmlBtn.second, holdMs = 150)
             if (!sleepSafe(950L, gen)) return false
             val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
             if (caught.isNotEmpty()) {
@@ -324,7 +348,8 @@ object DeltaKeyWatcher {
             }
         }
 
-        // 4. Tap exact measured Receive Key coordinates (rx=0.830, ry=0.680 + tight neighborhood)
+        // 4. Press exact measured Receive Key coordinates (rx=0.830, ry=0.680 + tight neighborhood)
+        //    using 150ms stationary touch so Roblox/Delta ImGui registers the click across frames.
         val quickPoints = listOf(
             0.830f to 0.680f,
             0.830f to 0.655f,
@@ -332,17 +357,18 @@ object DeltaKeyWatcher {
             0.785f to 0.680f,
             0.875f to 0.680f,
             0.830f to 0.630f,
-            0.830f to 0.730f
+            0.830f to 0.730f,
+            0.830f to 0.605f
         )
 
         for ((rx, ry) in quickPoints) {
             if (cancelFlag.get() || fetchGen.get() != gen) return false
             val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 8, box.right - 8)
             val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-            PilotCore.log("[DELTA-KEY] Tap Receive Key $slotLabel @ ($tx,$ty) [rx=$rx,ry=$ry]")
-            SuShell.exec("input tap $tx $ty")
+            PilotCore.log("[DELTA-KEY] Press Receive Key $slotLabel @ ($tx,$ty) [rx=$rx,ry=$ry]")
+            pressScreen(tx, ty, holdMs = 150)
 
-            val waitEnd = System.currentTimeMillis() + 900L
+            val waitEnd = System.currentTimeMillis() + 950L
             while (System.currentTimeMillis() < waitEnd) {
                 val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
                 if (caught.isNotEmpty()) {
@@ -354,6 +380,8 @@ object DeltaKeyWatcher {
                 if (!sleepSafe(300L, gen)) return false
             }
         }
+        val clipDebug = readClipboard(appCtx).take(50)
+        PilotCore.log("[DELTA-KEY] Sweep finished on $slotLabel; clip='${clipDebug.ifBlank { "<empty>" }}'")
         return false
     }
 
@@ -492,7 +520,12 @@ object DeltaKeyWatcher {
                         if (!sleepSafe(450L, gen)) return@Thread
                     }
 
-                    var box = PilotCore.findOuterWindowBounds(clone.pkg) ?: cleanFullRect
+                    var box = resolveBestCloneContentBox(appCtx, clone.pkg, cleanFullRect)
+                    // Focus clone safely before sweeping
+                    val initFx = (box.left + (box.width() * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
+                    val initFy = (box.top + (box.height() * 0.210f).toInt()).coerceIn(box.top + 8, box.bottom - 8)
+                    pressScreen(initFx, initFy, holdMs = 90)
+                    if (!sleepSafe(380L, gen)) return@Thread
 
                     val startTs = System.currentTimeMillis()
                     var round = 0
@@ -507,16 +540,11 @@ object DeltaKeyWatcher {
                             return@Thread
                         }
 
-                        if (!isPackageFocused(clone.pkg)) {
-                            PilotCore.log("[DELTA-KEY] Clone lost focus — stopping taps to avoid ghost touches")
-                            return@Thread
-                        }
-
                         if (round % 4 == 0) {
-                            box = PilotCore.findOuterWindowBounds(clone.pkg) ?: box
+                            box = resolveBestCloneContentBox(appCtx, clone.pkg, box)
                             val xmlBtn = findReceiveKeyXmlButton(box)
-                            if (xmlBtn != null && isPackageFocused(clone.pkg)) {
-                                SuShell.exec("input tap ${xmlBtn.first} ${xmlBtn.second}")
+                            if (xmlBtn != null) {
+                                pressScreen(xmlBtn.first, xmlBtn.second, holdMs = 150)
                                 if (!sleepSafe(1_050L, gen)) return@Thread
                                 val caught = checkCaughtPortalUrl(appCtx, acceptAnyNonRobloxClip = true)
                                 if (caught.isNotEmpty()) {
@@ -531,17 +559,13 @@ object DeltaKeyWatcher {
                         // FloatingApp's Activity window frame IS already the exact Roblox content box
                         val contentTop = box.top
                         val contentW = box.width().coerceAtLeast(280)
-                        val contentH = (box.bottom - contentTop).coerceAtLeast(240)
+                        val contentH = (box.bottom - contentTop).coerceAtLeast(160)
                         val (rx, ry) = relPoints[round % relPoints.size]
                         round++
 
                         val tx = (box.left + (contentW * rx).toInt()).coerceIn(box.left + 12, box.right - 12)
                         val ty = (contentTop + (contentH * ry).toInt()).coerceIn(contentTop + 12, box.bottom - 12)
-                        if (!isPackageFocused(clone.pkg)) {
-                            PilotCore.log("[DELTA-KEY] Clone lost focus — aborting tap")
-                            return@Thread
-                        }
-                        SuShell.exec("input tap $tx $ty")
+                        pressScreen(tx, ty, holdMs = 150)
 
                         val waitEnd = System.currentTimeMillis() + 1_050L
                         while (System.currentTimeMillis() < waitEnd) {
@@ -640,16 +664,16 @@ object DeltaKeyWatcher {
                 runCatching { Thread.sleep(13_000L) }
             }
 
-            val box = PilotCore.findOuterWindowBounds(targetClone.pkg) ?: cleanFullRect
+            val box = resolveBestCloneContentBox(appCtx, targetClone.pkg, cleanFullRect)
             val contentTop = box.top
             val contentW = box.width().coerceAtLeast(280)
             val contentH = (box.bottom - contentTop).coerceAtLeast(160)
 
-            // 0. Focus the target clone safely by tapping the "Welcome Back!" header
+            // 0. Focus the target clone safely by pressing the "Welcome Back!" header
             val focusX = (box.left + (contentW * 0.830f).toInt()).coerceIn(box.left + 8, box.right - 8)
             val focusY = (contentTop + (contentH * 0.210f).toInt()).coerceIn(contentTop + 8, box.bottom - 8)
-            SuShell.exec("input tap $focusX $focusY")
-            runCatching { Thread.sleep(380L) }
+            pressScreen(focusX, focusY, holdMs = 90)
+            runCatching { Thread.sleep(420L) }
 
             // 1. Focus the Delta "Enter key" text box (exact measured rx=0.830, ry=0.467)
             val xmlInput = findXmlNodeCenter(box) { cls, txt, desc ->
@@ -661,16 +685,14 @@ object DeltaKeyWatcher {
                 listOf(
                     (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.467f).toInt()),
                     (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.440f).toInt()),
-                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.495f).toInt()),
-                    (box.left + (contentW * 0.48f).toInt()) to (contentTop + (contentH * 0.48f).toInt())
+                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.495f).toInt())
                 )
             }
 
             val safeShellKey = cleanKey.replace(Regex("[^A-Za-z0-9_\\-.:=]"), "")
             for ((ix, iy) in inputTargets) {
-                if (!isPackageFocused(targetClone.pkg)) break
                 SuShell.exec(
-                    "input tap $ix $iy; sleep 0.35; " +
+                    "input swipe $ix $iy $ix $iy 140; sleep 0.35; " +
                     "input keyevent 123; input keyevent --longpress 67; sleep 0.15; " +
                     "input text '$safeShellKey'; sleep 0.25; " +
                     "input keyevent 66"
@@ -678,7 +700,7 @@ object DeltaKeyWatcher {
                 runCatching { Thread.sleep(450L) }
             }
 
-            // 2. Tap Continue / Verify / Check Key button (exact measured rx=0.830, ry=0.580)
+            // 2. Press Continue / Verify / Check Key button (exact measured rx=0.830, ry=0.580)
             val xmlContinue = findXmlNodeCenter(box) { _, txt, desc ->
                 listOf(txt, desc).any {
                     it.contains("continue") || it.contains("verify") || it.contains("check key") || it.contains("activate")
@@ -690,13 +712,11 @@ object DeltaKeyWatcher {
                 listOf(
                     (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.580f).toInt()),
                     (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.555f).toInt()),
-                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.605f).toInt()),
-                    (box.left + (contentW * 0.58f).toInt()) to (contentTop + (contentH * 0.66f).toInt())
+                    (box.left + (contentW * 0.830f).toInt()) to (contentTop + (contentH * 0.605f).toInt())
                 )
             }
             for ((cx, cy) in continueTargets) {
-                if (!isPackageFocused(targetClone.pkg)) break
-                SuShell.exec("input tap $cx $cy")
+                pressScreen(cx, cy, holdMs = 150)
                 runCatching { Thread.sleep(550L) }
             }
 

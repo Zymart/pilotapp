@@ -452,18 +452,23 @@ object Rejoiner {
         val actDump = SuShell.exec("dumpsys activity activities 2>/dev/null")
         val cmds = mutableListOf<String>()
 
-        // 1. Parse FULL multi-line stack blocks (in Android 10, `freeform` / `windowingMode=5`
+        // 1. Parse FULL multi-line stack blocks in Android 10 (`freeform` / `windowingMode=5`
         //    and `com.roblox.clien*` appear on lines BELOW `Stack id=N` / `Stack #N`).
         val stackIds = linkedSetOf<Int>()
+        var fullscreenStackId: Int? = null
         val idStartRx = Regex("""^(\d+)""")
         for (src in listOf(stackList, actDump)) {
             for (block in src.split(Regex("""Stack(?:\s+id=|\s+#)""")).drop(1)) {
                 val sid = idStartRx.find(block.trimStart())?.groupValues?.get(1)?.toIntOrNull() ?: continue
-                if (sid <= 1) continue // never touch home/root stack 0 or 1
-                val chunk = block.take(900)
+                val chunk = block.take(1000)
                 val isFreeform = chunk.contains("windowingMode=5") ||
                     chunk.contains("mWindowingMode=freeform", ignoreCase = true) ||
                     chunk.contains("freeform", ignoreCase = true)
+                val isHome = chunk.contains("activityType=home", ignoreCase = true) || sid == 0
+                if (!isFreeform && !isHome && fullscreenStackId == null && sid > 0) {
+                    fullscreenStackId = sid
+                }
+                if (sid <= 1 && !isFreeform) continue
                 val hasRoblox = chunk.contains("com.roblox.clien")
                 if (isFreeform || hasRoblox) {
                     stackIds.add(sid)
@@ -471,50 +476,81 @@ object Rejoiner {
             }
         }
 
-        // 2. Unconditionally force EVERY Roblox clone TaskRecord back to WINDOWING_MODE_FULLSCREEN (1)
+        // 2. Collect every Roblox clone taskId
         val pkgs = if (targetPkgs.isNotEmpty()) targetPkgs else discoverClones().map { it.pkg }
         val taskIds = linkedSetOf<Int>()
         for (pkg in pkgs) {
             PilotCore.findTaskId(pkg)?.let { taskIds.add(it) }
         }
-        // Also catch any taskId referenced next to com.roblox.clien in stackList
         val taskLineRx = Regex("""taskId[=:]\s*(\d+)[^\n]*com\.roblox\.clien""")
         for (m in taskLineRx.findAll(stackList)) {
             m.groupValues[1].toIntOrNull()?.let { taskIds.add(it) }
         }
 
+        // 3. On Android 10, `am task set-windowing-mode` does not exist — use `am stack move-task`
+        //    + `am stack remove` AND purge persisted freeform XMLs in `/data/system_ce/0/recent_tasks/`.
         for (tid in taskIds) {
+            if (fullscreenStackId != null && fullscreenStackId !in stackIds) {
+                cmds.add("am stack move-task $tid $fullscreenStackId true >/dev/null 2>&1")
+            }
             cmds.add("am task set-windowing-mode $tid 1 >/dev/null 2>&1; cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1")
         }
         for (sid in stackIds) {
             cmds.add("am stack remove $sid >/dev/null 2>&1; cmd activity stack remove $sid >/dev/null 2>&1")
         }
+        // Delete Android 10 persisted freeform TaskRecord XMLs for Roblox clones so they can't reload mode=5
+        cmds.add("for f in /data/system_ce/0/recent_tasks/*_task.xml; do [ -f \"\$f\" ] || continue; grep -q 'com\\.roblox\\.clien' \"\$f\" 2>/dev/null && rm -f \"\$f\"; done")
 
         if (cmds.isNotEmpty()) {
             SuShell.exec(cmds.distinct().joinToString("; "))
-            PilotCore.log("[ARRANGE] Purged ${stackIds.size} freeform/stale stack(s) & reset ${taskIds.size} task(s) to fullscreen")
+            PilotCore.log("[ARRANGE] Purged ${stackIds.size} freeform/stale stack(s), ${taskIds.size} task(s) & recent_tasks XML")
         }
     }
 
     /**
-     * Unconditionally resets the clone's TaskRecord to `WINDOWING_MODE_FULLSCREEN (1)` right after
-     * launch (no-op if already fullscreen; immediately strips Android 10's white DecorCaptionView bar
-     * and fixes off-screen double-offset X if the task reopened in freeform mode 5).
+     * Ensures the newly launched clone is in a Fullscreen task (`WINDOWING_MODE_FULLSCREEN = 1`)
+     * on BOTH Android 10 (`am stack move-task`) and Android 11+ (`am task set-windowing-mode`),
+     * stripping any lingering Android 10 white DecorCaptionView bar / off-screen X offset.
      */
     fun ensureCloneTaskFullscreen(pkg: String) {
         val tid = PilotCore.findTaskId(pkg) ?: return
-        SuShell.exec("am task set-windowing-mode $tid 1 >/dev/null 2>&1; cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1")
+        val stackList = SuShell.exec("am stack list 2>/dev/null")
+        var taskInFreeform = false
+        var fsStackId: Int? = null
+        val idStartRx = Regex("""^(\d+)""")
+        for (block in stackList.split(Regex("""Stack(?:\s+id=|\s+#)""")).drop(1)) {
+            val sid = idStartRx.find(block.trimStart())?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            val isFreeform = block.contains("windowingMode=5") || block.contains("freeform", ignoreCase = true)
+            val isHome = block.contains("activityType=home", ignoreCase = true) || sid == 0
+            if (!isFreeform && !isHome && fsStackId == null && sid > 0) {
+                fsStackId = sid
+            }
+            if (isFreeform && (block.contains("taskId=$tid:") || block.contains("taskId=$tid ") || block.contains(pkg))) {
+                taskInFreeform = true
+            }
+        }
+        val moveCmd = if (taskInFreeform && fsStackId != null) {
+            "am stack move-task $tid $fsStackId true >/dev/null 2>&1; "
+        } else ""
+        SuShell.exec(
+            "${moveCmd}am task set-windowing-mode $tid 1 >/dev/null 2>&1; " +
+                "cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1"
+        )
+        if (taskInFreeform) {
+            PilotCore.log("[ARRANGE] Moved ${pkg.removePrefix("com.roblox.")} (#$tid) out of freeform -> stack #$fsStackId")
+        }
     }
 
     private fun buildFullscreenLaunchShell(pkg: String, deepLink: String): String {
-        // Try --windowingMode 1 (Android 11+) and cleanly fall back to plain `am start` (Android 10)
-        // after purgeFreeformStacksAndTasks() has cleared all freeform stacks.
+        // Use --activity-clear-task --activity-new-task so Android 10 creates a fresh Fullscreen task
+        // instead of reusing a stale cached Freeform TaskRecord.
         return if (deepLink.isNotBlank()) {
-            "(am start --windowingMode 1 -p $pkg -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1 || " +
+            "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p $pkg -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1 || " +
+                "am start --activity-clear-task --activity-new-task -p $pkg -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1 || " +
                 "am start -p $pkg -a android.intent.action.VIEW -d '$deepLink' >/dev/null 2>&1)"
         } else {
-            "(am start --windowingMode 1 -p $pkg -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
-                "am start -p $pkg -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
+            "(am start --windowingMode 1 --activity-clear-task --activity-new-task -p $pkg -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
+                "am start --activity-clear-task --activity-new-task -p $pkg -a android.intent.action.MAIN -c android.intent.category.LAUNCHER >/dev/null 2>&1 || " +
                 "monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1)"
         }
     }
@@ -551,11 +587,14 @@ object Rejoiner {
         }
 
         // Write exact position + size to every clone's FloatingWindowManager SharedPreferences
+        // (kill again right before writing in case persistentApp respawned a process)
         activeClones.forEachIndexed { idx, slot ->
             val r = rects[idx]
             slot.targetBounds = r
+            SuShell.exec("am force-stop ${slot.pkg}; killall -9 ${slot.pkg} 2>/dev/null")
             syncAppClonerBounds(slot.pkg, r)
-            PilotCore.log("[ARRANGE] ${slot.pkg.removePrefix("com.roblox.")} -> [${r.left},${r.top},${r.right},${r.bottom}] (${r.width()}x${r.height()})")
+            val verify = PilotCore.readAppClonerSavedBounds(slot.pkg)
+            PilotCore.log("[ARRANGE] ${slot.pkg.removePrefix("com.roblox.")} -> target=[${r.left},${r.top},${r.right},${r.bottom}] (${r.width()}x${r.height()}) saved=$verify")
         }
 
         // Relaunch running clones (or all active clones when ensureLaunched=true) into exact size & position
