@@ -67,8 +67,8 @@ data class RejoinConfig(
     val nousigiKeyPath: String = "",
     val autoGetDeltaKey: Boolean = true,
     val deltaPlatoUrl: String = "",
-    val startupGraceSec: Int = 90,
-    val pingTimeoutSec: Int = 150,
+    val startupGraceSec: Int = 120,
+    val pingTimeoutSec: Int = 300,
     val staggerDelaySec: Int = 2
 )
 
@@ -254,8 +254,8 @@ object Rejoiner {
             nousigiKeyPath = p.getString("rj_nousigi_key_path", "").orEmpty(),
             autoGetDeltaKey = p.getBoolean("rj_auto_delta", true),
             deltaPlatoUrl = p.getString("rj_delta_url", "").orEmpty(),
-            startupGraceSec = p.getInt("rj_startup_grace", 90).coerceIn(60, 360),
-            pingTimeoutSec = p.getInt("rj_ping_timeout", 150).coerceIn(120, 360),
+            startupGraceSec = p.getInt("rj_startup_grace", 120).coerceIn(120, 360),
+            pingTimeoutSec = p.getInt("rj_ping_timeout", 300).coerceIn(180, 600),
             staggerDelaySec = p.getInt("rj_stagger_sec", 2).coerceIn(1, 10)
         )
     }
@@ -1545,8 +1545,8 @@ object Rejoiner {
             rawAct.lines().map { it.trim() }.filter { it.startsWith("com.roblox.clie") }.toSet()
         } else null
 
-        val startupGraceMs = cfg.startupGraceSec.coerceIn(60, 360) * 1000L
-        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(120, 360) * 1000L
+        val startupGraceMs = cfg.startupGraceSec.coerceIn(120, 360) * 1000L
+        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(180, 600) * 1000L
 
         for (slot in list) {
             if (!isBotActive(gen) || isPaused() || DeltaKeyWatcher.isFetching()) return
@@ -1619,8 +1619,11 @@ object Rejoiner {
                 slot.noWindowTicks = 0
             }
 
-            // Lightning-fast crash check: detect exited process after just 12s!
-            if (sinceLaunch < 12_000L) continue
+            // Wait 20s after launch before crash-checking so slow UGPhones finish spawning the process
+            if (sinceLaunch < 20_000L) {
+                slot.gameState = "Loading Game..."
+                continue
+            }
 
             if (!hasProcess) {
                 val reasonDesc = "Roblox app closed or crashed (process exited)"
@@ -1634,11 +1637,9 @@ object Rejoiner {
                 continue
             }
 
-            // Dead `persistentApp` zombie detector: App Cloner keeps a tiny background service alive
-            // (<=145MB RAM, ZERO ActivityRecord anywhere in ActivityTaskManager) after Roblox crashes/exits!
-            // Unlike window-visibility checks, a clone behind MainActivity or minimized into an icon
-            // STILL has a live ActivityRecord — so ZERO false kills!
-            if (sinceLaunch >= 35_000L && slot.noWindowTicks >= 3 && slot.memMb in 1..145) {
+            // Dead `persistentApp` zombie detector: ONLY after 60s+ (never kill a booting clone!),
+            // tiny <=145MB RAM, and ZERO ActivityRecord in ActivityTaskManager for 3 checks!
+            if (sinceLaunch >= 60_000L && slot.noWindowTicks >= 3 && slot.memMb in 1..145) {
                 val reasonDesc = "Clone exited to zombie background process (${slot.memMb}MB, no Activity)"
                 slot.status = "OFFLINE"
                 slot.gameState = "Zombie/Closed"
@@ -1651,8 +1652,8 @@ object Rejoiner {
                 continue
             }
 
-            // Per-PID logcat disconnect check (only checks this clone's exact PID — zero cross-clone false positives!)
-            if (tickCount % 5 == 0 && sinceLaunch >= 20_000L && now >= slot.teleportGraceUntilMs) {
+            // Per-PID logcat disconnect check (only after 35s, strictly this clone's exact PID!)
+            if (tickCount % 5 == 0 && sinceLaunch >= 35_000L && now >= slot.teleportGraceUntilMs) {
                 val pidErr = detectOnScreenErrorForSlot(slot.pkg, pidNow)
                 if (pidErr != null) {
                     val code = pidErr.first
@@ -1682,10 +1683,7 @@ object Rejoiner {
                 }
             }
 
-            // While waiting for staff to submit a Delta Key Link, keep Rejoiner RUNNING:
-            // - Crashed/closed & zombie clones & disconnect errors were ALREADY auto-rejoined above!
-            // - Restore any minimized clone back onto screen (undo Chrome icon-minimize!)
-            // - NEVER spam rejoin for missing Lua pings while waiting for Delta key!
+            // While waiting for staff to submit a Delta Key Link, keep clones alive & un-minimized — NEVER spam rejoins!
             if (DeltaKeyWatcher.hasPendingSentLink(ctx) && slot.lastPingMs == 0L) {
                 slot.gameState = "Waiting for Key"
                 if (tickCount % 6 == 0 && PilotCore.findLiveActivityWindowBounds(slot.pkg) == null) {
@@ -1694,28 +1692,13 @@ object Rejoiner {
                 continue
             }
 
-            // True hard OS freeze safeguard: ONLY when CPU is genuinely readable (lastCpuTicks > 0),
-            // stayed completely deadlocked at 0 delta for 45+ ticks (~90s of literally 0 CPU),
-            // AND no live Lua bridge ping is arriving AFTER this launch!
-            val hasFreshPing = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
-            if (!hasFreshPing && slot.lastCpuTicks > 0L && slot.frozenTicks >= 45 && sinceLaunch >= startupGraceMs) {
-                val reasonDesc = "App hard-frozen (0 CPU activity for ${slot.frozenTicks * 2}s, ${slot.memMb}MB)"
-                slot.status = "OFFLINE"
-                slot.gameState = "Frozen (Hard Hang)"
-                slot.lastKickReason = reasonDesc.take(160)
-                slot.reportedOnline = false
-                PilotCore.log("[REJOINER] ${slot.username} hard-frozen ($reasonDesc) -> rejoining")
-                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
-                queueStaggeredLaunch(ctx, slot, "Hard freeze (${slot.frozenTicks * 2}s)", gen, clearCache = true)
-                continue
-            }
-
             if (now < slot.teleportGraceUntilMs) continue
 
+            val hasFreshPing = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
             if (hasFreshPing) {
                 slot.notInGameChecks = 0
-                if (!cfg.render3dOff && slot.zeroFpsPings >= 45 && slot.frozenTicks >= 18) {
-                    val reasonDesc = "Render frozen (0 FPS for 90s+ & 0 CPU)"
+                if (!cfg.render3dOff && slot.zeroFpsPings >= 60 && slot.frozenTicks >= 30) {
+                    val reasonDesc = "Render frozen (0 FPS for 120s+ & 0 CPU)"
                     slot.status = "OFFLINE"
                     slot.gameState = "Frozen (0 FPS)"
                     slot.lastKickReason = reasonDesc.take(160)
@@ -1732,123 +1715,92 @@ object Rejoiner {
                 continue
             }
 
-            // CRITICAL RULE: NEVER disconnect/rejoin a live playing clone just because the Lua script
-            // didn't ping or stopped pinging (e.g. after teleporting into a match/dungeon or when
-            // Delta autoexec runs late)!
-            // We ONLY verify via authenticated Roblox self-presence (`requireAuth = true`) whether
-            // the account is ACTUALLY still in-game (`presence == 2`):
-            // - If in-game (`2`) or API unknown (`-1`) -> keep running forever, ZERO script-ping kicks!
-            // - Only if Roblox's own server confirms `0/1` (Offline/Home, NOT in-game) 4x in a row
-            //   (~88s+) after 75s startup grace -> it's genuinely sitting on a silent Disconnected popup
-            //   or Roblox Home screen, so auto-rejoin it cleanly!
-            if (slot.memMb >= 260 && slot.frozenTicks < 25) {
+            // FULL STARTUP + EXECUTOR LOADING GRACE (120s+ default!):
+            // NEVER rejoin or click Receive Key while Roblox is still joining the game or Delta is loading executor!
+            if (sinceLaunch < startupGraceMs) {
                 slot.status = "ACTIVE"
-                if (slot.lastPingMs > 0L) {
-                    slot.gameState = "In-Game (No Ping)"
-                } else {
-                    slot.gameState = "In-Game (${slot.memMb}MB)"
-                    // Still allow auto-clicking Receive Key ONCE if Delta needs a key on first launch!
-                    val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
-                    if (cfg.autoGetDeltaKey &&
-                        !anyLaunchInFlight &&
-                        sinceLaunch >= 35_000L &&
-                        !DeltaKeyWatcher.isFetching() &&
-                        !DeltaKeyWatcher.hasPendingSentLink(ctx) &&
-                        (now - lastAutoDeltaCheckMs) >= 45_000L
-                    ) {
-                        lastAutoDeltaCheckMs = now
-                        PilotCore.log("[DELTA-KEY] ${slot.username} running (${sinceLaunch / 1000L}s, ${slot.memMb}MB) with no Lua ping -> auto-clicking Receive Key!")
-                        DeltaKeyWatcher.tryAutoCaptureOnRunningClone(ctx, slot)
-                        return
-                    }
-                }
-                if (sinceLaunch >= 75_000L && (now - slot.lastPresenceCheckMs) > 22_000L) {
-                    slot.lastPresenceCheckMs = now
-                    val presence = checkRobloxPresence(slot, requireAuth = true)
-                    when (presence) {
-                        2 -> {
-                            slot.notInGameChecks = 0
-                            if (!slot.reportedOnline) {
-                                slot.reportedOnline = true
-                                PilotCore.log("Online Account - ${slot.username} (In-Game, ${slot.memMb}MB)")
-                            }
-                        }
-                        0, 1 -> {
-                            slot.notInGameChecks++
-                            if (slot.notInGameChecks >= 4) {
-                                val reasonDesc = if (presence == 1) "Kicked to Roblox Home (${slot.memMb}MB, confirmed 4x)"
-                                else "Disconnected from game server (${slot.memMb}MB, confirmed 4x)"
-                                slot.status = "OFFLINE"
-                                slot.reportedOnline = false
-                                slot.notInGameChecks = 0
-                                slot.gameState = if (presence == 1) "Stuck on Home" else "Disconnected"
-                                slot.lastKickReason = reasonDesc.take(160)
-                                PilotCore.log("[REJOINER] ${slot.username} $reasonDesc -> rejoining!")
-                                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
-                                queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = true)
-                                continue
-                            }
-                        }
-                        else -> {
-                            // API unavailable / rate-limited -> NEVER penalize a live high-RAM clone!
-                            slot.notInGameChecks = 0
-                        }
-                    }
-                } else if (!slot.reportedOnline && sinceLaunch >= 25_000L) {
-                    slot.reportedOnline = true
-                    PilotCore.log("Online Account - ${slot.username} (${slot.memMb}MB)")
-                }
+                slot.gameState = if (slot.memMb >= 220) "Loading Executor..." else "Loading Game..."
                 continue
             }
 
-            // Low-RAM (<260MB) clone that hasn't loaded into a game after 65s -> check if stuck on Roblox Home / black screen!
-            if (sinceLaunch < 65_000L) continue
-
-            if ((now - slot.lastPresenceCheckMs) > 18_000L) {
+            // ROBLOX API-FIRST HEALTH CHECK (NEVER depends on Lua bridge pings!):
+            // Check Roblox's own authenticated Presence API every 30s.
+            //   - presence == 2 (IN-GAME) -> 100% healthy forever, even if Lua script NEVER pings!
+            //   - presence == -1 (API unavailable) -> keep alive (NEVER false-rejoin!)
+            //   - presence == 0 or 1 (Offline/Home) 4 consecutive times (~2m+) -> genuinely disconnected/stuck -> rejoin!
+            if ((now - slot.lastPresenceCheckMs) > 30_000L) {
                 slot.lastPresenceCheckMs = now
-                val presence = checkRobloxPresence(slot)
+                val presence = checkRobloxPresence(slot, requireAuth = true)
                 when (presence) {
                     2 -> {
                         slot.notInGameChecks = 0
-                        slot.frozenTicks = 0
                         slot.status = "ACTIVE"
-                        slot.gameState = "In-Game"
+                        slot.gameState = if (slot.lastPingMs > 0L) "In-Game (API)" else "In-Game (${slot.memMb}MB)"
                         if (!slot.reportedOnline) {
                             slot.reportedOnline = true
-                            PilotCore.log("Online Account - ${slot.username} (In-Game)")
+                            PilotCore.log("Online Account - ${slot.username} (Roblox API In-Game, ${slot.memMb}MB)")
+                        }
+                        // ONLY check for Delta Welcome Back card AFTER 120s+ grace AND Roblox API confirms IN-GAME (2)!
+                        // Vision-only check: NEVER taps a single pixel unless Delta's Welcome Back card is literally visible!
+                        val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
+                        if (cfg.autoGetDeltaKey &&
+                            slot.lastPingMs == 0L &&
+                            !anyLaunchInFlight &&
+                            !DeltaKeyWatcher.isFetching() &&
+                            !DeltaKeyWatcher.hasPendingSentLink(ctx) &&
+                            (now - lastAutoDeltaCheckMs) >= 300_000L
+                        ) {
+                            lastAutoDeltaCheckMs = now
+                            DeltaKeyWatcher.tryAutoCaptureOnRunningClone(ctx, slot)
+                            return
                         }
                     }
                     0, 1 -> {
                         slot.notInGameChecks++
-                        if (slot.notInGameChecks >= 3) {
-                            val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, ${sinceLaunch / 1000L}s)"
-                            else "Black screen / failed to load game (${slot.memMb}MB, ${sinceLaunch / 1000L}s)"
+                        if (slot.notInGameChecks >= 4) {
+                            val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed 4x by Roblox API)"
+                            else "Not in game / Disconnected (${slot.memMb}MB, confirmed 4x by Roblox API)"
                             slot.status = "OFFLINE"
                             slot.reportedOnline = false
-                            slot.gameState = if (presence == 1) "Stuck on Home" else "Black Screen"
+                            slot.notInGameChecks = 0
+                            slot.gameState = if (presence == 1) "Stuck on Home" else "Disconnected"
                             slot.lastKickReason = reasonDesc.take(160)
                             PilotCore.log("[REJOINER] ${slot.username} $reasonDesc -> rejoining!")
                             notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                             queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = true)
                             continue
                         } else {
-                            slot.gameState = if (presence == 1) "Joining..." else "Loading..."
+                            slot.gameState = if (presence == 1) "Joining (${slot.notInGameChecks}/4)..." else "Loading (${slot.notInGameChecks}/4)..."
                         }
                     }
                     else -> {
-                        if (slot.memMb in 1..140 && slot.frozenTicks >= 18 && sinceLaunch >= startupGraceMs) {
-                            val reasonDesc = "Stuck on black/loading screen (${slot.memMb}MB, ${sinceLaunch / 1000L}s)"
+                        // Roblox API unavailable -> fall back ONLY to true hard OS deadlock (120s of 0 CPU!)
+                        if (slot.lastCpuTicks > 0L && slot.frozenTicks >= 60) {
+                            val reasonDesc = "App hard-frozen (0 CPU activity for ${slot.frozenTicks * 2}s, ${slot.memMb}MB)"
                             slot.status = "OFFLINE"
-                            slot.gameState = "Black Screen"
+                            slot.gameState = "Frozen (Hard Hang)"
                             slot.lastKickReason = reasonDesc.take(160)
                             slot.reportedOnline = false
-                            PilotCore.log("[REJOINER] ${slot.username} $reasonDesc -> rejoining!")
+                            PilotCore.log("[REJOINER] ${slot.username} hard-frozen ($reasonDesc) -> rejoining")
                             notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
-                            queueStaggeredLaunch(ctx, slot, "Stuck black screen", gen, clearCache = true)
+                            queueStaggeredLaunch(ctx, slot, "Hard freeze (${slot.frozenTicks * 2}s)", gen, clearCache = true)
                             continue
+                        } else if (slot.memMb >= 220) {
+                            slot.status = "ACTIVE"
+                            slot.gameState = "In-Game (${slot.memMb}MB)"
                         }
                     }
                 }
+            } else if (slot.lastCpuTicks > 0L && slot.frozenTicks >= 60 && slot.memMb in 1..200) {
+                val reasonDesc = "Stuck on black/loading screen (0 CPU for ${slot.frozenTicks * 2}s, ${slot.memMb}MB)"
+                slot.status = "OFFLINE"
+                slot.gameState = "Black Screen"
+                slot.lastKickReason = reasonDesc.take(160)
+                slot.reportedOnline = false
+                PilotCore.log("[REJOINER] ${slot.username} $reasonDesc -> rejoining!")
+                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
+                queueStaggeredLaunch(ctx, slot, "Stuck black screen", gen, clearCache = true)
+                continue
             }
         }
     }

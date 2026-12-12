@@ -759,10 +759,41 @@ object DeltaKeyWatcher {
 
     /**
      * Taps Delta's "Receive Key" button on an already-running clone using LIVE PIXEL VISION
-     * (`detectDeltaWelcomePanel`) first, with aspect-ratio-aware fallback for 1, 2, 3, 4+ clones!
+     * (`detectDeltaWelcomePanel`).
+     *
+     * When `requireVisualCard = true` (automatic background check):
+     *   - NEVER taps a single pixel unless BOTH Roblox API confirms `presence == 2` (IN-GAME)
+     *     AND pixel vision visually confirms Delta's dark card + bright-blue `Continue` button
+     *     (`blueScore >= 14`) on screen!
+     *   - ZERO blind fallback clicks -> ZERO misclicks while loading executor or already keyed!
      */
-    private fun tapReceiveKeyInRunningCloneSync(appCtx: Context, slot: CloneSlot, gen: Long, forceSend: Boolean = false): Boolean {
+    private fun tapReceiveKeyInRunningCloneSync(
+        appCtx: Context,
+        slot: CloneSlot,
+        gen: Long,
+        forceSend: Boolean = false,
+        requireVisualCard: Boolean = false
+    ): Boolean {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
+        if (requireVisualCard) {
+            // 1. Must be verified IN-GAME by Roblox Presence API first (never touch loading/Home screens!)
+            val presence = Rejoiner.checkRobloxPresence(slot, requireAuth = true)
+            if (presence != 2) {
+                PilotCore.log("[DELTA-KEY] Skipped auto-check on $slotLabel — Roblox API says not in-game (presence=$presence)")
+                return false
+            }
+            // 2. Non-invasive screen check: scan visible liveBox BEFORE sending any focus tap!
+            val rawBox = PilotCore.findLiveActivityWindowBounds(slot.pkg)
+            if (rawBox == null || !PilotCore.isPackageUnobstructedOnScreen(slot.pkg, rawBox)) {
+                return false
+            }
+            val preVision = detectDeltaWelcomePanel(appCtx, rawBox)
+            if (preVision == null || preVision.blueScore < 14) {
+                // No Welcome Back card + blue Continue button visible -> already keyed or still loading executor -> ZERO TAPS!
+                return false
+            }
+        }
+
         val box = ensureCloneFocusedAndUnobstructed(slot.pkg)
         if (box == null) {
             PilotCore.log("[DELTA-KEY] Skipped Receive Key on $slotLabel — window not focused/visible (avoiding misclick)")
@@ -773,22 +804,25 @@ object DeltaKeyWatcher {
         val contentH = box.height().coerceAtLeast(160)
         PilotCore.log("[DELTA-KEY] Focused $slotLabel box=[${box.left},${box.top},${box.right},${box.bottom}] (${contentW}x${contentH})")
 
+        // LIVE PIXEL VISION: find the exact Welcome Back card + Continue button -> dead-center Receive Key!
+        val vision = detectDeltaWelcomePanel(appCtx, box)
+        if (requireVisualCard && (vision == null || vision.blueScore < 14)) {
+            PilotCore.log("[DELTA-KEY] Welcome Back card not confirmed on $slotLabel -> zero taps (avoiding misclick)")
+            return false
+        }
+
         // Clear clipboard & logcat right before pressing Receive Key
         clearClipboardEverywhere(appCtx)
         detectedPortalUrl = ""
         SuShell.exec("logcat -c 2>/dev/null")
 
-        // 1. LIVE PIXEL VISION: find the exact Welcome Back card + Continue button -> dead-center Receive Key!
-        val vision = detectDeltaWelcomePanel(appCtx, box)
         val tapPoints = if (vision != null) {
             val stepY = max(8, (vision.cardRect.height() * 0.045f).roundToInt())
             val maxSafeY = (vision.cardRect.bottom - (vision.cardRect.height() * 0.16f).roundToInt()).coerceAtLeast(vision.receiveKeyY)
             listOf(
                 vision.cx to vision.receiveKeyY.coerceAtMost(maxSafeY),
                 vision.cx to (vision.receiveKeyY - stepY).coerceIn(box.top + 8, maxSafeY),
-                vision.cx to (vision.receiveKeyY + stepY).coerceIn(box.top + 8, maxSafeY),
-                (vision.cx - 18).coerceIn(box.left + 8, box.right - 8) to vision.receiveKeyY.coerceAtMost(maxSafeY),
-                (vision.cx + 18).coerceIn(box.left + 8, box.right - 8) to vision.receiveKeyY.coerceAtMost(maxSafeY)
+                vision.cx to (vision.receiveKeyY + stepY).coerceIn(box.top + 8, maxSafeY)
             ).distinct()
         } else {
             buildAspectAwareReceiveKeyPoints(box)
@@ -848,11 +882,11 @@ object DeltaKeyWatcher {
                 for (cand in candidates) {
                     if (cancelFlag.get() || fetchGen.get() != gen) break
                     if (hasPendingSentLink(appCtx)) break
-                    if (tapReceiveKeyInRunningCloneSync(appCtx, cand, gen, forceSend = false)) {
+                    if (tapReceiveKeyInRunningCloneSync(appCtx, cand, gen, forceSend = false, requireVisualCard = true)) {
                         return@Thread
                     }
                 }
-                PilotCore.log("[DELTA-KEY] No key link copied across ${candidates.size} running clone(s) yet (Delta may already be keyed or still loading)")
+                PilotCore.log("[DELTA-KEY] No Welcome Back key prompt detected on screen (Delta keyed or loading executor — zero taps sent)")
             } finally {
                 if (fetchGen.get() == gen) {
                     fetching.set(false)
