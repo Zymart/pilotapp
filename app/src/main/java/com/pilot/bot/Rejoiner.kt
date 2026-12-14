@@ -107,6 +107,7 @@ object Rejoiner {
     // Tracks revoked `.ROBLOSECURITY` cookies ONLY after a clone is CONFIRMED logged out (memory-only,
     // cleared on every Auto-Rejoiner start) so a truly signed-out clone isn't relaunched in a loop.
     private val revokedCookies = ConcurrentHashMap.newKeySet<String>()
+    private val lastLogoutAlertMs = ConcurrentHashMap<String, Long>()
 
     private fun cookieFingerprint(cookie: String): String =
         "${cookie.length}:${cookie.take(18)}:${cookie.takeLast(18)}"
@@ -1027,13 +1028,18 @@ object Rejoiner {
                 }
             }.apply { isDaemon = true; start() }
             if (wasLiveOrRunning && knownUser.isNotBlank()) {
-                val cl = PilotCore.getCloud(ctx)
-                val shortPkg = pkg.removePrefix("com.roblox.")
-                PilotCore.runOffMain {
-                    PilotCore.onAlert?.invoke(
-                        "🚪 Account Logged Out — $knownUser",
-                        "**Device:** `$cl`\n**Account:** `$knownUser` (`$shortPkg`)\n**Reason:** $reason\n**Action:** Killed clone & removed from console panel (other clones untouched)."
-                    )
+                val nowAlert = System.currentTimeMillis()
+                val prevAlert = lastLogoutAlertMs[pkg] ?: 0L
+                if ((nowAlert - prevAlert) >= 900_000L) {
+                    lastLogoutAlertMs[pkg] = nowAlert
+                    val cl = PilotCore.getCloud(ctx)
+                    val shortPkg = pkg.removePrefix("com.roblox.")
+                    PilotCore.runOffMain {
+                        PilotCore.onAlert?.invoke(
+                            "🚪 Account Logged Out — $knownUser",
+                            "**Device:** `$cl`\n**Account:** `$knownUser` (`$shortPkg`)\n**Reason:** $reason\n**Action:** Killed clone & removed from console panel (other clones untouched)."
+                        )
+                    }
                 }
             }
         }
@@ -1073,13 +1079,12 @@ object Rejoiner {
         val histUser = hp.getString(pkg, "").orEmpty()
         val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
 
-        // Require a real, NON-REVOKED `.ROBLOSECURITY` cookie (`cookie.length >= 40`) to treat a clone as logged in!
-        // Roblox's "All accounts / Sign in to another account" logout screen either deletes `.ROBLOSECURITY`
-        // OR leaves a revoked cookie + stale `appStorage.json` (`hasDiskSession`).
+        // Keep any clone ACTIVE if it has a non-revoked cookie OR a real disk session (`appStorage.json`
+        // UserName + UserId) that hasn't been confirmed logged out! Never drop an account just because
+        // Chromium's SQLite `Cookies` file was locked, encrypted, or temporarily unreadable on startup.
         val hasCookie = cookie.length >= 40
         val hadOnlyRevokedCookies = !hasCookie && rawCandidates.isNotEmpty()
-        val looksLiveInGameNow = !hadOnlyRevokedCookies && slot.memMb >= 950 && (slot.lastLaunchMs > 0L)
-        if (hasCookie || (hasDiskSession && looksLiveInGameNow)) {
+        if (hasCookie || (hasDiskSession && !hadOnlyRevokedCookies)) {
             // fastCheck = true is 100% LOCAL & INSTANT (<30ms) — NEVER blocks startup/launches on HTTP!
             // Online cookie validation only runs on full scans (fastCheck = false) and is cached for 5 minutes.
             val cachedOk = hasCookie && cached != null && cached.first == cookie && (now - cached.third) < 300_000L
@@ -1121,23 +1126,27 @@ object Rejoiner {
             if (explicitRevoked) {
                 cookieCheckCache.remove(pkg)
                 // WebView cookie files go STALE when Roblox rotates its session natively, so a 401 alone is
-                // NOT proof of logout! Require ALL of these before ever killing a clone as "logged out":
-                //   1) REAL live RSS < 600MB (Home/game is 600MB-2GB; never trust stale slot.memMb == 0 after restart)
-                //   2) No recent Lua bridge ping
-                //   3) Roblox Presence for this userId is NOT in-game (2)
-                //   4) 3 consecutive strikes spaced >= 40s apart (~2 minutes of confirmation)
+                // NEVER proof of logout — especially on startup before the clone even runs!
+                // ONLY count a logout strike when ALL of these hold at once:
+                //   1) Clone is ACTUALLY running AND has been up >= 45s after launch (never kill stopped/booting clones!)
+                //   2) REAL live RSS is small (1..549MB — stuck on Login/"All accounts" screen, NOT in-game!)
+                //   3) No recent Lua bridge ping (< 180s)
+                //   4) Roblox Presence for this userId is NOT in-game (2)
+                //   5) Confirmed 3 consecutive times spaced >= 45s apart (~2.25 minutes)
                 if (resolvedUser.isNotEmpty() && slot.username.isBlank()) slot.username = resolvedUser
                 if (diskUid > 0L && slot.userId <= 0L) slot.userId = diskUid
                 val liveRss = readLiveRssMb(pkg)
                 if (liveRss > 0) slot.memMb = liveRss
                 val hasLivePing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < 180_000L
-                val isInGamePresence = !hasLivePing && liveRss < 600 && slot.username.isNotBlank() &&
+                val runningLongEnough = liveRss > 0 && slot.lastLaunchMs > 0L && (now - slot.lastLaunchMs) >= 45_000L
+                val stuckOnLoginScreenRam = runningLongEnough && liveRss < 550
+                val isInGamePresence = !hasLivePing && stuckOnLoginScreenRam && slot.username.isNotBlank() &&
                     checkRobloxPresence(slot, requireAuth = false) == 2
-                if (hasLivePing || liveRss >= 600 || isInGamePresence) {
+                if (hasLivePing || !stuckOnLoginScreenRam || isInGamePresence) {
                     slot.logoutStrikes = 0
                     slot.lastLogoutStrikeMs = 0L
                 } else {
-                    if (slot.lastLogoutStrikeMs == 0L || (now - slot.lastLogoutStrikeMs) >= 40_000L) {
+                    if (slot.lastLogoutStrikeMs == 0L || (now - slot.lastLogoutStrikeMs) >= 45_000L) {
                         slot.logoutStrikes++
                         slot.lastLogoutStrikeMs = now
                     }
@@ -1147,7 +1156,7 @@ object Rejoiner {
                         candidates.forEach { markCookieRevoked(ctx, it) }
                         SessionVault.deleteVault(ctx, pkg)
                         val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
-                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (confirmed 3x: cookie revoked, ${liveRss}MB, not in-game)")
+                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (confirmed 3x: cookie revoked, ${liveRss}MB on login screen)")
                         return false
                     }
                     pendingRevokeStrike = true
@@ -1176,6 +1185,21 @@ object Rejoiner {
             }
         } else {
             cookieCheckCache.remove(pkg)
+        }
+
+        // If the clone is actively running in-game (>= 550MB) with a known username, NEVER drop it
+        // just because SQLite/appStorage was momentarily locked during a read!
+        val fallbackKnown = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
+        if (!hadOnlyRevokedCookies && fallbackKnown.isNotBlank()) {
+            val liveRss = readLiveRssMb(pkg)
+            if (liveRss >= 550) {
+                slot.memMb = liveRss
+                slot.username = fallbackKnown
+                if (diskUid > 0L) slot.userId = diskUid
+                if (!slot.paused) slot.status = "ACTIVE"
+                slot.logoutStrikes = 0
+                return true
+            }
         }
 
         // Only attempt Vault restore when Auto-Rejoiner is running and no cookie exists on disk
@@ -1580,7 +1604,7 @@ object Rejoiner {
 
     private fun notifyDisconnectAlert(ctx: Context, slot: CloneSlot, reasonText: String, actionTaken: String) {
         val now = System.currentTimeMillis()
-        if ((now - slot.lastDisconnectAlertMs) < 20_000L) return
+        if ((now - slot.lastDisconnectAlertMs) < 180_000L) return
         slot.lastDisconnectAlertMs = now
         val user = slot.username.ifBlank { slot.pkg.removePrefix("com.roblox.") }
         val shortPkg = slot.pkg.removePrefix("com.roblox.")
