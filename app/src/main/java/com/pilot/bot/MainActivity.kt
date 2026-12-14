@@ -1770,6 +1770,11 @@ class MainActivity : Activity() {
         PilotCore.setShouldAutoStart(this, wantAutoBot)
 
         val prev = Rejoiner.loadConfig(this)
+        if (prev.enabled && !wantRj) {
+            PilotCore.setExplicitlyStopped(this, true)
+            PilotCore.setRejoinArmedOnDisk(false)
+            Rejoiner.stop()
+        }
         Rejoiner.saveConfig(
             this,
             prev.copy(

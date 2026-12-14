@@ -456,7 +456,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v2.0.7"
+    const val APP_VERSION = "v2.0.8"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -2220,6 +2220,10 @@ class PilotService : Service() {
                 Thread {
                     runCatching {
                         ensureTransportConnected(forceReconnect = false)
+                        if (PilotCore.isExplicitlyStopped(this)) {
+                            PilotCore.log("[CORE] Ignored delayed START_REJOIN — user explicitly stopped Auto-Rejoiner")
+                            return@runCatching
+                        }
                         val cur = Rejoiner.loadConfig(this)
                         if (!cur.enabled) Rejoiner.saveConfig(this, cur.copy(enabled = true))
                         if (!Rejoiner.isRunning()) Rejoiner.start(this)
@@ -2281,7 +2285,8 @@ class PilotService : Service() {
         Thread {
             runCatching {
                 val cfg = Rejoiner.loadConfig(this)
-                val shouldStartRejoin = cfg.enabled || PilotCore.isRejoinArmedOnDisk()
+                val shouldStartRejoin = !PilotCore.isExplicitlyStopped(this) &&
+                    (cfg.enabled || PilotCore.isRejoinArmedOnDisk())
                 if (shouldStartRejoin) {
                     if (!cfg.enabled) Rejoiner.saveConfig(this, cfg.copy(enabled = true))
                     Rejoiner.start(this)

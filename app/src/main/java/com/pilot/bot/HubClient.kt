@@ -627,7 +627,7 @@ class HubClient(private val ctx: Context) {
 
                     if (match != null) {
                         val slot = Rejoiner.slots.getOrPut(match.pkg) { CloneSlot(match.pkg, username = match.user, status = "ACTIVE") }
-                        Rejoiner.queueStaggeredLaunch(ctx, slot, "Slash /rejoin")
+                        Rejoiner.queueStaggeredLaunch(ctx, slot, "Slash /rejoin", allowWhenStopped = true)
                         reply(reqId, true, "🔁 Rejoining ${match.user} ($cl)", "Restarting `${match.pkg}`...", 0x38BDF8)
                     } else {
                         reply(reqId, false, "⚠️ Account Not Found", "No account matching `$target` on **$cl**.", 0xF59E0B)
@@ -1083,6 +1083,8 @@ class HubClient(private val ctx: Context) {
                 )
                 Rejoiner.saveConfig(ctx, updated)
                 if (args.has("enabled")) {
+                    PilotCore.setExplicitlyStopped(ctx, !nextEnabled)
+                    PilotCore.setRejoinArmedOnDisk(nextEnabled)
                     if (nextEnabled) {
                         if (!Rejoiner.isRunning()) Rejoiner.start(ctx)
                     } else {
@@ -1091,6 +1093,7 @@ class HubClient(private val ctx: Context) {
                     }
                 }
                 if (args.optBoolean("rejoin_now", false)) {
+                    PilotCore.setExplicitlyStopped(ctx, false)
                     PilotCore.setRejoinArmedOnDisk(true)
                     if (!updated.enabled) Rejoiner.saveConfig(ctx, updated.copy(enabled = true))
                     if (!Rejoiner.isRunning()) Rejoiner.start(ctx)

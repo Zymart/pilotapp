@@ -1851,13 +1851,14 @@ object Rejoiner {
                 }
                 notifyDisconnectAlert(ctx, slot, detailedReason, actionLabel)
                 if (isDataOrModKick) {
+                    val kickGen = sessionGeneration.get()
                     // Brief 6s delay so Roblox DataStore session lock releases cleanly before rejoining
                     slot.launchPending = true
                     slot.launchPendingSinceMs = System.currentTimeMillis()
                     Thread {
                         runCatching { Thread.sleep(6_000L) }
-                        if (!pausedGlobal.get() && running.get() && !DeltaKeyWatcher.isFetching()) {
-                            queueStaggeredLaunch(ctx, slot, "Kick/DataLoad ($cleanCode)", clearCache = true)
+                        if (!pausedGlobal.get() && running.get() && !forceStopped.get() && isBotActive(kickGen) && !DeltaKeyWatcher.isFetching()) {
+                            queueStaggeredLaunch(ctx, slot, "Kick/DataLoad ($cleanCode)", kickGen, clearCache = true)
                         } else {
                             slot.launchPending = false
                         }
@@ -2499,7 +2500,7 @@ object Rejoiner {
                             // ONE gentle warm nudge ONLY for genuinely low-RAM Home screens (< 850MB),
                             // then give a full 60s grace before checking again!
                             val deepLink = buildLaunchUri(cfg, slot)
-                            if (deepLink.isNotBlank()) {
+                            if (deepLink.isNotBlank() && running.get() && !forceStopped.get() && isBotActive(gen)) {
                                 PilotCore.log("[REJOINER] ${slot.username} on Home (${slot.memMb}MB, 3/6) -> sending 1 warm direct-join nudge (no kill!)")
                                 SuShell.exec(buildDirectLaunchShell(slot.pkg, deepLink))
                                 slot.lastPresenceCheckMs = now + 25_000L
@@ -2565,7 +2566,7 @@ object Rejoiner {
         val cfg = loadConfig(ctx)
         val alivePkgs = listRunningRobloxPackages()
         for (slot in launched) {
-            if (forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return
+            if (!running.get() || forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return
             ensureCloneTaskFullscreen(slot.pkg)
             if (slot.pkg !in alivePkgs) {
                 PilotCore.log("[REJOINER] ${slot.pkg.removePrefix("com.roblox.")} didn't start -> retrying once!")
@@ -2582,10 +2583,10 @@ object Rejoiner {
         if (!sleepWhileLaunchActive(16_000L, expectedLaunchGen)) return
         val aliveWarm = listRunningRobloxPackages()
         for (slot in launched) {
-            if (forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return
+            if (!running.get() || forceStopped.get() || launchGeneration.get() != expectedLaunchGen) return
             if (slot.pkg !in aliveWarm) continue
             if (slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L) continue
-            val presence = checkRobloxPresence(slot, requireAuth = true)
+            val presence = checkRobloxPresence(slot, requireAuth = false)
             if (presence == 1) {
                 val deepLink = buildLaunchUri(cfg, slot)
                 if (deepLink.isNotBlank()) {
@@ -2606,14 +2607,15 @@ object Rejoiner {
         alreadyKilled: Boolean = false,
         clearCache: Boolean = false,
         skipAccountVerify: Boolean = false,
-        isBatchItem: Boolean = false
+        isBatchItem: Boolean = false,
+        allowWhenStopped: Boolean = false
     ) {
-        if (isPaused()) {
+        if ((!allowWhenStopped && (!running.get() || forceStopped.get())) || isPaused()) {
             slot.launchPending = false
             slot.launchPendingSinceMs = 0L
             return
         }
-        forceStopped.set(false)
+        if (allowWhenStopped) forceStopped.set(false)
         slot.launchPending = true
         slot.launchPendingSinceMs = System.currentTimeMillis()
         slot.reportedOnline = false
@@ -2621,9 +2623,12 @@ object Rejoiner {
             launchTaskStartedMs = System.currentTimeMillis()
             var launchedOk = false
             try {
-                if (forceStopped.get() || isPaused() || launchGeneration.get() != expectedLaunchGen) return@execute
+                if ((!allowWhenStopped && (!running.get() || forceStopped.get())) ||
+                    isPaused() ||
+                    launchGeneration.get() != expectedLaunchGen
+                ) return@execute
                 slot.launchPendingSinceMs = System.currentTimeMillis()
-                if (running.get() && expectedGen != sessionGeneration.get()) return@execute
+                if (!allowWhenStopped && expectedGen != sessionGeneration.get()) return@execute
                 if (slot.paused ||
                     slot.status == "LOGGED_OUT" ||
                     slot.status == "REVOKED" ||
@@ -2665,6 +2670,9 @@ object Rejoiner {
                     syncAppClonerBounds(slot.pkg, targetRect)
                 }
 
+                if (!allowWhenStopped && (!running.get() || forceStopped.get() || isPaused() || expectedGen != sessionGeneration.get())) {
+                    return@execute
+                }
                 val deepLink = buildLaunchUri(cfg, slot)
                 SuShell.exec(
                     buildDirectLaunchShell(slot.pkg, deepLink) +
@@ -2758,8 +2766,8 @@ object Rejoiner {
             return
         }
 
+        if (!running.get() || forceStopped.get()) return
         DeltaKeyWatcher.cancel()
-        forceStopped.set(false)
         launchingNow.set(true)
         var queuedBatchReset = false
         try {
@@ -2870,8 +2878,8 @@ object Rejoiner {
     }
 
     fun killAllAndStaggeredRejoin(ctx: Context, reason: String = "Manual rejoin", alreadyDeployedLua: Boolean = false) {
+        if (!running.get() || forceStopped.get()) return
         DeltaKeyWatcher.cancel()
-        forceStopped.set(false)
         launchingNow.set(true)
         var queuedBatchReset = false
         try {

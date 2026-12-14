@@ -11,8 +11,8 @@ android {
         applicationId "com.pilot.bot"
         minSdk 24
         targetSdk 34
-        versionCode 58
-        versionName "2.0.7"
+        versionCode 59
+        versionName "2.0.8"
     }
 
     signingConfigs {
