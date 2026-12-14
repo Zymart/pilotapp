@@ -108,9 +108,54 @@ object Rejoiner {
     // cleared on every Auto-Rejoiner start) so a truly signed-out clone isn't relaunched in a loop.
     private val revokedCookies = ConcurrentHashMap.newKeySet<String>()
     private val lastLogoutAlertMs = ConcurrentHashMap<String, Long>()
+    // Persisted lock for clones CONFIRMED logged out (pkg -> "diskUser|diskUid|cookieFp") so they are
+    // NEVER re-opened or included in Auto-Rejoiner until a genuine new valid login happens!
+    private val confirmedLoggedOutLocks = ConcurrentHashMap<String, String>()
+    @Volatile private var loggedOutLocksLoaded = false
 
     private fun cookieFingerprint(cookie: String): String =
-        "${cookie.length}:${cookie.take(18)}:${cookie.takeLast(18)}"
+        if (cookie.length < 20) "" else "${cookie.length}:${cookie.take(18)}:${cookie.takeLast(18)}"
+
+    private fun buildLogoutLockFp(diskUser: String, diskUid: Long, cookie: String): String =
+        "${diskUser.lowercase()}|$diskUid|${cookieFingerprint(cookie)}"
+
+    private fun ensureLoggedOutLocksLoaded(ctx: Context) {
+        if (loggedOutLocksLoaded) return
+        loggedOutLocksLoaded = true
+        val raw = PilotCore.prefs(ctx).getString("confirmed_logged_out_locks", "").orEmpty()
+        if (raw.isBlank()) return
+        runCatching {
+            val obj = JSONObject(raw)
+            obj.keys().forEach { k ->
+                val v = obj.optString(k)
+                if (k.isNotBlank() && v.isNotBlank()) confirmedLoggedOutLocks[k] = v
+            }
+        }
+    }
+
+    private fun saveLoggedOutLocks(ctx: Context) {
+        val obj = JSONObject()
+        confirmedLoggedOutLocks.forEach { (k, v) -> obj.put(k, v) }
+        PilotCore.prefs(ctx).edit().putString("confirmed_logged_out_locks", obj.toString()).apply()
+    }
+
+    private fun markLoggedOutLock(ctx: Context, pkg: String, diskUser: String, diskUid: Long, cookie: String) {
+        ensureLoggedOutLocksLoaded(ctx)
+        confirmedLoggedOutLocks[pkg] = buildLogoutLockFp(diskUser, diskUid, cookie)
+        saveLoggedOutLocks(ctx)
+    }
+
+    fun clearLoggedOutLock(ctx: Context, pkg: String) {
+        ensureLoggedOutLocksLoaded(ctx)
+        if (confirmedLoggedOutLocks.remove(pkg) != null) {
+            saveLoggedOutLocks(ctx)
+        }
+    }
+
+    fun isSlotLockedLoggedOut(ctx: Context, pkg: String): Boolean {
+        ensureLoggedOutLocksLoaded(ctx)
+        return confirmedLoggedOutLocks.containsKey(pkg)
+    }
 
     private fun markCookieRevoked(@Suppress("UNUSED_PARAMETER") ctx: Context, cookie: String) {
         if (cookie.length < 20) return
@@ -845,7 +890,13 @@ object Rejoiner {
         val runningPkgs = listRunningRobloxPackages()
 
         val activeClones = discoverClones()
-            .filter { !it.paused && (hasLoggedInAccount(ctx, it.pkg, fastCheck = true) || it.pkg in runningPkgs) }
+            .filter {
+                !it.paused &&
+                    it.status != "LOGGED_OUT" &&
+                    it.status != "REVOKED" &&
+                    !isSlotLockedLoggedOut(ctx, it.pkg) &&
+                    (hasLoggedInAccount(ctx, it.pkg, fastCheck = true) || it.pkg in runningPkgs)
+            }
             .sortedBy { it.pkg }
         if (activeClones.isEmpty()) return 0
 
@@ -1063,21 +1114,62 @@ object Rejoiner {
 
         // If the Lua bridge JUST pinged from inside this live game, the account is 100% logged in!
         if (slot.username.isNotBlank() && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 90_000L) {
+            clearLoggedOutLock(ctx, pkg)
             slot.logoutStrikes = 0
             if (!slot.paused) slot.status = "ACTIVE"
             return true
         }
 
+        ensureLoggedOutLocksLoaded(ctx)
         val rawCandidates = SessionVault.extractCookieCandidates(pkg)
+        val (diskUser, diskUid) = readDiskAccount(pkg)
+        val histUser = hp.getString(pkg, "").orEmpty()
+        val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
+
+        // If this clone was CONFIRMED logged out earlier, NEVER re-open or include it in rejoining
+        // just from stale `appStorage.json` or an old revoked cookie! Only unlock once a genuinely
+        // NEW valid login cookie passes Roblox auth (or a live Lua ping arrives).
+        val lockedFp = confirmedLoggedOutLocks[pkg]
+        if (lockedFp != null) {
+            val curFp = buildLogoutLockFp(diskUser, diskUid, rawCandidates.firstOrNull().orEmpty())
+            val sameStaleSession = (curFp == lockedFp) ||
+                (rawCandidates.isEmpty() && diskUser.equals(lockedFp.substringBefore('|'), ignoreCase = true))
+            if (fastCheck || sameStaleSession) {
+                if (slot.status != "LOGGED_OUT") {
+                    slot.status = "LOGGED_OUT"
+                    slot.gameState = "Logged Out"
+                    if (slot.username.isBlank()) slot.username = diskUser.ifEmpty { histUser }
+                }
+                return false
+            }
+            // Different cookie or different user appeared — verify a REAL valid cookie before unlocking!
+            var unlockedUser: String? = null
+            var unlockedCookie = ""
+            for (cand in rawCandidates) {
+                val out = SessionVault.validateCookieDetailed(cand)
+                if (out.status == SessionVault.CookieStatus.VALID && out.username.isNotEmpty()) {
+                    unlockedUser = out.username
+                    unlockedCookie = cand
+                    break
+                }
+            }
+            if (unlockedUser == null) {
+                // Still not validly logged in -> keep locked & excluded from Auto-Rejoiner!
+                markLoggedOutLock(ctx, pkg, diskUser, diskUid, rawCandidates.firstOrNull().orEmpty())
+                slot.status = "LOGGED_OUT"
+                slot.gameState = "Logged Out"
+                return false
+            }
+            clearLoggedOutLock(ctx, pkg)
+            cookieCheckCache[pkg] = Triple(unlockedCookie, unlockedUser, now)
+            PilotCore.log("[REJOINER] Detected NEW valid login for $unlockedUser (${pkg.removePrefix("com.roblox.")}) -> unlocking slot!")
+        }
+
         // IMMEDIATELY exclude any cookie already confirmed REVOKED by Roblox!
-        // This guarantees `fastCheck=true` (and startup!) NEVER resurrects a logged-out clone!
         val candidates = rawCandidates.filter { !isCookieRevoked(ctx, it) }
         val cached = cookieCheckCache[pkg]?.takeIf { !isCookieRevoked(ctx, it.first) }
         var cookie = candidates.firstOrNull { cached != null && it == cached.first }
             ?: candidates.firstOrNull().orEmpty()
-        val (diskUser, diskUid) = readDiskAccount(pkg)
-        val histUser = hp.getString(pkg, "").orEmpty()
-        val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
 
         // Keep any clone ACTIVE if it has a non-revoked cookie OR a real disk session (`appStorage.json`
         // UserName + UserId) that hasn't been confirmed logged out! Never drop an account just because
@@ -1123,10 +1215,13 @@ object Rejoiner {
                 ?: diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
 
             var pendingRevokeStrike = false
-            if (explicitRevoked) {
+            // Also detect a clone whose `.ROBLOSECURITY` cookie was deleted on logout while stale
+            // `appStorage.json` (`hasDiskSession`) remained — ONLY when actively running >= 45s at < 550MB!
+            val suspectNoCookieLogout = !fastCheck && !hasCookie && hasDiskSession
+            if (explicitRevoked || suspectNoCookieLogout) {
                 cookieCheckCache.remove(pkg)
-                // WebView cookie files go STALE when Roblox rotates its session natively, so a 401 alone is
-                // NEVER proof of logout — especially on startup before the clone even runs!
+                // WebView cookie files go STALE when Roblox rotates its session natively, so a 401/missing cookie
+                // is NEVER proof of logout on startup before the clone runs!
                 // ONLY count a logout strike when ALL of these hold at once:
                 //   1) Clone is ACTUALLY running AND has been up >= 45s after launch (never kill stopped/booting clones!)
                 //   2) REAL live RSS is small (1..549MB — stuck on Login/"All accounts" screen, NOT in-game!)
@@ -1154,9 +1249,11 @@ object Rejoiner {
                         slot.logoutStrikes = 0
                         slot.lastLogoutStrikeMs = 0L
                         candidates.forEach { markCookieRevoked(ctx, it) }
+                        markLoggedOutLock(ctx, pkg, diskUser, diskUid, rawCandidates.firstOrNull().orEmpty())
                         SessionVault.deleteVault(ctx, pkg)
                         val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
-                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (confirmed 3x: cookie revoked, ${liveRss}MB on login screen)")
+                        val why = if (explicitRevoked) "cookie revoked" else "no session cookie"
+                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (confirmed 3x: $why, ${liveRss}MB on login screen)")
                         return false
                     }
                     pendingRevokeStrike = true
@@ -1307,6 +1404,7 @@ object Rejoiner {
             ?: slots.values.filter { !it.paused && it.memMb >= 220 && (it.lastPingMs < it.lastLaunchMs || (now - it.lastPingMs) > 60_000L) }
                 .minByOrNull { it.pkg }
         if (matched != null) {
+            clearLoggedOutLock(ctx, matched.pkg)
             val prevPlace = matched.placeId
             matched.username = user
             if (uid > 0L) matched.userId = uid
@@ -1966,7 +2064,10 @@ object Rejoiner {
             }
 
             if (slot.username.isBlank() || slot.status == "EMPTY" || slot.status == "LOGGED_OUT" || slot.status == "REVOKED") {
-                if (tickCount % 6 == 0 && hasLoggedInAccount(ctx, slot.pkg, fastCheck = false)) {
+                // Logged-out slots stay completely excluded from rejoining (zero spam opening/killing!)
+                // Only re-check every ~60s for a brand-new VALID login cookie via confirmedLoggedOutLocks.
+                val checkMod = if (slot.status == "LOGGED_OUT" || slot.status == "REVOKED") 15 else 6
+                if (tickCount > 0 && tickCount % checkMod == 0 && hasLoggedInAccount(ctx, slot.pkg, fastCheck = false)) {
                     PilotCore.log("[REJOINER] Detected active session for ${slot.username} (${slot.pkg.removePrefix("com.roblox.")}) -> launching")
                     queueStaggeredLaunch(ctx, slot, "Session detected", gen)
                 } else if (slot.username.isBlank() || slot.status != "ACTIVE") {
@@ -2071,6 +2172,34 @@ object Rejoiner {
                 slot.noWindowTicks = 0
             }
 
+            // While waiting for staff to submit a Delta Key Link, keep clones alive & un-minimized — NEVER spam rejoins!
+            if (DeltaKeyWatcher.hasPendingSentLink(ctx) && slot.lastPingMs == 0L) {
+                slot.gameState = "Waiting for Key"
+                if (tickCount % 6 == 0 && PilotCore.findLiveActivityWindowBounds(slot.pkg) == null) {
+                    PilotCore.restoreMinimizedCloneIfNeeded(slot.pkg)
+                }
+                continue
+            }
+
+            // Fast auto Delta Key detection when NO clone on this phone is keyed yet!
+            // Runs as soon as a clone is in-game (>= 850MB, >= 65s since launch) instead of waiting 3-6 minutes.
+            val anyLaunchInFlightEarly = launchingNow.get() || list.any { it.launchPending }
+            if (!anyCloneActivelyKeyed &&
+                !DeltaKeyWatcher.isKeyTimerActive(ctx) &&
+                cfg.autoGetDeltaKey &&
+                sinceLaunch >= 65_000L &&
+                slot.lastPingMs == 0L &&
+                slot.memMb >= 850 &&
+                !anyLaunchInFlightEarly &&
+                !DeltaKeyWatcher.isFetching() &&
+                !DeltaKeyWatcher.hasPendingSentLink(ctx) &&
+                (now - lastAutoDeltaCheckMs) >= 60_000L
+            ) {
+                lastAutoDeltaCheckMs = now
+                DeltaKeyWatcher.tryAutoCaptureOnRunningClone(ctx, slot)
+                return
+            }
+
             // Visual Disconnected-modal OR per-PID/log-file disconnect check:
             // Skip logcat/log-file polling for clones actively pinging within 30s (Lua bridge catches kicks in <2s!).
             val visualDcHit = slot.pkg in visualDcPkgs
@@ -2117,15 +2246,6 @@ object Rejoiner {
                 if (!hasLoggedInAccount(ctx, slot.pkg, fastCheck = false)) {
                     continue
                 }
-            }
-
-            // While waiting for staff to submit a Delta Key Link, keep clones alive & un-minimized — NEVER spam rejoins!
-            if (DeltaKeyWatcher.hasPendingSentLink(ctx) && slot.lastPingMs == 0L) {
-                slot.gameState = "Waiting for Key"
-                if (tickCount % 6 == 0 && PilotCore.findLiveActivityWindowBounds(slot.pkg) == null) {
-                    PilotCore.restoreMinimizedCloneIfNeeded(slot.pkg)
-                }
-                continue
             }
 
             if (now < slot.teleportGraceUntilMs) continue
@@ -2206,7 +2326,7 @@ object Rejoiner {
             //   - presence == 0 or 1 AND RAM stalled < 850MB -> 1 gentle warm nudge at 3/6 (+60s wait), rejoin at 6/6!
             if ((now - slot.lastPresenceCheckMs) > 35_000L) {
                 slot.lastPresenceCheckMs = now
-                val presence = checkRobloxPresence(slot, requireAuth = true)
+                val presence = checkRobloxPresence(slot, requireAuth = false)
                 val prevMem = slot.lastPresenceMemMb
                 slot.lastPresenceMemMb = slot.memMb
                 val ramActivelyGrowing = prevMem > 0 && slot.memMb >= prevMem + 50
@@ -2392,7 +2512,12 @@ object Rejoiner {
                 if (forceStopped.get() || isPaused() || launchGeneration.get() != expectedLaunchGen) return@execute
                 slot.launchPendingSinceMs = System.currentTimeMillis()
                 if (running.get() && expectedGen != sessionGeneration.get()) return@execute
-                if (slot.paused || (!skipAccountVerify && !hasLoggedInAccount(ctx, slot.pkg, fastCheck = true))) {
+                if (slot.paused ||
+                    slot.status == "LOGGED_OUT" ||
+                    slot.status == "REVOKED" ||
+                    isSlotLockedLoggedOut(ctx, slot.pkg) ||
+                    (!skipAccountVerify && !hasLoggedInAccount(ctx, slot.pkg, fastCheck = true))
+                ) {
                     PilotCore.log("[REJOINER] Skipped ${slot.username.ifBlank { slot.pkg }} (${slot.gameState})")
                     return@execute
                 }
@@ -2537,6 +2662,10 @@ object Rejoiner {
             val eligible = mutableListOf<CloneSlot>()
             for (s in allClones) {
                 if (s.paused) continue
+                if (s.status == "LOGGED_OUT" || s.status == "REVOKED" || isSlotLockedLoggedOut(ctx, s.pkg)) {
+                    PilotCore.log("[REJOINER] Skipping ${s.username.ifBlank { s.pkg }} (Logged Out — excluded from rejoin)")
+                    continue
+                }
                 if (hasLoggedInAccount(ctx, s.pkg, fastCheck = true) || s.pkg in visibleRunningPkgs) {
                     eligible.add(s)
                 }

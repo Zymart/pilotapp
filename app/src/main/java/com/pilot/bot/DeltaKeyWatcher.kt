@@ -1021,9 +1021,9 @@ object DeltaKeyWatcher {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
         var preVision: DeltaPanelCoords? = null
         if (requireVisualCard) {
-            // 1. Verify clone is in-game (Roblox Presence API == 2, OR high-RAM >= 950MB even if WebView cookie is stale!)
+            // 1. Verify clone is in-game (Roblox Presence API == 2, OR high-RAM >= 850MB even if WebView cookie is stale!)
             val presence = Rejoiner.checkRobloxPresence(slot, requireAuth = false)
-            val inGameOk = (presence == 2) || (slot.memMb >= 950)
+            val inGameOk = (presence == 2) || (slot.memMb >= 850)
             if (!inGameOk) {
                 return false
             }
