@@ -53,6 +53,7 @@ object DeltaKeyWatcher {
     @Volatile private var lastSentUrl: String = ""
     @Volatile private var lastSentTs: Long = 0L
     @Volatile private var lastHandledClipUrl: String = ""
+    @Volatile private var lastHandledClipAtMs: Long = 0L
     @Volatile private var lastPassiveCheckMs: Long = 0L
     @Volatile private var lastClipboardDumpSig: String = ""
     @Volatile private var lastPassivePeekMs: Long = 0L
@@ -73,12 +74,12 @@ object DeltaKeyWatcher {
 
     private val DELTA_PORTAL_HOSTS = listOf(
         "platorelay.com", "platorelay.net", "platorelay.app",
-        "platoboost.com", "platoboost.app", "platoboost.net",
-        "deltaexploits.gg", "deltaexploits.net", "delta-executor.com",
+        "platoboost.com", "platoboost.app", "platoboost.net", "plato.gg",
+        "deltaexploits.gg", "deltaexploits.net", "delta-executor.com", "delta.gg",
         "lootlabs.gg", "loot-link.com", "loot-links.com",
         "lootdest.org", "lootdest.com", "linkvertise.com", "link-target.net",
         "link-to.net", "direct-link.net", "work.ink", "bstlar.com",
-        "keyrblx.com", "pandadevelopment.net"
+        "keyrblx.com", "pandadevelopment.net", "rekonise.com", "linkunlocker.com"
     )
 
     fun isFetching(): Boolean = fetching.get()
@@ -145,8 +146,9 @@ object DeltaKeyWatcher {
                     }.getOrDefault("")
                     if (isDeltaPortalUrl(clip)) {
                         detectedPortalUrl = clip
-                        // Always catch a brand-new manual Receive Key tap by user/staff!
-                        if (!fetching.get() && clip != lastHandledClipUrl) {
+                        // Always catch a manual Receive Key tap by user/staff (even if HWID URL matches an older day!)
+                        if (!fetching.get() && !isRecentlyHandledClip(clip)) {
+                            clearKeyTimer(appCtx)
                             markClipHandled(appCtx, clip)
                             notifyDeltaLinkOnce(appCtx, clip, "Manual Receive Key (Clipboard)", forceSend = true)
                         }
@@ -158,10 +160,17 @@ object DeltaKeyWatcher {
         }
     }
 
+    private fun isRecentlyHandledClip(url: String): Boolean {
+        val clean = url.trim()
+        if (clean.isEmpty()) return true
+        return clean == lastHandledClipUrl && (System.currentTimeMillis() - lastHandledClipAtMs) < 90_000L
+    }
+
     private fun markClipHandled(ctx: Context, url: String) {
         val clean = url.trim()
         if (clean.isEmpty()) return
         lastHandledClipUrl = clean
+        lastHandledClipAtMs = System.currentTimeMillis()
         PilotCore.prefs(ctx).edit().putString("delta_last_handled_clip", clean).apply()
     }
 
@@ -296,6 +305,7 @@ object DeltaKeyWatcher {
     fun clearPendingSentLink(ctx: Context) {
         lastSentUrl = ""
         lastSentTs = 0L
+        lastHandledClipAtMs = 0L
         PilotCore.prefs(ctx).edit()
             .putBoolean("delta_link_pending", false)
             .putLong("delta_link_sent_ts", 0L)
@@ -514,30 +524,25 @@ object DeltaKeyWatcher {
     fun checkPassiveDeltaLink(ctx: Context) {
         if (fetching.get()) return
         val now = System.currentTimeMillis()
-        // If any clone is actively pinging the Lua bridge OR the 23h Delta key timer is still active,
-        // Delta is ALREADY keyed — skip heavy background dumpsys/logcat polling!
-        if (Rejoiner.lastAnyBridgePingMs > 0L && (now - Rejoiner.lastAnyBridgePingMs) < 120_000L) return
-        if (isKeyTimerActive(ctx)) return
-        if ((now - lastPassiveCheckMs) < 6_000L) return
+        // NEVER skip on isKeyTimerActive / lastAnyBridgePingMs — if user or staff manually taps
+        // Receive Key at ANY time (even when a stale timer was set), we MUST capture & send the link!
+        if ((now - lastPassiveCheckMs) < 5_000L) return
         lastPassiveCheckMs = now
         val appCtx = ctx.applicationContext
 
-        if (lastHandledClipUrl.isEmpty()) {
-            lastHandledClipUrl = PilotCore.prefs(appCtx).getString("delta_last_handled_clip", "").orEmpty()
-        }
-
         // 1. Direct root clipboard read (zero UI, catches immediately if ROM allows)
         val clip = readClipboardViaRoot().trim()
-        if (isDeltaPortalUrl(clip) && clip != lastHandledClipUrl) {
+        if (isDeltaPortalUrl(clip) && !isRecentlyHandledClip(clip)) {
             detectedPortalUrl = clip
+            clearKeyTimer(appCtx)
             markClipHandled(appCtx, clip)
             notifyDeltaLinkOnce(appCtx, clip, "Manual Receive Key", forceSend = true)
             return
         }
 
-        // 2. Check `dumpsys clipboard` metadata change + `logcat` for Delta/browser trigger
+        // 2. Check `dumpsys clipboard` metadata change + `logcat` (last 150 lines) + foreground browser
         // (On Android 10, `dumpsys clipboard` shows when a clone wrote to clipboard without revealing text,
-        // and `logcat` shows redacted `https://platorelay.com/...` or Chrome launch!)
+        // `logcat` shows Delta/Chrome portal intents, and Chrome popping in front is a 100% Receive Key signal!)
         val clipSig = SuShell.exec(
             "dumpsys clipboard 2>/dev/null | grep -iE 'primary|ClipData|ClipDescription|com\\.roblox|mPrimaryClip|label=|http' | head -n 14"
         ).trim()
@@ -546,33 +551,43 @@ object DeltaKeyWatcher {
         if (clipSig.isNotEmpty()) lastClipboardDumpSig = clipSig
 
         val logRecent = SuShell.exec(
-            "logcat -d -t 30 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
-                "grep -iE 'platorelay|platoboost|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar|keyrblx' | tail -n 3"
+            "logcat -d -t 150 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
+                "grep -iE 'platorelay|platoboost|plato\\.gg|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar|keyrblx|rekonise|linkunlocker' | tail -n 3"
         ).trim()
 
         // Full unredacted URL directly in logcat?
-        val fullLogUrl = Regex("""https?://[^ }"'\s]+(platorelay|platoboost|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\.ink|bstlar|keyrblx)[^ }"'\s]*""")
+        val fullLogUrl = Regex("""https?://[^ }"'\s]+(platorelay|platoboost|plato\.gg|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\.ink|bstlar|keyrblx|rekonise|linkunlocker)[^ }"'\s]*""")
             .find(logRecent)?.value.orEmpty().trim()
-        if (isDeltaPortalUrl(fullLogUrl) && fullLogUrl != lastHandledClipUrl) {
+        if (isDeltaPortalUrl(fullLogUrl) && !isRecentlyHandledClip(fullLogUrl)) {
             detectedPortalUrl = fullLogUrl
+            clearKeyTimer(appCtx)
             markClipHandled(appCtx, fullLogUrl)
+            SuShell.exec("logcat -c 2>/dev/null")
             notifyDeltaLinkOnce(appCtx, fullLogUrl, "Manual Receive Key", forceSend = true)
             return
         }
 
+        val fgPkg = getFocusedPackage()
+        val browserPoppedUp = fgPkg == "com.android.chrome" ||
+            fgPkg == "com.android.browser" ||
+            fgPkg == "org.chromium.webview_shell"
+
         // Trigger 60ms invisible ClipboardPeekActivity whenever:
         //  - Clipboard metadata changed (user/staff just tapped Receive Key and Delta copied the link!), OR
         //  - Logcat saw a Delta portal intent (even if Android 10 redacted it with `...`!), OR
+        //  - Chrome/Browser just popped up on top of Roblox (Delta opened the browser after Receive Key!), OR
         //  - First scan and dumpsys clipboard mentions a Roblox clone wrote the current clip!
         val shouldPeek = (clipChanged && !isFirstScan) ||
             logRecent.isNotEmpty() ||
+            browserPoppedUp ||
             (isFirstScan && clipSig.contains("com.roblox.", ignoreCase = true))
 
         if (shouldPeek && (now - lastPassivePeekMs) >= 4_000L) {
             lastPassivePeekMs = now
             val peeked = readClipboardViaPeekActivity(appCtx).trim()
-            if (isDeltaPortalUrl(peeked) && peeked != lastHandledClipUrl) {
+            if (isDeltaPortalUrl(peeked) && !isRecentlyHandledClip(peeked)) {
                 detectedPortalUrl = peeked
+                clearKeyTimer(appCtx)
                 markClipHandled(appCtx, peeked)
                 if (logRecent.isNotEmpty()) SuShell.exec("logcat -c 2>/dev/null")
                 notifyDeltaLinkOnce(appCtx, peeked, "Manual Receive Key", forceSend = true)
@@ -1006,9 +1021,9 @@ object DeltaKeyWatcher {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
         var preVision: DeltaPanelCoords? = null
         if (requireVisualCard) {
-            // 1. Verify clone is in-game (Roblox Presence API == 2, OR high-RAM >= 950MB for privacy-hidden accounts!)
-            val presence = Rejoiner.checkRobloxPresence(slot, requireAuth = true)
-            val inGameOk = (presence == 2) || (presence == 0 && slot.memMb >= 950)
+            // 1. Verify clone is in-game (Roblox Presence API == 2, OR high-RAM >= 950MB even if WebView cookie is stale!)
+            val presence = Rejoiner.checkRobloxPresence(slot, requireAuth = false)
+            val inGameOk = (presence == 2) || (slot.memMb >= 950)
             if (!inGameOk) {
                 return false
             }

@@ -1765,10 +1765,11 @@ object Rejoiner {
         PilotCore.clearLogs()
         PilotCore.log("[REJOINER] ⚡ Starting Auto-Rejoiner + Built-in RAM/FPS Optimizer...")
 
-        // Run device optimizer, sync Delta 23h timer from existing license file & deploy bridge Lua in background!
+        // Run device optimizer & deploy bridge Lua in background!
+        // (Do NOT blindly trust `license` file mtime on startup — Delta can keep/touch an expired
+        // license file. The 23h timer is only set after Put Delta Key or a proven live Lua bridge ping!)
         Thread {
             runCatching { optimizeDeviceForRoblox() }
-            runCatching { DeltaKeyWatcher.initTimerFromExistingLicense(appCtx) }
             runCatching { deployBridgeLua(appCtx, cfg) }
         }.apply { isDaemon = true; start() }
 
@@ -2221,11 +2222,25 @@ object Rejoiner {
                             val tag = if (presence == 2) "Roblox API In-Game" else "Active In-Game"
                             PilotCore.log("Online Account - ${slot.username} ($tag, ${slot.memMb}MB)")
                         }
+                        // Self-healing early-expiry override: if a 23h timer was set earlier, but clones have been
+                        // running in-game for 2.5m+ with ZERO Lua bridge pings across the entire phone for 4m+,
+                        // the key expired early -> auto-clear the stale timer so auto Delta capture runs!
+                        val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
+                        val staleTimerExpiredEarly = DeltaKeyWatcher.isKeyTimerActive(ctx) &&
+                            !anyCloneActivelyKeyed &&
+                            slot.lastPingMs == 0L &&
+                            !anyLaunchInFlight &&
+                            (now - slot.lastLaunchMs) >= 150_000L &&
+                            (lastAnyBridgePingMs == 0L || (now - lastAnyBridgePingMs) >= 240_000L)
+                        if (staleTimerExpiredEarly) {
+                            PilotCore.log("[DELTA-TIMER] No Lua bridge pings for 4m+ while clones are in-game -> auto-clearing stale timer to check Delta key!")
+                            DeltaKeyWatcher.clearKeyTimer(ctx)
+                        }
+
                         // ONLY check for Delta Welcome Back card when:
                         //   1) ZERO clones on this phone are keyed/pinging, AND
                         //   2) 23h Delta Key Timer has EXPIRED (`!isKeyTimerActive`), AND
-                        //   3) AFTER 180s+ grace & clone confirmed IN-GAME!
-                        val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
+                        //   3) AFTER clone is confirmed IN-GAME!
                         if (!anyCloneActivelyKeyed &&
                             !DeltaKeyWatcher.isKeyTimerActive(ctx) &&
                             cfg.autoGetDeltaKey &&
@@ -2233,7 +2248,7 @@ object Rejoiner {
                             !anyLaunchInFlight &&
                             !DeltaKeyWatcher.isFetching() &&
                             !DeltaKeyWatcher.hasPendingSentLink(ctx) &&
-                            (now - lastAutoDeltaCheckMs) >= 360_000L
+                            (now - lastAutoDeltaCheckMs) >= 90_000L
                         ) {
                             lastAutoDeltaCheckMs = now
                             DeltaKeyWatcher.tryAutoCaptureOnRunningClone(ctx, slot)
