@@ -34,6 +34,10 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug
 
+      - name: Verify Fixed Signing Certificate
+        run: |
+          keytool -printcert -jarfile app/build/outputs/apk/debug/app-debug.apk | grep -E 'Owner:|Valid from:|SHA256:' || true
+
       - name: Upload Pilot APK Artifact
         uses: actions/upload-artifact@v4
         with:

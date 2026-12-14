@@ -380,25 +380,21 @@ object AppUpdater {
                 SuShell.exec(detachCmd)
             }
 
-            // Backup direct commit + diagnostic logger (if still alive after 3s, log the exact PackageManager
-            // output to Live Console AND try direct `pm install -r` so nothing fails silently!)
+            // Diagnostic watcher: if still alive after 5s, log exact PackageManager output from installer log
+            // and only try direct `pm install -r` if the detached script didn't already report signature mismatch.
             Thread {
                 runCatching {
-                    Thread.sleep(3_000L)
-                    if (writeOk && sessionId.isNotEmpty()) {
-                        val cOut = SuShell.exec("cmd package install-commit $sessionId 2>&1", timeoutMs = 20_000L)
-                        if (cOut.isNotBlank()) PilotCore.log("[UPD] Direct commit: ${cOut.take(180)}")
-                    }
-                    Thread.sleep(2_000L)
+                    Thread.sleep(5_000L)
                     val logTail = SuShell.exec("tail -n 12 '$logPath' 2>/dev/null").trim()
                     if (logTail.isNotBlank()) {
                         PilotCore.log("[UPD] Installer log: ${logTail.replace('\n', ' ').take(240)}")
                     }
-                    // Still alive -> last-chance direct in-place `pm install -r` while file still exists!
-                    val stillExists = SuShell.exec("[ -s '$tmpPath' ] && echo YES").contains("YES")
-                    if (stillExists) {
-                        val pmOut = SuShell.exec("pm install -r '$tmpPath' 2>&1", timeoutMs = 30_000L)
-                        PilotCore.log("[UPD] Direct pm install: ${pmOut.take(180)}")
+                    if (!logTail.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true)) {
+                        val stillExists = SuShell.exec("[ -s '$tmpPath' ] && echo YES").contains("YES")
+                        if (stillExists) {
+                            val pmOut = SuShell.exec("pm install -r '$tmpPath' 2>&1", timeoutMs = 30_000L)
+                            PilotCore.log("[UPD] Direct pm install: ${pmOut.take(180)}")
+                        }
                     }
                 }
             }.apply { isDaemon = true; start() }
@@ -457,7 +453,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.8.0"
+    const val APP_VERSION = "v1.8.1"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
