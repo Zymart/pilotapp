@@ -217,6 +217,34 @@ object DeltaKeyWatcher {
     }
 
     /**
+     * Startup license-file sync: if `/storage/emulated/0/Delta/Internals/Cache/license` already exists,
+     * is non-empty (>= 8 chars), and was written < 23h ago, immediately activates the 23h Delta Key
+     * timer from second 0 — zero wasted `[DELTA-KEY]` scans even before the first Lua ping!
+     */
+    fun initTimerFromExistingLicense(ctx: Context) {
+        if (isKeyTimerActive(ctx)) return
+        val appCtx = ctx.applicationContext
+        val out = SuShell.exec(
+            "f='/storage/emulated/0/Delta/Internals/Cache/license'; " +
+                "[ -f \"\$f\" ] || f=\$(find /storage/emulated/0/Delta -maxdepth 3 -type f -iname 'license*' ! -iname '*.bak*' 2>/dev/null | head -n 1); " +
+                "if [ -n \"\$f\" ] && [ -s \"\$f\" ]; then " +
+                "len=\$(wc -c < \"\$f\" 2>/dev/null | tr -dc '0-9'); " +
+                "mt=\$(stat -c %Y \"\$f\" 2>/dev/null || echo 0); " +
+                "echo \"\$len:\$mt\"; fi",
+            timeoutMs = 5_000L
+        ).trim()
+        val parts = out.split(':')
+        if (parts.size >= 2) {
+            val len = parts[0].toIntOrNull() ?: 0
+            val mtimeMs = (parts[1].toLongOrNull() ?: 0L) * 1000L
+            val now = System.currentTimeMillis()
+            if (len >= 8 && mtimeMs > 0L && mtimeMs <= now && (now - mtimeMs) < DELTA_KEY_VALID_MS) {
+                markKeyValidTimer(appCtx, mtimeMs + DELTA_KEY_VALID_MS, "existing license file")
+            }
+        }
+    }
+
+    /**
      * When a live Lua bridge ping arrives and no timer is set yet, reads the exact modification time
      * of `/storage/emulated/0/Delta/Internals/Cache/license` so even pre-keyed phones get an accurate
      * 23h countdown and stop scanning for Delta keys until it expires!
@@ -978,10 +1006,10 @@ object DeltaKeyWatcher {
         val slotLabel = slot.pkg.removePrefix("com.roblox.")
         var preVision: DeltaPanelCoords? = null
         if (requireVisualCard) {
-            // 1. Must be verified IN-GAME by Roblox Presence API first (never touch loading/Home screens!)
+            // 1. Verify clone is in-game (Roblox Presence API == 2, OR high-RAM >= 950MB for privacy-hidden accounts!)
             val presence = Rejoiner.checkRobloxPresence(slot, requireAuth = true)
-            if (presence != 2) {
-                PilotCore.log("[DELTA-KEY] Skipped auto-check on $slotLabel — Roblox API says not in-game (presence=$presence)")
+            val inGameOk = (presence == 2) || (presence == 0 && slot.memMb >= 950)
+            if (!inGameOk) {
                 return false
             }
             // 2. Non-invasive screen check: scan visible liveBox BEFORE sending any focus tap!
