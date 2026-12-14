@@ -1212,10 +1212,11 @@ object Rejoiner {
         lastAnyBridgePingMs = now
         lastPingUser = user
         lastPingPlaceId = placeId
-        // A live Lua bridge ping proves Delta is now keyed — auto-clear pending link & auto-unpause Delta wait!
+        // A live Lua bridge ping proves Delta is now keyed — auto-clear pending link, sync 23h key timer & auto-unpause Delta wait!
         if (DeltaKeyWatcher.hasPendingSentLink(ctx)) {
             DeltaKeyWatcher.clearPendingSentLink(ctx)
         }
+        DeltaKeyWatcher.syncTimerFromLiveBridgeIfUnset(ctx)
         if (pausedForDelta.get() && !DeltaKeyWatcher.isFetching()) {
             setPausedForDelta(false)
             PilotCore.log("[SELF-HEAL] Live Lua ping from $user -> auto-resumed Rejoiner!")
@@ -2115,10 +2116,13 @@ object Rejoiner {
                             val tag = if (presence == 2) "Roblox API In-Game" else "Active In-Game"
                             PilotCore.log("Online Account - ${slot.username} ($tag, ${slot.memMb}MB)")
                         }
-                        // ONLY check for Delta Welcome Back card when ZERO clones on this phone are keyed/pinging,
-                        // AFTER 180s+ grace AND clone is confirmed IN-GAME!
+                        // ONLY check for Delta Welcome Back card when:
+                        //   1) ZERO clones on this phone are keyed/pinging, AND
+                        //   2) 23h Delta Key Timer has EXPIRED (`!isKeyTimerActive`), AND
+                        //   3) AFTER 180s+ grace & clone confirmed IN-GAME!
                         val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
                         if (!anyCloneActivelyKeyed &&
+                            !DeltaKeyWatcher.isKeyTimerActive(ctx) &&
                             cfg.autoGetDeltaKey &&
                             slot.lastPingMs == 0L &&
                             !anyLaunchInFlight &&

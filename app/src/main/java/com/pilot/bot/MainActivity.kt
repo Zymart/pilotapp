@@ -297,6 +297,24 @@ class MainActivity : Activity() {
             PilotCore.log("[UI] Safe Render Mode enabled (compatibility mode for your GPU)")
         }
 
+        // If this app was ALREADY opened/configured before (NOT first-time setup!) and was NOT
+        // explicitly stopped via STOP ALL, auto-start Auto-Rejoiner automatically!
+        if (!isOnboardingActive && PilotCore.isCloudNameConfirmed(this) && !PilotCore.isExplicitlyStopped(this)) {
+            val curCfg = Rejoiner.loadConfig(this)
+            if (!curCfg.enabled) {
+                Rejoiner.saveConfig(this, curCfg.copy(enabled = true))
+            }
+            cachedRjEnabled = true
+            PilotCore.setRejoinArmedOnDisk(true)
+            PilotCore.startService(this, PilotService.ACTION_START_REJOIN)
+            Thread {
+                runCatching {
+                    if (!Rejoiner.isRunning()) Rejoiner.start(this@MainActivity)
+                }
+            }.apply { isDaemon = true; start() }
+            syncPowerButton()
+        }
+
         // Clear the RenderThread boot-guard once frames render cleanly for 3.5s
         rootLayout.post {
             uiHandler.postDelayed({ CrashGuard.markUiRenderHealthy(this) }, 3500L)
@@ -816,6 +834,8 @@ class MainActivity : Activity() {
         saveFieldsSilent()
         val curCfg = Rejoiner.loadConfig(this)
         if (Rejoiner.isRunning() || curCfg.enabled) {
+            PilotCore.setExplicitlyStopped(this, true)
+            PilotCore.setRejoinArmedOnDisk(false)
             Rejoiner.stop()
             cachedRjEnabled = false
             isPopulatingFields = true
@@ -831,6 +851,8 @@ class MainActivity : Activity() {
             }.apply { isDaemon = true; start() }
         } else {
             // Auto-Rejoiner runs independently even if Bot-Hosting Hub is offline or unconfigured!
+            PilotCore.setExplicitlyStopped(this, false)
+            PilotCore.setRejoinArmedOnDisk(true)
             cachedRjEnabled = true
             Rejoiner.saveConfig(this, Rejoiner.loadConfig(this).copy(enabled = true))
             isPopulatingFields = true
@@ -1230,6 +1252,8 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, dp(48), 1.1f).apply { rightMargin = dp(8) }
             setOnClickListener {
+                PilotCore.setExplicitlyStopped(this@MainActivity, true)
+                PilotCore.setRejoinArmedOnDisk(false)
                 Rejoiner.stop()
                 cachedRjEnabled = false
                 if (::autoRejoinSwitch.isInitialized) {

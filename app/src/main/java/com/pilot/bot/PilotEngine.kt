@@ -305,7 +305,10 @@ object AppUpdater {
             }
             PilotCore.log("[UPD] PackageInstaller stage: sid=$sessionId writeOk=$writeOk (${writeOut.lineSequence().firstOrNull().orEmpty().take(90)})")
 
-            val wasRejoinActive = Rejoiner.isRunning() || Rejoiner.loadConfig(c).enabled || PilotCore.isRejoinArmedOnDisk()
+            val wasRejoinActive = Rejoiner.isRunning() ||
+                Rejoiner.loadConfig(c).enabled ||
+                PilotCore.isRejoinArmedOnDisk() ||
+                (PilotCore.isCloudNameConfirmed(c) && !PilotCore.isExplicitlyStopped(c))
             PilotCore.setRejoinArmedOnDisk(wasRejoinActive)
             // Do NOT stamp last_upd_tag before install succeeds (versionCode check prevents re-downloads once updated)
 
@@ -453,7 +456,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.8.3"
+    const val APP_VERSION = "v1.8.4"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -536,6 +539,13 @@ object PilotCore {
         } else {
             runCatching { block() }
         }
+    }
+
+    fun isExplicitlyStopped(c: Context): Boolean =
+        prefs(c).getBoolean("explicitly_stopped_rejoin", false)
+
+    fun setExplicitlyStopped(c: Context, stopped: Boolean) {
+        prefs(c).edit().putBoolean("explicitly_stopped_rejoin", stopped).apply()
     }
 
     fun setRejoinArmedOnDisk(armed: Boolean) {
@@ -2468,8 +2478,20 @@ class BootReceiver : BroadcastReceiver() {
                 runCatching { PilotCore.tryAutoSeedFromDisk(appCtx) }
                 runCatching { DeltaKeyWatcher.attach(appCtx) }
                 runCatching {
-                    val rejoinArmed = Rejoiner.loadConfig(appCtx).enabled || PilotCore.isRejoinArmedOnDisk()
-                    if (rejoinArmed || (PilotCore.hasBotConnectionConfig(appCtx) && PilotCore.shouldAutoStart(appCtx))) {
+                    val alreadyOpenedBefore = PilotCore.isCloudNameConfirmed(appCtx)
+                    val explicitStop = PilotCore.isExplicitlyStopped(appCtx)
+                    val isPkgReplace = (action == Intent.ACTION_MY_PACKAGE_REPLACED)
+                    val shouldAutoRejoin = !explicitStop && (
+                        Rejoiner.loadConfig(appCtx).enabled ||
+                            PilotCore.isRejoinArmedOnDisk() ||
+                            (alreadyOpenedBefore && isPkgReplace)
+                        )
+                    if (shouldAutoRejoin) {
+                        val cur = Rejoiner.loadConfig(appCtx)
+                        if (!cur.enabled) Rejoiner.saveConfig(appCtx, cur.copy(enabled = true))
+                        PilotCore.setRejoinArmedOnDisk(true)
+                        PilotCore.startService(appCtx, PilotService.ACTION_START_REJOIN)
+                    } else if (PilotCore.hasBotConnectionConfig(appCtx) && PilotCore.shouldAutoStart(appCtx)) {
                         PilotCore.startService(appCtx)
                     }
                 }

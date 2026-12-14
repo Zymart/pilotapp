@@ -166,6 +166,85 @@ object DeltaKeyWatcher {
     }
 
     private const val PENDING_LINK_TTL_MS = 30L * 60_000L
+    private const val DELTA_KEY_VALID_MS = 23L * 3_600_000L // 23 hours safe window (Delta keys last 24h)
+    private const val DELTA_TIMER_FILE = "/sdcard/pilot_delta_timer.ts"
+
+    @Volatile private var cachedKeyValidUntilMs: Long = -1L
+
+    fun getKeyValidUntilMs(ctx: Context): Long {
+        if (cachedKeyValidUntilMs >= 0L) return cachedKeyValidUntilMs
+        val prefVal = PilotCore.prefs(ctx).getLong("delta_key_valid_until_ms", 0L)
+        if (prefVal > 0L) {
+            cachedKeyValidUntilMs = prefVal
+            return prefVal
+        }
+        val diskVal = runCatching {
+            File(DELTA_TIMER_FILE).takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull() ?: 0L
+        }.getOrDefault(0L)
+        cachedKeyValidUntilMs = diskVal
+        if (diskVal > 0L) {
+            PilotCore.prefs(ctx).edit().putLong("delta_key_valid_until_ms", diskVal).apply()
+        }
+        return diskVal
+    }
+
+    fun isKeyTimerActive(ctx: Context): Boolean {
+        val until = getKeyValidUntilMs(ctx)
+        return until > System.currentTimeMillis()
+    }
+
+    fun formatKeyTimerRemaining(ctx: Context): String {
+        val remMs = getKeyValidUntilMs(ctx) - System.currentTimeMillis()
+        if (remMs <= 0L) return "Expired"
+        val totalMin = remMs / 60_000L
+        val hrs = totalMin / 60L
+        val mins = totalMin % 60L
+        return if (hrs > 0L) "${hrs}h ${mins}m" else "${mins}m"
+    }
+
+    fun markKeyValidTimer(ctx: Context, validUntilMs: Long = System.currentTimeMillis() + DELTA_KEY_VALID_MS, source: String = "Delta Key") {
+        val safeUntil = validUntilMs.coerceAtLeast(System.currentTimeMillis() + 60_000L)
+        cachedKeyValidUntilMs = safeUntil
+        PilotCore.prefs(ctx).edit().putLong("delta_key_valid_until_ms", safeUntil).apply()
+        runCatching { File(DELTA_TIMER_FILE).writeText(safeUntil.toString()) }
+        PilotCore.log("[DELTA-TIMER] Active (${formatKeyTimerRemaining(ctx)} left, via $source) — skipping auto Delta key checks!")
+    }
+
+    fun clearKeyTimer(ctx: Context) {
+        cachedKeyValidUntilMs = 0L
+        PilotCore.prefs(ctx).edit().putLong("delta_key_valid_until_ms", 0L).apply()
+        runCatching { File(DELTA_TIMER_FILE).delete() }
+    }
+
+    /**
+     * When a live Lua bridge ping arrives and no timer is set yet, reads the exact modification time
+     * of `/storage/emulated/0/Delta/Internals/Cache/license` so even pre-keyed phones get an accurate
+     * 23h countdown and stop scanning for Delta keys until it expires!
+     */
+    fun syncTimerFromLiveBridgeIfUnset(ctx: Context) {
+        if (isKeyTimerActive(ctx)) return
+        val appCtx = ctx.applicationContext
+        val now = System.currentTimeMillis()
+        // Immediately seed temporary in-memory guard to prevent duplicate shell calls on rapid pings
+        cachedKeyValidUntilMs = now + 12L * 3_600_000L
+        Thread {
+            runCatching {
+                val mtimeSec = SuShell.exec(
+                    "f='/storage/emulated/0/Delta/Internals/Cache/license'; " +
+                        "[ -f \"\$f\" ] || f=\$(find /storage/emulated/0/Delta -maxdepth 3 -type f -iname 'license*' ! -iname '*.bak*' 2>/dev/null | head -n 1); " +
+                        "[ -n \"\$f\" ] && stat -c %Y \"\$f\" 2>/dev/null || echo 0",
+                    timeoutMs = 5_000L
+                ).trim().toLongOrNull() ?: 0L
+                val mtimeMs = mtimeSec * 1000L
+                val computed = if (mtimeMs > 0L && mtimeMs <= now && (now - mtimeMs) < DELTA_KEY_VALID_MS) {
+                    mtimeMs + DELTA_KEY_VALID_MS
+                } else {
+                    now + 12L * 3_600_000L
+                }
+                markKeyValidTimer(appCtx, computed, if (mtimeMs > 0L) "license mtime + live ping" else "live ping")
+            }
+        }.apply { isDaemon = true; start() }
+    }
 
     fun hasPendingSentLink(ctx: Context): Boolean {
         val p = PilotCore.prefs(ctx)
@@ -407,8 +486,10 @@ object DeltaKeyWatcher {
     fun checkPassiveDeltaLink(ctx: Context) {
         if (fetching.get()) return
         val now = System.currentTimeMillis()
-        // If any clone is actively pinging the Lua bridge, Delta is ALREADY keyed — skip heavy dumpsys/logcat polling!
+        // If any clone is actively pinging the Lua bridge OR the 23h Delta key timer is still active,
+        // Delta is ALREADY keyed — skip heavy background dumpsys/logcat polling!
         if (Rejoiner.lastAnyBridgePingMs > 0L && (now - Rejoiner.lastAnyBridgePingMs) < 120_000L) return
+        if (isKeyTimerActive(ctx)) return
         if ((now - lastPassiveCheckMs) < 6_000L) return
         lastPassiveCheckMs = now
         val appCtx = ctx.applicationContext
@@ -1036,6 +1117,7 @@ object DeltaKeyWatcher {
             PilotCore.onSlotsChanged?.invoke()
         }
         clearPendingSentLink(appCtx)
+        clearKeyTimer(appCtx)
         detectedPortalUrl = ""
         val cfg = Rejoiner.loadConfig(appCtx)
         if (cfg.deltaPlatoUrl.isNotBlank()) {
@@ -1341,8 +1423,9 @@ object DeltaKeyWatcher {
         val shortPath = writtenPath.removePrefix("/storage/emulated/0/")
         PilotCore.log("[DELTA-KEY] Killed $killedCount clone(s) & pasted key into $shortPath!")
 
-        // Step 3: Clear pending state, unpause & rejoin all logged-in clones immediately!
+        // Step 3: Clear pending state, start 23h Delta key timer, unpause & rejoin all logged-in clones immediately!
         clearPendingSentLink(appCtx)
+        markKeyValidTimer(appCtx, System.currentTimeMillis() + DELTA_KEY_VALID_MS, "Put Delta Key")
 
         val cfg = Rejoiner.loadConfig(appCtx)
         PilotCore.setRejoinArmedOnDisk(true)
@@ -1459,11 +1542,12 @@ object DeltaKeyWatcher {
             }
         }
         val savedUrl = Rejoiner.loadConfig(ctx).deltaPlatoUrl
+        val timerStr = if (isKeyTimerActive(ctx)) "⏳ Timer: **${formatKeyTimerRemaining(ctx)}** remaining (auto key-check paused)" else "⚠️ Timer: **Expired / Not set**"
         return if (foundDelta.isNotEmpty()) {
             val masked = if (foundDelta.length > 10) "${foundDelta.take(6)}...${foundDelta.takeLast(4)}" else foundDelta
             KeyInspectReport(
                 title = "⏳ Delta Executor Key Found",
-                summary = "Key: `$masked` (`$hitPath`)",
+                summary = "Key: `$masked` (`$hitPath`)\n$timerStr",
                 details = if (savedUrl.isNotBlank()) "Last Delta Link: `$savedUrl`" else "Delta key links are automatically sent to your `!setup` webhook.",
                 keyFound = foundDelta,
                 isHealthy = true
@@ -1471,7 +1555,7 @@ object DeltaKeyWatcher {
         } else {
             KeyInspectReport(
                 title = "⚠️ Delta Key Not Cached",
-                summary = "No cached Delta key file found on disk (Delta verifies key in-memory on game launch).",
+                summary = "No cached Delta key file found on disk.\n$timerStr",
                 details = if (savedUrl.isNotBlank()) "Last Delta Link: $savedUrl" else "Tap **DELTA LINK** in the app to grab the link and send it to your `!setup` webhook.",
                 keyFound = "None",
                 isHealthy = false

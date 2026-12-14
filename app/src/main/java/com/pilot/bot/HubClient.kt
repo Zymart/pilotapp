@@ -660,6 +660,7 @@ class HubClient(private val ctx: Context) {
                 val place = args.optString("place_id", "").trim().ifEmpty { prev.targetPlaceId }
                 val vip = args.optString("vip_links", "").trim().ifEmpty { prev.privateServerLinks }
 
+                PilotCore.setExplicitlyStopped(ctx, !enabled)
                 PilotCore.setRejoinArmedOnDisk(enabled)
                 Rejoiner.saveConfig(ctx, prev.copy(
                     enabled = enabled,
@@ -715,6 +716,7 @@ class HubClient(private val ctx: Context) {
             }
 
             "deltalink" -> {
+                DeltaKeyWatcher.clearKeyTimer(ctx)
                 reply(reqId, true, "🔗 Fetching Delta Link ($cl)", "Grabbing a fresh Delta key link and sending it to Discord...", 0x38BDF8)
                 DeltaKeyWatcher.fetchDeltaLinkAndNotify(ctx)
             }
