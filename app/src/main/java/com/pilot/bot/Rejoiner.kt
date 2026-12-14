@@ -1624,7 +1624,7 @@ object Rejoiner {
                 grayTot++
                 val maxC = max(r, max(g, b))
                 val minC = min(r, min(g, b))
-                if (r in 44..80 && (maxC - minC) <= 10) grayCount++
+                if (r in 32..88 && (maxC - minC) <= 14) grayCount++
                 x += step
             }
             y += step
@@ -1706,15 +1706,15 @@ object Rejoiner {
             val dr = kotlin.math.abs(android.graphics.Color.red(p1) - android.graphics.Color.red(p2))
             val dg = kotlin.math.abs(android.graphics.Color.green(p1) - android.graphics.Color.green(p2))
             val db = kotlin.math.abs(android.graphics.Color.blue(p1) - android.graphics.Color.blue(p2))
-            if (dr <= 6 && dg <= 6 && db <= 6) same++
+            if (dr <= 5 && dg <= 5 && db <= 5) same++
         }
-        return same.toFloat() / cur.size.toFloat() >= 0.96f
+        return same.toFloat() / cur.size.toFloat() >= 0.98f
     }
 
     /**
      * Captures ONE shared screen bitmap and returns:
-     *   - first: set of clone packages showing Roblox's "Disconnected" modal (Error 256/267/277/278/279/524/529)
-     *   - second: set of unpinged clone packages whose visible frame is 96%+ frozen across 2 consecutive scans (~96s!)
+     *   - first: set of clone packages showing Roblox's "Disconnected" modal (Error 256/267/277/278/279/304/524/529)
+     *   - second: set of unpinged clone packages whose visible frame is 98%+ frozen across 3 consecutive scans (~96s!)
      */
     private fun scanClonesVisualHealth(
         ctx: Context,
@@ -1737,7 +1737,18 @@ object Rejoiner {
                 val dcHits = HashSet<String>()
                 val frozenHits = HashSet<String>()
                 for (slot in allLiveCandidates) {
-                    val box = PilotCore.findLiveActivityWindowBounds(slot.pkg) ?: slot.targetBounds ?: continue
+                    val liveBox = PilotCore.findLiveActivityWindowBounds(slot.pkg)
+                    val targetBox = slot.targetBounds
+                    // Guard against dumpsys reporting a fullscreen container rect on multi-clone layouts
+                    val liveLooksFull = liveBox != null &&
+                        liveBox.width() >= (bmp.width * 0.88f).toInt() &&
+                        liveBox.height() >= (bmp.height * 0.88f).toInt()
+                    val box = when {
+                        allLiveCandidates.size >= 2 && liveLooksFull && targetBox != null -> targetBox
+                        liveBox != null -> liveBox
+                        targetBox != null -> targetBox
+                        else -> continue
+                    }
                     if (detectDisconnectedModalInBitmap(bmp, box)) {
                         dcHits.add(slot.pkg)
                         slot.staticScreenScans = 0
@@ -1748,7 +1759,7 @@ object Rejoiner {
                         val sample = sampleSlotFramePixels(bmp, box)
                         if (isFrameVisuallyFrozen(slot.lastScreenSample, sample)) {
                             slot.staticScreenScans++
-                            if (slot.staticScreenScans >= 2) {
+                            if (slot.staticScreenScans >= 3) {
                                 frozenHits.add(slot.pkg)
                                 slot.staticScreenScans = 0
                             }
@@ -2124,8 +2135,9 @@ object Rejoiner {
             }
             val unpingedSet = scanTargets.filter { s ->
                 now >= s.teleportGraceUntilMs &&
-                    (now - s.lastLaunchMs) >= 60_000L &&
-                    !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L)
+                    (now - s.lastLaunchMs) >= 75_000L &&
+                    !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 60_000L) &&
+                    (anyCloneActivelyKeyed || checkRobloxPresence(s, requireAuth = false) != 2)
             }.map { it.pkg }.toSet()
             if (scanTargets.isNotEmpty()) scanClonesVisualHealth(ctx, scanTargets, unpingedSet)
             else emptySet<String>() to emptySet()
@@ -2438,12 +2450,16 @@ object Rejoiner {
                 val prevMem = slot.lastPresenceMemMb
                 slot.lastPresenceMemMb = slot.memMb
                 val ramActivelyGrowing = prevMem > 0 && slot.memMb >= prevMem + 50
-                // Never let stale 950MB RAM override `presence == 0` when sibling clones ARE keyed & pinging
-                // and this clone has been silent for >= 120s (frozen/disconnected clones still hold 1-2GB RAM!).
+                // Never let stale 950MB RAM override:
+                //   - `presence == 0` (Offline) when sibling clones ARE keyed & pinging and this clone is silent >= 120s, OR
+                //   - `presence == 1` (Roblox Home!) once past 180s launch grace with no RAM growth & no fresh Lua ping!
+                // (A clone kicked back to Roblox Home from a heavy game often keeps 900-1300MB cached RAM!)
                 val silentWhileSiblingsKeyed = anyCloneActivelyKeyed &&
                     (slot.lastPingMs < slot.lastLaunchMs || (now - slot.lastPingMs) >= 120_000L)
+                val stuckOnHomeByApi = presence == 1 && sinceLaunch >= 180_000L && !ramActivelyGrowing
                 val highRamActiveInGame = slot.memMb >= 950 && slot.frozenTicks < 10 &&
-                    !(presence == 0 && silentWhileSiblingsKeyed)
+                    !(presence == 0 && silentWhileSiblingsKeyed) &&
+                    !stuckOnHomeByApi
 
                 when {
                     presence == 2 || highRamActiveInGame -> {
@@ -2496,9 +2512,18 @@ object Rejoiner {
                     }
                     presence == 0 || presence == 1 -> {
                         slot.notInGameChecks++
-                        if (slot.notInGameChecks == 3 && slot.memMb < 850) {
-                            // ONE gentle warm nudge ONLY for genuinely low-RAM Home screens (< 850MB),
-                            // then give a full 60s grace before checking again!
+                        val canRejoinStuckHome = (presence == 1 && sinceLaunch >= 180_000L)
+                        val canRejoinOffline = (slot.memMb < 850 || (presence == 0 && silentWhileSiblingsKeyed))
+                        if (slot.notInGameChecks == 2 && canRejoinStuckHome) {
+                            // ONE gentle warm nudge for Roblox Home (no kill!), then wait 60s before next strike!
+                            val deepLink = buildLaunchUri(cfg, slot)
+                            if (deepLink.isNotBlank() && running.get() && !forceStopped.get() && isBotActive(gen)) {
+                                PilotCore.log("[REJOINER] ${slot.username} on Roblox Home (${slot.memMb}MB, 2/5) -> sending 1 warm direct-join nudge (no kill!)")
+                                SuShell.exec(buildDirectLaunchShell(slot.pkg, deepLink))
+                                slot.lastPresenceCheckMs = now + 25_000L
+                            }
+                            slot.gameState = "Joining Game..."
+                        } else if (slot.notInGameChecks == 3 && !canRejoinStuckHome && slot.memMb < 850) {
                             val deepLink = buildLaunchUri(cfg, slot)
                             if (deepLink.isNotBlank() && running.get() && !forceStopped.get() && isBotActive(gen)) {
                                 PilotCore.log("[REJOINER] ${slot.username} on Home (${slot.memMb}MB, 3/6) -> sending 1 warm direct-join nudge (no kill!)")
@@ -2506,9 +2531,12 @@ object Rejoiner {
                                 slot.lastPresenceCheckMs = now + 25_000L
                             }
                             slot.gameState = "Joining Game..."
-                        } else if (slot.notInGameChecks >= 6 && (slot.memMb < 850 || (presence == 0 && silentWhileSiblingsKeyed))) {
-                            val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed 6x by Roblox API)"
-                            else "Not in game / Disconnected (${slot.memMb}MB, confirmed 6x by Roblox API)"
+                        } else if ((canRejoinStuckHome && slot.notInGameChecks >= 5) ||
+                            (canRejoinOffline && slot.notInGameChecks >= 6)
+                        ) {
+                            val needCnt = if (canRejoinStuckHome) 5 else 6
+                            val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed ${needCnt}x by Roblox API)"
+                            else "Not in game / Disconnected (${slot.memMb}MB, confirmed ${needCnt}x by Roblox API)"
                             slot.status = "OFFLINE"
                             slot.reportedOnline = false
                             slot.notInGameChecks = 0
@@ -2519,7 +2547,8 @@ object Rejoiner {
                             queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = false)
                             continue
                         } else {
-                            slot.gameState = if (presence == 1) "Joining (${slot.notInGameChecks}/6)..." else "Loading (${slot.notInGameChecks}/6)..."
+                            val needCnt = if (canRejoinStuckHome) 5 else 6
+                            slot.gameState = if (presence == 1) "Roblox Home (${slot.notInGameChecks}/$needCnt)..." else "Loading (${slot.notInGameChecks}/$needCnt)..."
                         }
                     }
                     else -> {
@@ -2984,12 +3013,12 @@ object Rejoiner {
 
     fun deployBridgeLua(ctx: Context, cfg: RejoinConfig) {
         val lua = """
-            -- Pilot v2.0.5 Ultra-Fast Bridge (00_pilot_bridge.lua: runs #1 BEFORE Nousigi, pings instantly in Lobby!)
-            if getgenv().__PILOT_BRIDGE_V205 then return end
-            getgenv().__PILOT_BRIDGE_V205 = true
+            -- Pilot v2.0.9 Safe Fast Bridge (pilot_bridge.lua: runs AFTER Nousigi so Nousigi NEVER breaks, pings fast in Lobby!)
+            if getgenv().__PILOT_BRIDGE_V209 then return end
+            getgenv().__PILOT_BRIDGE_V209 = true
 
-            -- Spawn immediately so Delta returns in <1ms and NEVER delays Nousigi or any other autoexec script!
             task.spawn(function()
+            local okMain, _ = pcall(function()
             local Players = game:GetService("Players")
             local RunService = game:GetService("RunService")
             local GuiService = game:GetService("GuiService")
@@ -3002,16 +3031,15 @@ object Rejoiner {
             if not req then
                 local tReq = os.clock()
                 while not req and (os.clock() - tReq) < 5.0 do
-                    task.wait(0.05)
+                    task.wait(0.1)
                     req = (syn and syn.request) or (http and http.request) or http_request or request
                 end
             end
             if not req then return end
 
-            -- DO NOT wait for game:IsLoaded()! Heavy lobbies take 30-90s to stream all meshes and
-            -- Nousigi can teleport to a match before game.Loaded fires. LocalPlayer exists in <1s!
+            -- Do NOT block first ping on game.Loaded:Wait() so Lobby pings immediately once LocalPlayer exists!
             while not Players.LocalPlayer do
-                task.wait(0.05)
+                task.wait(0.1)
             end
             local lp = Players.LocalPlayer
 
@@ -3025,7 +3053,7 @@ object Rejoiner {
                 return pingMs, memMb
             end
 
-            -- INSTANT Lobby / In-Game ping the exact millisecond LocalPlayer exists!
+            -- INSTANT Lobby / In-Game ping the moment LocalPlayer exists (zero interference with Nousigi)
             task.spawn(function()
                 local initPing, initMem = getMetrics()
                 local initState = (game.PlaceId == 8304191830) and "Lobby" or "In-Game"
@@ -3098,14 +3126,17 @@ object Rejoiner {
                 end)
             end
 
-            -- Disable Roblox's built-in 20-minute AFK idle connections if executor supports getconnections
-            if antiAfkEnabled and type(getconnections) == "function" then
-                pcall(function()
-                    for _, conn in ipairs(getconnections(lp.Idled)) do
-                        if conn.Disable then conn:Disable() end
-                    end
-                end)
-            end
+            -- Disable Roblox's built-in 20-minute AFK idle connections AFTER game loads (never touch internals early!)
+            task.spawn(function()
+                if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end
+                if antiAfkEnabled and type(getconnections) == "function" then
+                    pcall(function()
+                        for _, conn in ipairs(getconnections(lp.Idled)) do
+                            if conn.Disable then conn:Disable() end
+                        end
+                    end)
+                end
+            end)
 
             lp.Idled:Connect(function()
                 pulseAntiAfk()
@@ -3124,8 +3155,9 @@ object Rejoiner {
                 if fpsApplied then return end
                 fpsApplied = true
                 task.spawn(function()
-                    -- Defer heavy workspace scan 6s so it NEVER slows initial Lobby ping or Nousigi startup!
-                    task.wait(6)
+                    -- Wait until game is fully loaded + 15s so Nousigi finishes initializing untouched!
+                    if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end
+                    task.wait(15)
                     pcall(function()
                         -- Cap FPS to 20 so 4 clones don't starve the virtual GPU trying to render 60 FPS each!
                         if type(setfpscap) == "function" then
@@ -3318,18 +3350,19 @@ object Rejoiner {
                     end
                 end
             end)
+            end) -- end pcall
             end) -- end outer task.spawn
         """.trimIndent()
 
-        val tmp = File(ctx.cacheDir, "00_pilot_bridge.lua")
+        val tmp = File(ctx.cacheDir, "pilot_bridge.lua")
         FileOutputStream(tmp).use { it.write(lua.toByteArray(Charsets.UTF_8)) }
         SuShell.exec(
             "for d in /storage/emulated/0/Delta/Autoexecute /storage/emulated/0/Delta/AutoExcecute; do " +
-            "mkdir -p \"${'$'}d\" && rm -f \"${'$'}d/pilot_bridge.lua\" && cp '${tmp.absolutePath}' \"${'$'}d/00_pilot_bridge.lua\" && chmod 666 \"${'$'}d/00_pilot_bridge.lua\"; " +
+            "mkdir -p \"${'$'}d\" && rm -f \"${'$'}d/00_pilot_bridge.lua\" && cp '${tmp.absolutePath}' \"${'$'}d/pilot_bridge.lua\" && chmod 666 \"${'$'}d/pilot_bridge.lua\"; " +
             "done; " +
             "for p in \$(pm list packages 2>/dev/null | grep 'com.roblox.clie' | sed 's/package://'); do " +
             "for sub in \"/storage/emulated/0/Android/data/${'$'}p/files/Delta/Autoexecute\" \"/storage/emulated/0/Android/data/${'$'}p/files/Delta/AutoExcecute\"; do " +
-            "mkdir -p \"${'$'}sub\" && rm -f \"${'$'}sub/pilot_bridge.lua\" && cp '${tmp.absolutePath}' \"${'$'}sub/00_pilot_bridge.lua\" && chmod 666 \"${'$'}sub/00_pilot_bridge.lua\"; " +
+            "mkdir -p \"${'$'}sub\" && rm -f \"${'$'}sub/00_pilot_bridge.lua\" && cp '${tmp.absolutePath}' \"${'$'}sub/pilot_bridge.lua\" && chmod 666 \"${'$'}sub/pilot_bridge.lua\"; " +
             "done; done"
         )
         tmp.delete()
