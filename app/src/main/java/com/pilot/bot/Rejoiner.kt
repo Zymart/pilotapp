@@ -55,6 +55,7 @@ data class CloneSlot(
     @Volatile var lastPresenceMemMb: Int = 0,
     @Volatile var noPingRejoins: Int = 0,
     @Volatile var lastNoPingRejoinResetMs: Long = 0L,
+    @Volatile var lastLogoutStrikeMs: Long = 0L,
     @Volatile var targetBounds: Rect? = null
 )
 
@@ -103,34 +104,29 @@ object Rejoiner {
     val slots = ConcurrentHashMap<String, CloneSlot>()
     private val userIdCache = ConcurrentHashMap<String, Long>()
     private val cookieCheckCache = ConcurrentHashMap<String, Triple<String, String, Long>>()
-    // Tracks exact revoked `.ROBLOSECURITY` cookies (memory + prefs) so `fastCheck=true` scans
-    // NEVER flip a logged-out clone back to ACTIVE and relaunch it 10s later!
+    // Tracks revoked `.ROBLOSECURITY` cookies ONLY after a clone is CONFIRMED logged out (memory-only,
+    // cleared on every Auto-Rejoiner start) so a truly signed-out clone isn't relaunched in a loop.
     private val revokedCookies = ConcurrentHashMap.newKeySet<String>()
-    @Volatile private var revokedLoaded = false
 
     private fun cookieFingerprint(cookie: String): String =
         "${cookie.length}:${cookie.take(18)}:${cookie.takeLast(18)}"
 
-    private fun ensureRevokedLoaded(ctx: Context) {
-        if (revokedLoaded) return
-        revokedLoaded = true
-        val saved = PilotCore.prefs(ctx).getStringSet("revoked_cookie_fps", emptySet()).orEmpty()
-        revokedCookies.addAll(saved)
-    }
-
-    private fun markCookieRevoked(ctx: Context, cookie: String) {
+    private fun markCookieRevoked(@Suppress("UNUSED_PARAMETER") ctx: Context, cookie: String) {
         if (cookie.length < 20) return
-        ensureRevokedLoaded(ctx)
-        val fp = cookieFingerprint(cookie)
-        if (revokedCookies.add(fp)) {
-            val trimmed = revokedCookies.toList().takeLast(64).toSet()
-            PilotCore.prefs(ctx).edit().putStringSet("revoked_cookie_fps", trimmed).apply()
-        }
+        revokedCookies.add(cookieFingerprint(cookie))
     }
 
-    private fun isCookieRevoked(ctx: Context, cookie: String): Boolean {
-        ensureRevokedLoaded(ctx)
-        return revokedCookies.contains(cookieFingerprint(cookie))
+    private fun isCookieRevoked(@Suppress("UNUSED_PARAMETER") ctx: Context, cookie: String): Boolean =
+        revokedCookies.contains(cookieFingerprint(cookie))
+
+    /** Reads the REAL live RSS of a clone directly (never trusts stale `slot.memMb`, which is 0 right after restart!). */
+    private fun readLiveRssMb(pkg: String): Int {
+        val out = SuShell.exec(
+            "for pid in \$(pidof '$pkg' 2>/dev/null); do " +
+                "while read -r k v _; do [ \"\$k\" = 'VmRSS:' ] && { echo \$((v / 1024)); break; }; done < /proc/\$pid/status 2>/dev/null; done",
+            timeoutMs = 5_000L
+        )
+        return out.lines().mapNotNull { it.trim().toIntOrNull() }.maxOrNull() ?: 0
     }
     private val running = AtomicBoolean(false)
     private val pausedGlobal = AtomicBoolean(false)
@@ -1022,6 +1018,14 @@ object Rejoiner {
             SuShell.exec(buildExactStopPackageCmd(pkg))
             val label = knownUser.ifBlank { pkg.removePrefix("com.roblox.") }
             PilotCore.log("[LOGOUT] $label ($reason) — killed ${pkg.removePrefix("com.roblox.")} & removed from console")
+            // Killing the top clone can cause Android 10 to resume MainActivity on top of surviving clones;
+            // immediately bring all remaining live Roblox clones back in front!
+            Thread {
+                runCatching {
+                    Thread.sleep(450L)
+                    PilotCore.restoreAllMinimizedClones()
+                }
+            }.apply { isDaemon = true; start() }
             if (wasLiveOrRunning && knownUser.isNotBlank()) {
                 val cl = PilotCore.getCloud(ctx)
                 val shortPkg = pkg.removePrefix("com.roblox.")
@@ -1100,9 +1104,7 @@ object Rejoiner {
                             netUser = cached?.second
                             break
                         }
-                        SessionVault.CookieStatus.REVOKED -> {
-                            markCookieRevoked(ctx, cand)
-                        }
+                        SessionVault.CookieStatus.REVOKED -> Unit
                     }
                 }
                 if (allRevoked) {
@@ -1112,26 +1114,49 @@ object Rejoiner {
                 netUser = cached?.second
             }
 
-            if (explicitRevoked) {
-                cookieCheckCache.remove(pkg)
-                candidates.forEach { markCookieRevoked(ctx, it) }
-                val hasLivePing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < 120_000L
-                if (!hasLivePing && slot.memMb < 950) {
-                    slot.logoutStrikes = 0
-                    SessionVault.deleteVault(ctx, pkg)
-                    val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
-                    handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (cookies revoked)")
-                    return false
-                }
-                return true
-            }
-
             val resolvedUser = netUser?.takeIf { it.isNotEmpty() }
                 ?: diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
 
+            var pendingRevokeStrike = false
+            if (explicitRevoked) {
+                cookieCheckCache.remove(pkg)
+                // WebView cookie files go STALE when Roblox rotates its session natively, so a 401 alone is
+                // NOT proof of logout! Require ALL of these before ever killing a clone as "logged out":
+                //   1) REAL live RSS < 600MB (Home/game is 600MB-2GB; never trust stale slot.memMb == 0 after restart)
+                //   2) No recent Lua bridge ping
+                //   3) Roblox Presence for this userId is NOT in-game (2)
+                //   4) 3 consecutive strikes spaced >= 40s apart (~2 minutes of confirmation)
+                if (resolvedUser.isNotEmpty() && slot.username.isBlank()) slot.username = resolvedUser
+                if (diskUid > 0L && slot.userId <= 0L) slot.userId = diskUid
+                val liveRss = readLiveRssMb(pkg)
+                if (liveRss > 0) slot.memMb = liveRss
+                val hasLivePing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < 180_000L
+                val isInGamePresence = !hasLivePing && liveRss < 600 && slot.username.isNotBlank() &&
+                    checkRobloxPresence(slot, requireAuth = false) == 2
+                if (hasLivePing || liveRss >= 600 || isInGamePresence) {
+                    slot.logoutStrikes = 0
+                    slot.lastLogoutStrikeMs = 0L
+                } else {
+                    if (slot.lastLogoutStrikeMs == 0L || (now - slot.lastLogoutStrikeMs) >= 40_000L) {
+                        slot.logoutStrikes++
+                        slot.lastLogoutStrikeMs = now
+                    }
+                    if (slot.logoutStrikes >= 3) {
+                        slot.logoutStrikes = 0
+                        slot.lastLogoutStrikeMs = 0L
+                        candidates.forEach { markCookieRevoked(ctx, it) }
+                        SessionVault.deleteVault(ctx, pkg)
+                        val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
+                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (confirmed 3x: cookie revoked, ${liveRss}MB, not in-game)")
+                        return false
+                    }
+                    pendingRevokeStrike = true
+                }
+            }
+
             if (resolvedUser.isNotEmpty()) {
                 val prevStatus = slot.status
-                slot.logoutStrikes = 0
+                if (!pendingRevokeStrike) slot.logoutStrikes = 0
                 slot.username = resolvedUser
                 if (diskUid > 0L) slot.userId = diskUid
                 if (!slot.paused) slot.status = "ACTIVE"
@@ -1144,7 +1169,7 @@ object Rejoiner {
                 if (prevStatus == "LOGGED_OUT" || prevStatus == "REVOKED" || prevStatus == "EMPTY") {
                     PilotCore.onSlotsChanged?.invoke()
                 }
-                if (!fastCheck && hasCookie) {
+                if (!fastCheck && hasCookie && !explicitRevoked) {
                     SessionVault.snapshot(ctx, pkg, resolvedUser)
                 }
                 return true
@@ -1710,6 +1735,8 @@ object Rejoiner {
         if (!running.compareAndSet(false, true)) return
 
         resetLaunchExecutor()
+        revokedCookies.clear()
+        slots.values.forEach { it.logoutStrikes = 0; it.lastLogoutStrikeMs = 0L }
         lastWatchdogTickMs = System.currentTimeMillis()
         PilotCore.clearLogs()
         PilotCore.log("[REJOINER] ⚡ Starting Auto-Rejoiner + Built-in RAM/FPS Optimizer...")
@@ -2497,12 +2524,20 @@ object Rejoiner {
                 slot.targetBounds = r
                 if (slot.pkg in visibleRunningPkgs) {
                     keptCount++
-                    if (slot.lastLaunchMs == 0L) slot.lastLaunchMs = nowTs
+                    val curMb = liveRssMap[slot.pkg] ?: 0
+                    if (curMb > 0) slot.memMb = curMb
+                    // Already-live preserved clones don't need 180s cold-boot grace — show ONLINE right away!
+                    if (slot.lastLaunchMs == 0L) {
+                        slot.lastLaunchMs = if (curMb >= 950) (nowTs - 180_000L) else nowTs
+                    }
                     slot.launchPending = false
                     slot.launchPendingSinceMs = 0L
                     slot.noWindowTicks = 0
                     slot.status = "ACTIVE"
-                    if (slot.gameState == "Ready" || slot.gameState == "Queued" || slot.gameState == "Closed") {
+                    if (curMb >= 950) {
+                        slot.reportedOnline = true
+                        slot.gameState = "In-Game (${curMb}MB)"
+                    } else if (slot.gameState == "Ready" || slot.gameState == "Queued" || slot.gameState == "Closed") {
                         slot.gameState = "Running"
                     }
                 } else {
@@ -2524,6 +2559,13 @@ object Rejoiner {
             PilotCore.log("[REJOINER] ⚡ Preserved $keptCount running clone(s) -> launching ${missing.size} missing clone(s) ($reason)")
             if (keptCount > 0) {
                 PilotCore.restoreAllMinimizedClones()
+                // Also re-verify after 1.5s in case MainActivity finished opening on top of preserved clones
+                Thread {
+                    runCatching {
+                        Thread.sleep(1_500L)
+                        if (running.get() && !isPaused()) PilotCore.restoreAllMinimizedClones()
+                    }
+                }.apply { isDaemon = true; start() }
             }
             if (missing.isNotEmpty()) {
                 purgeFreeformStacksAndTasks(missing.map { it.pkg })
