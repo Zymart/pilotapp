@@ -56,6 +56,8 @@ data class CloneSlot(
     @Volatile var noPingRejoins: Int = 0,
     @Volatile var lastNoPingRejoinResetMs: Long = 0L,
     @Volatile var lastLogoutStrikeMs: Long = 0L,
+    @Volatile var lastScreenSample: IntArray? = null,
+    @Volatile var staticScreenScans: Int = 0,
     @Volatile var targetBounds: Rect? = null
 )
 
@@ -1667,9 +1669,54 @@ object Rejoiner {
         return (bestFullWhite >= 0.75f || bestRightWhite >= 0.72f) && whiteRowFrac >= 0.10f
     }
 
-    /** Captures ONE shared screen bitmap and returns the set of clone packages showing a Disconnected popup. */
-    private fun scanClonesShowingDisconnectedModal(ctx: Context, candidates: List<CloneSlot>): Set<String> {
-        if (candidates.isEmpty()) return emptySet()
+    /** Samples a 12x8 grid of interior RGB pixels inside a clone's content box to detect frozen frames (e.g. stuck on "Travelling to..."). */
+    private fun sampleSlotFramePixels(bmp: android.graphics.Bitmap, box: Rect): IntArray? {
+        val bL = box.left.coerceIn(0, bmp.width - 2)
+        val bT = box.top.coerceIn(0, bmp.height - 2)
+        val bR = box.right.coerceIn(bL + 2, bmp.width)
+        val bB = box.bottom.coerceIn(bT + 2, bmp.height)
+        val bW = bR - bL
+        val bH = bB - bT
+        if (bW < 120 || bH < 80) return null
+        val cols = 12
+        val rows = 8
+        val out = IntArray(cols * rows)
+        var idx = 0
+        for (r in 0 until rows) {
+            val y = (bT + (bH * (0.12f + 0.76f * r / (rows - 1))).toInt()).coerceIn(bT, bB - 1)
+            for (c in 0 until cols) {
+                val x = (bL + (bW * (0.08f + 0.84f * c / (cols - 1))).toInt()).coerceIn(bL, bR - 1)
+                out[idx++] = bmp.getPixel(x, y)
+            }
+        }
+        return out
+    }
+
+    private fun isFrameVisuallyFrozen(prev: IntArray?, cur: IntArray?): Boolean {
+        if (prev == null || cur == null || prev.size != cur.size || cur.isEmpty()) return false
+        var same = 0
+        for (i in cur.indices) {
+            val p1 = prev[i]
+            val p2 = cur[i]
+            val dr = kotlin.math.abs(android.graphics.Color.red(p1) - android.graphics.Color.red(p2))
+            val dg = kotlin.math.abs(android.graphics.Color.green(p1) - android.graphics.Color.green(p2))
+            val db = kotlin.math.abs(android.graphics.Color.blue(p1) - android.graphics.Color.blue(p2))
+            if (dr <= 6 && dg <= 6 && db <= 6) same++
+        }
+        return same.toFloat() / cur.size.toFloat() >= 0.96f
+    }
+
+    /**
+     * Captures ONE shared screen bitmap and returns:
+     *   - first: set of clone packages showing Roblox's "Disconnected" modal (Error 256/267/277/278/279/524/529)
+     *   - second: set of unpinged clone packages whose visible frame is 96%+ frozen across 2 consecutive scans (~96s!)
+     */
+    private fun scanClonesVisualHealth(
+        ctx: Context,
+        allLiveCandidates: List<CloneSlot>,
+        unpingedPkgs: Set<String>
+    ): Pair<Set<String>, Set<String>> {
+        if (allLiveCandidates.isEmpty()) return emptySet<String>() to emptySet()
         val ts = System.nanoTime()
         val tmpPath = "/data/local/tmp/pilot_dcscan_$ts.png"
         val localFile = File(ctx.cacheDir, "dcscan_$ts.png")
@@ -1679,22 +1726,42 @@ object Rejoiner {
                     "if [ -s '$tmpPath' ]; then cp '$tmpPath' '${localFile.absolutePath}' && chmod 666 '${localFile.absolutePath}'; fi; " +
                     "rm -f '$tmpPath'"
             )
-            if (!localFile.exists() || localFile.length() < 1024L) return emptySet()
-            val bmp = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath) ?: return emptySet()
+            if (!localFile.exists() || localFile.length() < 1024L) return emptySet<String>() to emptySet()
+            val bmp = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath) ?: return emptySet<String>() to emptySet()
             try {
-                val hits = HashSet<String>()
-                for (slot in candidates) {
+                val dcHits = HashSet<String>()
+                val frozenHits = HashSet<String>()
+                for (slot in allLiveCandidates) {
                     val box = PilotCore.findLiveActivityWindowBounds(slot.pkg) ?: slot.targetBounds ?: continue
                     if (detectDisconnectedModalInBitmap(bmp, box)) {
-                        hits.add(slot.pkg)
+                        dcHits.add(slot.pkg)
+                        slot.staticScreenScans = 0
+                        slot.lastScreenSample = null
+                        continue
+                    }
+                    if (slot.pkg in unpingedPkgs) {
+                        val sample = sampleSlotFramePixels(bmp, box)
+                        if (isFrameVisuallyFrozen(slot.lastScreenSample, sample)) {
+                            slot.staticScreenScans++
+                            if (slot.staticScreenScans >= 2) {
+                                frozenHits.add(slot.pkg)
+                                slot.staticScreenScans = 0
+                            }
+                        } else {
+                            slot.staticScreenScans = 0
+                        }
+                        slot.lastScreenSample = sample
+                    } else {
+                        slot.staticScreenScans = 0
+                        slot.lastScreenSample = null
                     }
                 }
-                return hits
+                return dcHits to frozenHits
             } finally {
                 bmp.recycle()
             }
         } catch (_: Throwable) {
-            return emptySet()
+            return emptySet<String>() to emptySet()
         } finally {
             runCatching { localFile.delete() }
         }
@@ -2033,19 +2100,22 @@ object Rejoiner {
             s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 180_000L
         }
 
-        // ZERO-LAG visual Disconnected-modal check: runs ONLY once every ~92s (tickCount % 23 == 0) AND ONLY
-        // for clones that have NOT sent a Lua bridge ping in the last 45s (when clones are healthy & pinging,
-        // `screencap -p` runs ZERO times -> zero SurfaceFlinger stutter!).
-        val visualDcPkgs: Set<String> = if (tickCount > 0 && tickCount % 23 == 0) {
+        // Shared visual Disconnected-modal + Frozen-frame scanner: runs ONE screencap every ~48s (tickCount % 12 == 0)
+        // across ALL live clones (catches Error 256/267/277/278/279 popups EVEN if Lua still pings, AND catches
+        // frozen "Travelling to..." screens across 2 consecutive scans = ~96s!). Skipped while waiting for Delta Key.
+        val (visualDcPkgs, visualFrozenPkgs) = if (tickCount > 0 && tickCount % 12 == 0 && !DeltaKeyWatcher.hasPendingSentLink(ctx)) {
             val scanTargets = list.filter { s ->
                 !s.paused && !s.launchPending &&
                     liveMemMap.containsKey(s.pkg) &&
-                    (now - s.lastLaunchMs) >= 60_000L &&
-                    now >= s.teleportGraceUntilMs &&
-                    !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L)
+                    (now - s.lastLaunchMs) >= 45_000L &&
+                    now >= s.teleportGraceUntilMs
             }
-            if (scanTargets.isNotEmpty()) scanClonesShowingDisconnectedModal(ctx, scanTargets) else emptySet()
-        } else emptySet()
+            val unpingedSet = scanTargets.filter { s ->
+                !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L)
+            }.map { it.pkg }.toSet()
+            if (scanTargets.isNotEmpty()) scanClonesVisualHealth(ctx, scanTargets, unpingedSet)
+            else emptySet<String>() to emptySet()
+        } else emptySet<String>() to emptySet()
 
         // Generous 180s+ startup/load grace so slow/laggy 4-clone UGPhones NEVER get cut off mid-load!
         val startupGraceMs = cfg.startupGraceSec.coerceIn(180, 420) * 1000L
@@ -2250,17 +2320,19 @@ object Rejoiner {
 
             if (now < slot.teleportGraceUntilMs) continue
 
-            // UNIVERSAL FREEZE DETECTOR (runs BEFORE hasFreshPing & Presence API so a hard-frozen
-            // Roblox clone is ALWAYS killed & rejoined individually within ~60s!):
+            // UNIVERSAL FREEZE DETECTOR (runs BEFORE hasFreshPing & Presence API so a hard-frozen or
+            // visual-frozen "Travelling to..." Roblox clone is ALWAYS killed & rejoined individually!):
             //   - 15 frozen ticks (~60s of 0-1 CPU ticks) -> OS-level hard freeze/hang
             //   - 20 zero-FPS pings + 8 frozen ticks (~32s) -> render freeze
+            //   - visualFrozenPkgs -> 96%+ identical frame across 2x 48s scans (~96s stuck on "Travelling to...")
             val isHardFrozen = sinceLaunch >= 60_000L && slot.lastCpuTicks > 0L && slot.frozenTicks >= 15
             val isRenderFrozen = sinceLaunch >= 60_000L && !cfg.render3dOff && slot.zeroFpsPings >= 20 && slot.frozenTicks >= 8
-            if (isHardFrozen || isRenderFrozen) {
-                val reasonDesc = if (isRenderFrozen) {
-                    "Roblox render frozen (0 FPS & 0 CPU for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
-                } else {
-                    "Roblox frozen/hung (0 CPU activity for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
+            val isVisualFrozen = slot.pkg in visualFrozenPkgs
+            if (isHardFrozen || isRenderFrozen || isVisualFrozen) {
+                val reasonDesc = when {
+                    isVisualFrozen -> "Screen frozen / stuck on loading screen for ~96s (${slot.memMb}MB, no Lua pings)"
+                    isRenderFrozen -> "Roblox render frozen (0 FPS & 0 CPU for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
+                    else -> "Roblox frozen/hung (0 CPU activity for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
                 }
                 slot.status = "OFFLINE"
                 slot.gameState = "Frozen -> Rejoin"
@@ -2268,9 +2340,31 @@ object Rejoiner {
                 slot.reportedOnline = false
                 slot.frozenTicks = 0
                 slot.zeroFpsPings = 0
+                slot.staticScreenScans = 0
+                slot.lastScreenSample = null
                 PilotCore.log("[REJOINER] ${slot.username} frozen ($reasonDesc) -> killing & rejoining ONLY this clone!")
                 notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining ONLY frozen clone (cache cleared)")
-                queueStaggeredLaunch(ctx, slot, "Frozen (${slot.frozenTicks * 4}s)", gen, clearCache = true)
+                queueStaggeredLaunch(ctx, slot, if (isVisualFrozen) "Screen Frozen" else "Frozen (${slot.frozenTicks * 4}s)", gen, clearCache = true)
+                continue
+            }
+
+            // STALE-PING WATCHDOG (CRITICAL FIX for teleport-frozen & Error-256 clones!):
+            // If THIS clone previously pinged in this session (`lastPingMs >= lastLaunchMs`), AND sibling clones
+            // ARE actively pinging (`anyCloneActivelyKeyed`), AND THIS clone suddenly went silent for >= 120s
+            // (outside teleport grace) -> it is 100% frozen on "Travelling to..." or disconnected -> rejoin ONLY this clone!
+            val previouslyPingedThisRun = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L
+            val silentForMs = if (previouslyPingedThisRun) (now - slot.lastPingMs) else 0L
+            if (anyCloneActivelyKeyed && previouslyPingedThisRun && silentForMs >= 120_000L) {
+                val reasonDesc = "Stopped sending Lua pings for ${silentForMs / 1000L}s (frozen/teleport-stuck/disconnected, ${slot.memMb}MB)"
+                slot.status = "OFFLINE"
+                slot.reportedOnline = false
+                slot.gameState = "Stale Ping -> Rejoin"
+                slot.lastKickReason = reasonDesc.take(160)
+                slot.staticScreenScans = 0
+                slot.lastScreenSample = null
+                PilotCore.log("[REJOINER] ${slot.username} stopped pinging (${silentForMs / 1000L}s silent while siblings active) -> killing & rejoining ONLY this clone!")
+                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining ONLY frozen/silent clone (cache cleared)")
+                queueStaggeredLaunch(ctx, slot, "Silent/Frozen (${silentForMs / 1000L}s)", gen, clearCache = true)
                 continue
             }
 
@@ -2330,7 +2424,12 @@ object Rejoiner {
                 val prevMem = slot.lastPresenceMemMb
                 slot.lastPresenceMemMb = slot.memMb
                 val ramActivelyGrowing = prevMem > 0 && slot.memMb >= prevMem + 50
-                val highRamActiveInGame = slot.memMb >= 950 && slot.frozenTicks < 10
+                // Never let stale 950MB RAM override `presence == 0` when sibling clones ARE keyed & pinging
+                // and this clone has been silent for >= 120s (frozen/disconnected clones still hold 1-2GB RAM!).
+                val silentWhileSiblingsKeyed = anyCloneActivelyKeyed &&
+                    (slot.lastPingMs < slot.lastLaunchMs || (now - slot.lastPingMs) >= 120_000L)
+                val highRamActiveInGame = slot.memMb >= 950 && slot.frozenTicks < 10 &&
+                    !(presence == 0 && silentWhileSiblingsKeyed)
 
                 when {
                     presence == 2 || highRamActiveInGame -> {
@@ -2393,7 +2492,7 @@ object Rejoiner {
                                 slot.lastPresenceCheckMs = now + 25_000L
                             }
                             slot.gameState = "Joining Game..."
-                        } else if (slot.notInGameChecks >= 6 && slot.memMb < 850) {
+                        } else if (slot.notInGameChecks >= 6 && (slot.memMb < 850 || (presence == 0 && silentWhileSiblingsKeyed))) {
                             val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed 6x by Roblox API)"
                             else "Not in game / Disconnected (${slot.memMb}MB, confirmed 6x by Roblox API)"
                             slot.status = "OFFLINE"
@@ -3091,6 +3190,8 @@ object Rejoiner {
                             or string.find(low, "kicked", 1, true)
                             or string.find(low, "20 minutes", 1, true)
                             or string.find(low, "lost connection", 1, true)
+                            or string.find(low, "unknown error", 1, true)
+                            or string.find(low, "please reconnect", 1, true)
                             or string.find(low, "failed to load", 1, true)
                             or string.find(low, "data", 1, true) and string.find(low, "rejoin", 1, true)
                             or string.find(low, "moderator", 1, true)
