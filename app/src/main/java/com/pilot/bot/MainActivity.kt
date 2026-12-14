@@ -822,10 +822,12 @@ class MainActivity : Activity() {
             autoRejoinSwitch.isChecked = false
             isPopulatingFields = false
             syncPowerButton()
-            toast("Auto-Rejoin stopped")
+            toast("Auto-Rejoin stopped — closing all clones...")
             Thread {
                 Rejoiner.saveConfig(this, curCfg.copy(enabled = false))
-                Rejoiner.killAllRobloxInstances()
+                SuShell.forceReset()
+                val killed = Rejoiner.killAllRobloxInstances()
+                PilotCore.log("[REJOINER] STOP ALL closed $killed Roblox clone(s)")
             }.apply { isDaemon = true; start() }
         } else {
             // Auto-Rejoiner runs independently even if Bot-Hosting Hub is offline or unconfigured!
@@ -1240,7 +1242,9 @@ class MainActivity : Activity() {
                 Thread {
                     val curCfg = Rejoiner.loadConfig(this@MainActivity)
                     Rejoiner.saveConfig(this@MainActivity, curCfg.copy(enabled = false))
-                    Rejoiner.killAllRobloxInstances()
+                    SuShell.forceReset()
+                    val killed = Rejoiner.killAllRobloxInstances()
+                    PilotCore.log("[REJOINER] STOP ALL closed $killed Roblox clone(s)")
                 }.apply { isDaemon = true; start() }
             }
         }

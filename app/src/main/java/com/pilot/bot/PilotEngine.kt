@@ -44,7 +44,15 @@ object SuShell {
     private var proc: java.lang.Process? = null
     private var writer: BufferedWriter? = null
     private var reader: BufferedReader? = null
-    private val readExec = Executors.newCachedThreadPool()
+    private var consecutiveTimeouts = 0
+    private val readExec = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "SuShell-Reader").apply { isDaemon = true }
+    }
+
+    @Synchronized
+    fun forceReset() {
+        resetLocked()
+    }
 
     @Synchronized
     fun exec(cmd: String, timeoutMs: Long = 15_000L): String {
@@ -62,7 +70,7 @@ object SuShell {
             writer!!.flush()
 
             // Hard per-command timeout: prevents ANY hung root command (screencap/dumpsys/pm)
-            // from deadlocking the entire app for 10+ minutes!
+            // from deadlocking the entire app over long 24/7 runs!
             val fut = readExec.submit<String> {
                 val sb = StringBuilder()
                 while (true) {
@@ -73,10 +81,17 @@ object SuShell {
                 sb.toString().trim()
             }
             try {
-                fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+                val res = fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+                consecutiveTimeouts = 0
+                res
             } catch (_: TimeoutException) {
-                fut.cancel(true)
+                consecutiveTimeouts++
+                // Forcibly kill hung `su` & close streams FIRST so blocked readLine() exits immediately!
                 resetLocked()
+                fut.cancel(true)
+                if (consecutiveTimeouts >= 2) {
+                    PilotCore.log("[SELF-HEAL] Respawned hung root shell after ${consecutiveTimeouts}x timeout")
+                }
                 ""
             }
         }.getOrElse {
@@ -86,12 +101,20 @@ object SuShell {
     }
 
     private fun resetLocked() {
-        runCatching { writer?.close() }
-        runCatching { reader?.close() }
-        runCatching { proc?.destroy() }
-        writer = null
-        reader = null
+        val p = proc
         proc = null
+        val w = writer
+        writer = null
+        val r = reader
+        reader = null
+        runCatching { w?.close() }
+        runCatching { r?.close() }
+        runCatching { p?.inputStream?.close() }
+        runCatching { p?.outputStream?.close() }
+        runCatching { p?.errorStream?.close() }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 26) p?.destroyForcibly() else p?.destroy()
+        }
     }
 
     fun execLines(cmd: String): List<String> =
@@ -434,7 +457,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.7.7"
+    const val APP_VERSION = "v1.8.0"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -2108,8 +2131,12 @@ class PilotService : Service() {
     }
     private var hub: HubClient? = null
     private var wl: PowerManager.WakeLock? = null
-    private val syncExec = Executors.newScheduledThreadPool(2)
-    private val bridgePool = Executors.newFixedThreadPool(4)
+    private val syncExec = Executors.newScheduledThreadPool(4) { r ->
+        Thread(r, "Pilot-Sync").apply { isDaemon = true }
+    }
+    private val bridgePool = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "Pilot-Bridge").apply { isDaemon = true }
+    }
     private var localServer: ServerSocket? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -2254,6 +2281,12 @@ class PilotService : Service() {
         syncExec.scheduleAtFixedRate({
             PilotCore.touchHeartbeat()
         }, 1, 2, TimeUnit.SECONDS)
+
+        // 24/7 Liveness Self-Healer: if Rejoiner's watchdog or launch executor ever stalls >90s,
+        // automatically resets hung SuShell / wedged threads and resumes monitoring seamlessly!
+        syncExec.scheduleAtFixedRate({
+            runCatching { Rejoiner.checkAndHealLiveness(this) }
+        }, 30, 30, TimeUnit.SECONDS)
 
         // Passive Delta key link watcher (catches manual staff/user Receive Key clicks even when Rejoiner is off!)
         syncExec.scheduleAtFixedRate({
