@@ -492,8 +492,9 @@ class HubClient(private val ctx: Context) {
 
             "checkstatus" -> {
                 val query = args.optString("account").ifBlank { args.optString("target") }.trim()
-                PilotCore.log("[HUB-CHECKSTATUS] query='${query.ifBlank { "ALL" }}'")
-                val list = PilotCore.scanRbx(ctx)
+                val withScreenshot = args.optBoolean("with_screenshot", false)
+                PilotCore.log("[HUB-CHECKSTATUS] query='${query.ifBlank { "ALL" }}' ss=$withScreenshot")
+                val list = PilotCore.scanRbx(ctx, fastCheck = true)
                 val q = query.lowercase()
                 val candidates = linkedMapOf<String, AccInfo>()
                 list.filter { it.user != "Empty" && it.user.isNotBlank() }.forEach { candidates[it.pkg] = it }
@@ -522,11 +523,11 @@ class HubClient(private val ctx: Context) {
                             true
                         )
                     }
-                    val fullImg = PilotCore.captureFullScreen(ctx)
+                    val fullImg = if (withScreenshot) PilotCore.captureFullScreen(ctx) else null
                     reply(
                         reqId, true,
                         "📊 Fleet Status — $cl (${all.size} account(s))",
-                        "Showing all active/logged accounts and live screen capture.",
+                        if (withScreenshot) "Live full-device screenshot attached." else "Current status — click **📸 Screenshot** below to capture.",
                         0x38BDF8, slotFields, imageFile = fullImg,
                         data = JSONObject().put("slots", buildSlotsJson())
                     )
@@ -549,9 +550,6 @@ class HubClient(private val ctx: Context) {
                 val acc = matches.first()
                 val slot = Rejoiner.slots[acc.pkg]
                 val now = System.currentTimeMillis()
-                val (shotImg, modeLabel) = PilotCore.captureMaximizedCloneScreenshot(ctx, acc.pkg)
-                val fallbackImg = shotImg ?: PilotCore.captureNativeRobloxScreenshot(ctx, acc.pkg, acc.user, timeoutMs = 2_800L)
-
                 val pingAgo = if (slot != null && slot.lastPingMs > 0L) "${(now - slot.lastPingMs) / 1000L}s ago" else "N/A"
                 val fields = mutableListOf(
                     Triple("Device", "**$cl**", true),
@@ -563,10 +561,25 @@ class HubClient(private val ctx: Context) {
                 if (!slot?.lastKickReason.isNullOrBlank()) {
                     fields.add(Triple("Last Disconnect", "`${slot?.lastKickReason}`", false))
                 }
-                if (fallbackImg != null) {
+
+                if (!withScreenshot) {
                     reply(
                         reqId, true,
                         "📊 Account Status: ${acc.user}",
+                        "Click **📸 Screenshot** below to maximize `${acc.user}`, capture full screen, and restore back to normal.",
+                        if (acc.status == "ACTIVE") 0x22C55E else 0xF59E0B,
+                        fields,
+                        data = JSONObject().put("pkg", acc.pkg).put("user", acc.user).put("paused", slot?.paused ?: false)
+                    )
+                    return
+                }
+
+                val (shotImg, modeLabel) = PilotCore.captureMaximizedCloneScreenshot(ctx, acc.pkg)
+                val fallbackImg = shotImg ?: PilotCore.captureNativeRobloxScreenshot(ctx, acc.pkg, acc.user, timeoutMs = 2_800L)
+                if (fallbackImg != null) {
+                    reply(
+                        reqId, true,
+                        "📸 Screenshot: ${acc.user}",
                         "Capture mode: **$modeLabel**",
                         0x22C55E, fields, imageFile = fallbackImg,
                         data = JSONObject().put("pkg", acc.pkg).put("user", acc.user).put("paused", slot?.paused ?: false)
@@ -575,7 +588,7 @@ class HubClient(private val ctx: Context) {
                 } else {
                     reply(
                         reqId, true,
-                        "📊 Account Status: ${acc.user} (No Image)",
+                        "📸 Screenshot: ${acc.user} (No Image)",
                         "Could not capture render (`$modeLabel`).",
                         0xF59E0B, fields,
                         data = JSONObject().put("pkg", acc.pkg).put("user", acc.user).put("paused", slot?.paused ?: false)

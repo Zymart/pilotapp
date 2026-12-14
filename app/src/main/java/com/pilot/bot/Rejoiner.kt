@@ -67,9 +67,9 @@ data class RejoinConfig(
     val nousigiKeyPath: String = "",
     val autoGetDeltaKey: Boolean = true,
     val deltaPlatoUrl: String = "",
-    val startupGraceSec: Int = 120,
-    val pingTimeoutSec: Int = 300,
-    val staggerDelaySec: Int = 5
+    val startupGraceSec: Int = 180,
+    val pingTimeoutSec: Int = 360,
+    val staggerDelaySec: Int = 8
 )
 
 object Rejoiner {
@@ -1641,6 +1641,29 @@ object Rejoiner {
         return s
     }
 
+    /**
+     * Built-in Android + Roblox RAM/GPU Optimizer:
+     *   - Disables Android system window/transition/animator scales (zero SurfaceFlinger animation lag).
+     *   - Kills background bloat (Chrome/Play Store/Browser/Gallery) and trims cached memory so 4GB UGPhones
+     *     give maximum RAM & CPU to the Roblox clones.
+     *   - Shields `com.pilot.bot` from LMKD kills (`oom_score_adj=-500`).
+     */
+    fun optimizeDeviceForRoblox() {
+        SuShell.exec(
+            "settings put global window_animation_scale 0 >/dev/null 2>&1; " +
+                "settings put global transition_animation_scale 0 >/dev/null 2>&1; " +
+                "settings put global animator_duration_scale 0 >/dev/null 2>&1; " +
+                "am force-stop com.android.chrome >/dev/null 2>&1; " +
+                "am force-stop com.android.browser >/dev/null 2>&1; " +
+                "am force-stop com.android.vending >/dev/null 2>&1; " +
+                "am force-stop com.android.gallery3d >/dev/null 2>&1; " +
+                "am force-stop com.google.android.youtube >/dev/null 2>&1; " +
+                "for _p in \$(pidof com.pilot.bot 2>/dev/null); do echo -500 > /proc/\$_p/oom_score_adj 2>/dev/null; done; " +
+                "sync 2>/dev/null; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null",
+            timeoutMs = 10_000L
+        )
+    }
+
     fun start(ctx: Context) {
         val appCtx = ctx.applicationContext
         DeltaKeyWatcher.attach(appCtx)
@@ -1660,10 +1683,13 @@ object Rejoiner {
         resetLaunchExecutor()
         lastWatchdogTickMs = System.currentTimeMillis()
         PilotCore.clearLogs()
-        PilotCore.log("[REJOINER] ⚡ Starting Auto-Rejoiner (standalone + hub-independent)...")
+        PilotCore.log("[REJOINER] ⚡ Starting Auto-Rejoiner + Built-in RAM/FPS Optimizer...")
 
-        // Deploy bridge Lua in background so clone launching starts in <1s without waiting!
-        Thread { runCatching { deployBridgeLua(appCtx, cfg) } }.apply { isDaemon = true; start() }
+        // Run device optimizer & deploy bridge Lua in background so launches start fast with maximum free RAM!
+        Thread {
+            runCatching { optimizeDeviceForRoblox() }
+            runCatching { deployBridgeLua(appCtx, cfg) }
+        }.apply { isDaemon = true; start() }
 
         spawnWatchdogLoop(appCtx, gen, runInitialAttach = true)
     }
@@ -1679,9 +1705,14 @@ object Rejoiner {
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
                 lastWatchdogTickMs = System.currentTimeMillis()
-                if (!sleepWhileActive(2_000L, gen)) break
+                // Calm 4s tick interval (cuts background root/CPU overhead in half vs 2s!)
+                if (!sleepWhileActive(4_000L, gen)) break
                 val nowLoop = System.currentTimeMillis()
                 lastWatchdogTickMs = nowLoop
+                // Periodic RAM cache trim every ~15 minutes (225 ticks * 4s = 900s)
+                if (tickCount > 0 && tickCount % 225 == 0) {
+                    runCatching { SuShell.exec("echo 3 > /proc/sys/vm/drop_caches 2>/dev/null", timeoutMs = 4_000L) }
+                }
                 // Self-healing #1: recover if DeltaKeyWatcher ever hangs for > 3 minutes
                 if (DeltaKeyWatcher.isFetchingStuck()) {
                     PilotCore.log("[SELF-HEAL] DeltaKeyWatcher hung >3m — resetting so Rejoiner can recover!")
@@ -1794,13 +1825,15 @@ object Rejoiner {
             }
         }
 
-        // Shared single `dumpsys window windows` pass every 3rd tick (6s):
-        // ONLY trust output if `Window #` blocks are actually present (never treat a truncated/failed
-        // dumpsys as "zero windows"!). Matches any real Roblox window or minimized overlay icon while
-        // ignoring ghost `ActivityProtocolLaunch` trampolines.
-        val checkWindowsThisTick = (tickCount % 3 == 0)
-        val liveWindowPkgs: Set<String>? = if (checkWindowsThisTick) {
-            val winDump = SuShell.exec("dumpsys window windows 2>/dev/null")
+        // Lightweight `dumpsys window windows` pass ONLY every ~40s (tickCount % 10 == 0) AND ONLY if at
+        // least one running clone has low RAM (< 320MB) & no fresh Lua ping! (Zero WindowManager overhead when healthy!)
+        val needLowRamWindowCheck = (tickCount % 10 == 0) && list.any { s ->
+            !s.paused && liveMemMap.containsKey(s.pkg) &&
+                (liveMemMap[s.pkg] ?: 0) < 320 &&
+                !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 120_000L)
+        }
+        val liveWindowPkgs: Set<String>? = if (needLowRamWindowCheck) {
+            val winDump = SuShell.exec("dumpsys window windows 2>/dev/null", timeoutMs = 8_000L)
             if (winDump.length < 400 || !winDump.contains("Window #")) null else {
                 val found = HashSet<String>()
                 val pkgLineRx = Regex("""\b(com\.roblox\.clie[a-zA-Z0-9._]*)\b""")
@@ -1820,21 +1853,23 @@ object Rejoiner {
             s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 180_000L
         }
 
-        // Shared visual Disconnected-modal check every 8th tick (~16s) across ALL live running clones:
-        // Catches Error 267 ("Game failed to load, please rejoin!"), Error 277/278/279/524/529 EVEN if
-        // Delta never loaded `pilot_bridge.lua` and even while RAM is still > 1,000 MB!
-        val visualDcPkgs: Set<String> = if (tickCount % 8 == 0) {
+        // ZERO-LAG visual Disconnected-modal check: runs ONLY once every ~92s (tickCount % 23 == 0) AND ONLY
+        // for clones that have NOT sent a Lua bridge ping in the last 45s (when clones are healthy & pinging,
+        // `screencap -p` runs ZERO times -> zero SurfaceFlinger stutter!).
+        val visualDcPkgs: Set<String> = if (tickCount > 0 && tickCount % 23 == 0) {
             val scanTargets = list.filter { s ->
                 !s.paused && !s.launchPending &&
                     liveMemMap.containsKey(s.pkg) &&
-                    (now - s.lastLaunchMs) >= 25_000L &&
-                    now >= s.teleportGraceUntilMs
+                    (now - s.lastLaunchMs) >= 60_000L &&
+                    now >= s.teleportGraceUntilMs &&
+                    !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L)
             }
             if (scanTargets.isNotEmpty()) scanClonesShowingDisconnectedModal(ctx, scanTargets) else emptySet()
         } else emptySet()
 
-        val startupGraceMs = cfg.startupGraceSec.coerceIn(120, 360) * 1000L
-        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(180, 600) * 1000L
+        // Generous 180s+ startup/load grace so slow/laggy 4-clone UGPhones NEVER get cut off mid-load!
+        val startupGraceMs = cfg.startupGraceSec.coerceIn(180, 420) * 1000L
+        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(240, 600) * 1000L
 
         for (slot in list) {
             if (!isBotActive(gen) || isPaused() || DeltaKeyWatcher.isFetching()) return
@@ -1950,10 +1985,11 @@ object Rejoiner {
                 slot.noWindowTicks = 0
             }
 
-            // Visual Disconnected-modal OR per-PID/log-file disconnect check (runs after just 25s so
-            // Error 267 "Game failed to load, please rejoin!" is caught immediately even during startup grace!)
+            // Visual Disconnected-modal OR per-PID/log-file disconnect check:
+            // Skip logcat/log-file polling for clones actively pinging within 30s (Lua bridge catches kicks in <2s!).
             val visualDcHit = slot.pkg in visualDcPkgs
-            val runLogErrCheck = visualDcHit || (tickCount % 5 == 0 && sinceLaunch >= 25_000L && now >= slot.teleportGraceUntilMs)
+            val recentlyPinged = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 30_000L
+            val runLogErrCheck = visualDcHit || (!recentlyPinged && tickCount % 7 == 0 && sinceLaunch >= 45_000L && now >= slot.teleportGraceUntilMs)
             if (runLogErrCheck) {
                 val pidErr = detectOnScreenErrorForSlot(slot.pkg, pidNow, slot.lastLaunchMs)
                     ?: if (visualDcHit) ("267" to "Disconnected popup detected on screen (Leave / Reconnect dialog)") else null
@@ -2000,20 +2036,33 @@ object Rejoiner {
 
             if (now < slot.teleportGraceUntilMs) continue
 
+            // UNIVERSAL FREEZE DETECTOR (runs BEFORE hasFreshPing & Presence API so a hard-frozen
+            // Roblox clone is ALWAYS killed & rejoined individually within ~60s!):
+            //   - 15 frozen ticks (~60s of 0-1 CPU ticks) -> OS-level hard freeze/hang
+            //   - 20 zero-FPS pings + 8 frozen ticks (~32s) -> render freeze
+            val isHardFrozen = sinceLaunch >= 60_000L && slot.lastCpuTicks > 0L && slot.frozenTicks >= 15
+            val isRenderFrozen = sinceLaunch >= 60_000L && !cfg.render3dOff && slot.zeroFpsPings >= 20 && slot.frozenTicks >= 8
+            if (isHardFrozen || isRenderFrozen) {
+                val reasonDesc = if (isRenderFrozen) {
+                    "Roblox render frozen (0 FPS & 0 CPU for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
+                } else {
+                    "Roblox frozen/hung (0 CPU activity for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
+                }
+                slot.status = "OFFLINE"
+                slot.gameState = "Frozen -> Rejoin"
+                slot.lastKickReason = reasonDesc.take(160)
+                slot.reportedOnline = false
+                slot.frozenTicks = 0
+                slot.zeroFpsPings = 0
+                PilotCore.log("[REJOINER] ${slot.username} frozen ($reasonDesc) -> killing & rejoining ONLY this clone!")
+                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining ONLY frozen clone (cache cleared)")
+                queueStaggeredLaunch(ctx, slot, "Frozen (${slot.frozenTicks * 4}s)", gen, clearCache = true)
+                continue
+            }
+
             val hasFreshPing = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
             if (hasFreshPing) {
                 slot.notInGameChecks = 0
-                if (!cfg.render3dOff && slot.zeroFpsPings >= 60 && slot.frozenTicks >= 30) {
-                    val reasonDesc = "Render frozen (0 FPS for 120s+ & 0 CPU)"
-                    slot.status = "OFFLINE"
-                    slot.gameState = "Frozen (0 FPS)"
-                    slot.lastKickReason = reasonDesc.take(160)
-                    slot.reportedOnline = false
-                    PilotCore.log("[REJOINER] ${slot.username} render frozen -> rejoining")
-                    notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
-                    queueStaggeredLaunch(ctx, slot, "Render frozen (0 FPS)", gen, clearCache = true)
-                    continue
-                }
                 if (!slot.reportedOnline) {
                     slot.reportedOnline = true
                     PilotCore.log("Online Account - ${slot.username} (Bridge)")
@@ -2034,7 +2083,7 @@ object Rejoiner {
             // -> NEVER check/click Receive Key on this clone!
             // -> If this clone NEVER sent even 1 ping since launch after 150s+, Delta failed to inject/load
             //    on this clone -> simply kill ONLY this clone and rejoin it!
-            if (anyCloneActivelyKeyed && slot.lastPingMs < slot.lastLaunchMs && sinceLaunch >= max(startupGraceMs, 180_000L)) {
+            if (anyCloneActivelyKeyed && slot.lastPingMs < slot.lastLaunchMs && sinceLaunch >= max(startupGraceMs, 240_000L)) {
                 val reasonDesc = "No executor ping after ${sinceLaunch / 1000L}s while sibling clone is keyed & active (${slot.memMb}MB)"
                 slot.status = "OFFLINE"
                 slot.reportedOnline = false
@@ -2047,12 +2096,12 @@ object Rejoiner {
             }
 
             // ROBLOX API-FIRST HEALTH CHECK:
-            // Check Roblox's own authenticated Presence API every 30s.
+            // Check Roblox's own authenticated Presence API every 35s.
             //   - presence == 2 (IN-GAME) -> healthy
             //   - presence == 0 while RAM >= 950MB & active CPU -> account privacy hides online status (IN-GAME!)
             //   - presence == -1 (API unavailable) -> keep alive (NEVER false-rejoin!)
-            //   - presence == 1 (Home) or presence == 0 with low RAM (< 950MB) -> warm nudge at 2/4, rejoin at 4/4!
-            if ((now - slot.lastPresenceCheckMs) > 30_000L) {
+            //   - presence == 1 (Home) or presence == 0 with low RAM (< 950MB) -> warm nudges at 2/5 & 4/5, rejoin at 5/5!
+            if ((now - slot.lastPresenceCheckMs) > 35_000L) {
                 slot.lastPresenceCheckMs = now
                 val presence = checkRobloxPresence(slot, requireAuth = true)
                 val looksLiveInGameDespiteZeroPresence = presence == 0 && slot.memMb >= 950 && slot.frozenTicks < 10
@@ -2067,7 +2116,7 @@ object Rejoiner {
                             PilotCore.log("Online Account - ${slot.username} ($tag, ${slot.memMb}MB)")
                         }
                         // ONLY check for Delta Welcome Back card when ZERO clones on this phone are keyed/pinging,
-                        // AFTER 120s+ grace AND clone is confirmed IN-GAME!
+                        // AFTER 180s+ grace AND clone is confirmed IN-GAME!
                         val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
                         if (!anyCloneActivelyKeyed &&
                             cfg.autoGetDeltaKey &&
@@ -2075,7 +2124,7 @@ object Rejoiner {
                             !anyLaunchInFlight &&
                             !DeltaKeyWatcher.isFetching() &&
                             !DeltaKeyWatcher.hasPendingSentLink(ctx) &&
-                            (now - lastAutoDeltaCheckMs) >= 300_000L
+                            (now - lastAutoDeltaCheckMs) >= 360_000L
                         ) {
                             lastAutoDeltaCheckMs = now
                             DeltaKeyWatcher.tryAutoCaptureOnRunningClone(ctx, slot)
@@ -2084,31 +2133,31 @@ object Rejoiner {
                     }
                     presence == 0 || presence == 1 -> {
                         slot.notInGameChecks++
-                        if (slot.notInGameChecks == 2) {
+                        if (slot.notInGameChecks == 2 || slot.notInGameChecks == 4) {
                             // WARM NUDGE FIRST (DO NOT KILL!): if Roblox dropped the cold-start deep link
                             // and landed on Home, sending the direct-join intent into the ALREADY WARM app
                             // joins the game in ~5 seconds without rebooting or losing cache!
                             val deepLink = buildLaunchUri(cfg, slot)
                             if (deepLink.isNotBlank()) {
-                                PilotCore.log("[REJOINER] ${slot.username} on Home/Loading (${slot.memMb}MB) -> sending warm direct-join nudge (no kill!)")
+                                PilotCore.log("[REJOINER] ${slot.username} on Home/Loading (${slot.memMb}MB, ${slot.notInGameChecks}/5) -> sending warm direct-join nudge (no kill!)")
                                 SuShell.exec(buildDirectLaunchShell(slot.pkg, deepLink))
                             }
                             slot.gameState = "Joining Game..."
-                        } else if (slot.notInGameChecks >= 4) {
-                            val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed 4x by Roblox API)"
-                            else "Not in game / Disconnected (${slot.memMb}MB, confirmed 4x by Roblox API)"
+                        } else if (slot.notInGameChecks >= 5) {
+                            val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed 5x by Roblox API)"
+                            else "Not in game / Disconnected (${slot.memMb}MB, confirmed 5x by Roblox API)"
                             slot.status = "OFFLINE"
                             slot.reportedOnline = false
                             slot.notInGameChecks = 0
                             slot.gameState = if (presence == 1) "Stuck on Home" else "Disconnected"
                             slot.lastKickReason = reasonDesc.take(160)
-                            PilotCore.log("[REJOINER] ${slot.username} $reasonDesc -> rejoining!")
+                            PilotCore.log("[REJOINER] ${slot.username} $reasonDesc -> rejoining ONLY this clone!")
                             notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone")
                             // Do NOT wipe cache on simple Home/disconnect rejoin so relaunch stays fast & consistent
                             queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = false)
                             continue
                         } else {
-                            slot.gameState = if (presence == 1) "Joining (${slot.notInGameChecks}/4)..." else "Loading (${slot.notInGameChecks}/4)..."
+                            slot.gameState = if (presence == 1) "Joining (${slot.notInGameChecks}/5)..." else "Loading (${slot.notInGameChecks}/5)..."
                         }
                     }
                     else -> {
@@ -2276,8 +2325,8 @@ object Rejoiner {
 
             if (launchedOk) {
                 if (isBatchItem) {
-                    // Calm 5s stagger between clones so each clone finishes ActivityProtocolLaunch cleanly without CPU/RAM contention!
-                    val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(3, 12) * 1_000L)
+                    // Calm 8s stagger between clones so 4 clones don't fight over CPU/GPU shader compilation at once!
+                    val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(6, 15) * 1_000L)
                     sleepWhileLaunchActive(staggerMs, expectedLaunchGen)
                 } else {
                     // Single-clone rejoin: verify it spawned & warm-nudge if it landed on Home (NEVER kills booting clone!)
@@ -2669,23 +2718,43 @@ object Rejoiner {
                 fpsApplied = true
                 task.spawn(function()
                     pcall(function()
+                        -- Cap FPS to 20 so 4 clones don't starve the virtual GPU trying to render 60 FPS each!
+                        if type(setfpscap) == "function" then
+                            pcall(setfpscap, 20)
+                        end
                         settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
                         Lighting.GlobalShadows = false
                         Lighting.FogEnd = 9e9
                         Lighting.Brightness = 1
+                        pcall(function()
+                            local terrain = workspace:FindFirstChildOfClass("Terrain")
+                            if terrain then
+                                terrain.WaterWaveSize = 0
+                                terrain.WaterWaveSpeed = 0
+                                terrain.WaterReflectance = 0
+                                terrain.WaterTransparency = 0
+                            end
+                        end)
                         for _, v in ipairs(Lighting:GetChildren()) do
-                            if v:IsA("PostEffect") or v:IsA("Atmosphere") then v.Enabled = false end
+                            if v:IsA("PostEffect") or v:IsA("Atmosphere") or v:IsA("BloomEffect") or v:IsA("BlurEffect") or v:IsA("SunRaysEffect") then
+                                v.Enabled = false
+                            end
                         end
                         local list = workspace:GetDescendants()
                         for i = 1, #list do
                             local d = list[i]
-                            if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") then
+                            if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Smoke") or d:IsA("Fire") or d:IsA("Sparkles") then
                                 d.Enabled = false
                             elseif d:IsA("BasePart") then
                                 d.CastShadow = false
+                                d.Material = Enum.Material.SmoothPlastic
+                                d.Reflectance = 0
+                            elseif d:IsA("Decal") or d:IsA("Texture") then
+                                d.Transparency = 1
                             end
-                            if i % 200 == 0 then task.wait() end
+                            if i % 150 == 0 then task.wait() end
                         end
+                        pcall(function() collectgarbage("collect") end)
                     end)
                 end)
             end

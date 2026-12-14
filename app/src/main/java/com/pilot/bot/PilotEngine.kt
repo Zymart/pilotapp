@@ -453,7 +453,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v1.8.2"
+    const val APP_VERSION = "v1.8.3"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -1775,8 +1775,8 @@ object PilotCore {
 
         val info = Rejoiner.getLiveDisplayInfo(c)
         val headerH = info.headerH
-        val origRect = findOuterWindowBounds(pkg)
-            ?: readAppClonerSavedBounds(pkg)
+        val origRect = readAppClonerSavedBounds(pkg)
+            ?: findOuterWindowBounds(pkg)
             ?: Rejoiner.slots[pkg]?.targetBounds
 
         val alreadyFull = origRect == null || (
@@ -1799,18 +1799,20 @@ object PilotCore {
         val maxX = (orig.right - (headerH * 1.40f).toInt()).coerceIn(orig.left + 8, orig.right - headerH - 4)
 
         log("[CHECKSTATUS] Maximizing ${pkg.removePrefix("com.roblox.")} from [${orig.left},${orig.top},${orig.right},${orig.bottom}] via tap ($maxX,$titleY)")
-        // Focus title bar safely first (brings window to top without triggering close/maximize), then tap Maximize [□]
-        SuShell.exec("input tap $titleMidX $titleY")
+        // Focus title bar safely first, then 120ms stationary press on Maximize [□]
+        SuShell.exec("input swipe $titleMidX $titleY $titleMidX $titleY 80")
         runCatching { Thread.sleep(220L) }
-        SuShell.exec("input tap $maxX $titleY")
-        runCatching { Thread.sleep(650L) }
+        SuShell.exec("input swipe $maxX $titleY $maxX $titleY 120")
+        runCatching { Thread.sleep(700L) }
 
-        var maxRect = findOuterWindowBounds(pkg)
+        fun readCurrentBoundsNow(): Rect? = readAppClonerSavedBounds(pkg) ?: findOuterWindowBounds(pkg)
+
+        var maxRect = readCurrentBoundsNow()
         var didMaximize = maxRect != null && (maxRect.width() > orig.width() + 60 || maxRect.height() > orig.height() + 60)
         if (!didMaximize) {
-            SuShell.exec("input tap $maxX $titleY")
-            runCatching { Thread.sleep(650L) }
-            maxRect = findOuterWindowBounds(pkg)
+            SuShell.exec("input swipe $maxX $titleY $maxX $titleY 120")
+            runCatching { Thread.sleep(700L) }
+            maxRect = readCurrentBoundsNow()
             didMaximize = maxRect != null && (maxRect.width() > orig.width() + 60 || maxRect.height() > orig.height() + 60)
         }
 
@@ -1821,21 +1823,34 @@ object PilotCore {
         }
 
         // Let Roblox redraw 1-2 crisp full-screen frames before capturing
-        runCatching { Thread.sleep(380L) }
+        runCatching { Thread.sleep(400L) }
         val rawFile = captureFullScreenRaw(c)
 
-        // Immediately restore the clone back to its exact normal size & position via the same [□] button
+        // Immediately restore the clone back to its exact normal size & position!
+        // When maximized, App Cloner's blue title bar sits directly BELOW the Android status bar
+        // (`y = statusBarH .. statusBarH + headerH`), NOT at `curMax.top - 20 = 6` (which hit the status bar!).
         val curMax = maxRect!!
-        val restY = (curMax.top - (headerH * 0.50f).toInt()).coerceIn(6, info.landH - 6)
-        val restX = (curMax.right - (headerH * 1.40f).toInt()).coerceIn(curMax.left + 8, curMax.right - headerH - 4)
-        SuShell.exec("input tap $restX $restY")
-        runCatching { Thread.sleep(450L) }
-        val afterRect = findOuterWindowBounds(pkg)
-        if (afterRect != null && (afterRect.width() > orig.width() + 60 || afterRect.height() > orig.height() + 60)) {
-            SuShell.exec("input tap $restX $restY")
-            runCatching { Thread.sleep(350L) }
+        val restX = (info.landW - (headerH * 1.40f).toInt()).coerceIn(40, info.landW - headerH - 4)
+        val primaryRestY = (info.statusBarH + (headerH * 0.50f).toInt()).coerceIn(18, info.landH - 12)
+        val altRestY1 = (curMax.top - (headerH * 0.50f).toInt()).coerceIn(18, info.landH - 12)
+        val altRestY2 = (primaryRestY + 14).coerceIn(18, info.landH - 12)
+        val restoreCandidates = listOf(primaryRestY, altRestY1, altRestY2).distinct()
+
+        var restoredOk = false
+        for (ry in restoreCandidates) {
+            SuShell.exec("input swipe $restX $ry $restX $ry 120")
+            runCatching { Thread.sleep(500L) }
+            val after = readCurrentBoundsNow()
+            if (after != null && after.width() <= orig.width() + 60 && after.height() <= orig.height() + 60) {
+                restoredOk = true
+                break
+            }
         }
-        log("[CHECKSTATUS] Restored ${pkg.removePrefix("com.roblox.")} back to normal size & position")
+        // Always ensure saved App Cloner bounds match exact normal tile
+        if (!restoredOk) {
+            Rejoiner.syncAppClonerBounds(pkg, orig)
+        }
+        log("[CHECKSTATUS] Restored ${pkg.removePrefix("com.roblox.")} back to normal size & position (ok=$restoredOk)")
 
         if (rawFile == null) return null to "Capture Failed"
         val outFile = cropToCloneWindow(c, rawFile, pkg, explicitBounds = curMax)
@@ -2284,18 +2299,18 @@ class PilotService : Service() {
             runCatching { Rejoiner.checkAndHealLiveness(this) }
         }, 30, 30, TimeUnit.SECONDS)
 
-        // Passive Delta key link watcher (catches manual staff/user Receive Key clicks even when Rejoiner is off!)
+        // Passive Delta key link watcher (catches manual staff/user Receive Key clicks; skips automatically when keyed!)
         syncExec.scheduleAtFixedRate({
             runCatching { DeltaKeyWatcher.checkPassiveDeltaLink(this) }
-        }, 4, 4, TimeUnit.SECONDS)
+        }, 6, 6, TimeUnit.SECONDS)
 
         var last: List<AccInfo>? = null
         var syncCounter = 0
         syncExec.scheduleAtFixedRate({
             if (Rejoiner.isLaunching() || DeltaKeyWatcher.isFetching()) return@scheduleAtFixedRate
             syncCounter++
-            // Fast local disk scan every 25s (zero HTTP / zero tar lock contention!); full online check every 10th cycle (~4m)
-            val useFast = Rejoiner.isRunning() && (syncCounter % 10 != 0)
+            // Light 60s disk sync while Rejoiner is active (prevents I/O contention with 4 live Roblox clones!)
+            val useFast = Rejoiner.isRunning() && (syncCounter % 6 != 0)
             val cur = PilotCore.scanRbx(this, fastCheck = useFast)
             if (cur != last) {
                 last = cur
@@ -2306,7 +2321,7 @@ class PilotService : Service() {
                     runCatching { hub?.sendHelloOrPing("ping") }
                 }
             }
-        }, 8, 25, TimeUnit.SECONDS)
+        }, 12, 60, TimeUnit.SECONDS)
 
         syncExec.scheduleAtFixedRate({
             AppUpdater.checkAndInstall(this, force = false)

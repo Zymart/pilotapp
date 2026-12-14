@@ -407,7 +407,9 @@ object DeltaKeyWatcher {
     fun checkPassiveDeltaLink(ctx: Context) {
         if (fetching.get()) return
         val now = System.currentTimeMillis()
-        if ((now - lastPassiveCheckMs) < 2_500L) return
+        // If any clone is actively pinging the Lua bridge, Delta is ALREADY keyed — skip heavy dumpsys/logcat polling!
+        if (Rejoiner.lastAnyBridgePingMs > 0L && (now - Rejoiner.lastAnyBridgePingMs) < 120_000L) return
+        if ((now - lastPassiveCheckMs) < 6_000L) return
         lastPassiveCheckMs = now
         val appCtx = ctx.applicationContext
 
@@ -808,10 +810,13 @@ object DeltaKeyWatcher {
                     receiveKeyY = receiveY,
                     blueScore = bestBlueScore
                 )
-                PilotCore.log(
-                    "[DELTA-VISION] Found panel [${bestRunL},${bestT},${bestRunR},${bestB}] (${cardW}x${cardH}) " +
-                        "cx=$cardCx enterY=$enterY contY=$continueY recvY=$receiveY blue=$bestBlueScore"
-                )
+                // Only log genuine Welcome Back panels (silences blue=0 dark-loading-screen spam!)
+                if (bestBlueScore >= 14) {
+                    PilotCore.log(
+                        "[DELTA-VISION] Found panel [${bestRunL},${bestT},${bestRunR},${bestB}] (${cardW}x${cardH}) " +
+                            "cx=$cardCx enterY=$enterY contY=$continueY recvY=$receiveY blue=$bestBlueScore"
+                    )
+                }
                 return coords
             } finally {
                 bmp.recycle()

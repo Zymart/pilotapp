@@ -45,7 +45,10 @@ class NeonFlowClock {
                 }
             }
             if (running && !safeRenderMode) {
-                handler.postDelayed(this, 66L) // 15 FPS cap (smooth & light on Android 10 GPUs)
+                // While Auto-Rejoiner is running Roblox clones on top, drop UI glow redraws to 1 FPS
+                // so SurfaceFlinger & GPU give 100% bandwidth to the Roblox games!
+                val delayMs = if (Rejoiner.isRunning()) 1000L else 66L
+                handler.postDelayed(this, delayMs)
             }
         }
     }
