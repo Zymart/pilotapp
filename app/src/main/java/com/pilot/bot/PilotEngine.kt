@@ -456,7 +456,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v2.0.4"
+    const val APP_VERSION = "v2.0.5"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -1219,7 +1219,7 @@ object PilotCore {
     @Synchronized
     fun installAutoExec(c: Context) {
         Rejoiner.deployBridgeLua(c, Rejoiner.loadConfig(c))
-        log("[AUTOEXEC] Deployed pilot_bridge.lua")
+        log("[AUTOEXEC] Deployed 00_pilot_bridge.lua")
     }
 
     fun collectDeviceSpecs(c: Context): Map<String, String> {

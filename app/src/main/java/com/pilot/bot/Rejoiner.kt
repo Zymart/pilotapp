@@ -2864,10 +2864,12 @@ object Rejoiner {
 
     fun deployBridgeLua(ctx: Context, cfg: RejoinConfig) {
         val lua = """
-            -- Pilot v1.5.0 Bridge
-            if getgenv().__PILOT_BRIDGE_V150 then return end
-            getgenv().__PILOT_BRIDGE_V150 = true
+            -- Pilot v2.0.5 Ultra-Fast Bridge (00_pilot_bridge.lua: runs #1 BEFORE Nousigi, pings instantly in Lobby!)
+            if getgenv().__PILOT_BRIDGE_V205 then return end
+            getgenv().__PILOT_BRIDGE_V205 = true
 
+            -- Spawn immediately so Delta returns in <1ms and NEVER delays Nousigi or any other autoexec script!
+            task.spawn(function()
             local Players = game:GetService("Players")
             local RunService = game:GetService("RunService")
             local GuiService = game:GetService("GuiService")
@@ -2877,12 +2879,20 @@ object Rejoiner {
             local Stats = game:GetService("Stats")
 
             local req = (syn and syn.request) or (http and http.request) or http_request or request
+            if not req then
+                local tReq = os.clock()
+                while not req and (os.clock() - tReq) < 5.0 do
+                    task.wait(0.05)
+                    req = (syn and syn.request) or (http and http.request) or http_request or request
+                end
+            end
             if not req then return end
 
-            if not game:IsLoaded() then
-                pcall(function() game.Loaded:Wait() end)
+            -- DO NOT wait for game:IsLoaded()! Heavy lobbies take 30-90s to stream all meshes and
+            -- Nousigi can teleport to a match before game.Loaded fires. LocalPlayer exists in <1s!
+            while not Players.LocalPlayer do
+                task.wait(0.05)
             end
-            repeat task.wait(0.3) until Players.LocalPlayer
             local lp = Players.LocalPlayer
 
             local function enc(s) return HttpService:UrlEncode(tostring(s or "")) end
@@ -2895,16 +2905,20 @@ object Rejoiner {
                 return pingMs, memMb
             end
 
-            local initPing, initMem = getMetrics()
-            pcall(function()
-                req({
-                    Url = "http://127.0.0.1:8765/ping?user=" .. enc(lp.Name)
-                        .. "&uid=" .. enc(lp.UserId)
-                        .. "&placeId=" .. enc(game.PlaceId)
-                        .. "&jobId=" .. enc(game.JobId)
-                        .. "&fps=60&ping=" .. initPing .. "&mem=" .. initMem .. "&state=In-Game",
-                    Method = "GET"
-                })
+            -- INSTANT Lobby / In-Game ping the exact millisecond LocalPlayer exists!
+            task.spawn(function()
+                local initPing, initMem = getMetrics()
+                local initState = (game.PlaceId == 8304191830) and "Lobby" or "In-Game"
+                pcall(function()
+                    req({
+                        Url = "http://127.0.0.1:8765/ping?user=" .. enc(lp.Name)
+                            .. "&uid=" .. enc(lp.UserId)
+                            .. "&placeId=" .. enc(game.PlaceId)
+                            .. "&jobId=" .. enc(game.JobId)
+                            .. "&fps=60&ping=" .. initPing .. "&mem=" .. initMem .. "&state=" .. enc(initState),
+                        Method = "GET"
+                    })
+                end)
             end)
 
             local function runNativeCapture()
@@ -2990,6 +3004,8 @@ object Rejoiner {
                 if fpsApplied then return end
                 fpsApplied = true
                 task.spawn(function()
+                    -- Defer heavy workspace scan 6s so it NEVER slows initial Lobby ping or Nousigi startup!
+                    task.wait(6)
                     pcall(function()
                         -- Cap FPS to 20 so 4 clones don't starve the virtual GPU trying to render 60 FPS each!
                         if type(setfpscap) == "function" then
@@ -3175,17 +3191,18 @@ object Rejoiner {
                     end
                 end
             end)
+            end) -- end outer task.spawn
         """.trimIndent()
 
-        val tmp = File(ctx.cacheDir, "pilot_bridge.lua")
+        val tmp = File(ctx.cacheDir, "00_pilot_bridge.lua")
         FileOutputStream(tmp).use { it.write(lua.toByteArray(Charsets.UTF_8)) }
         SuShell.exec(
             "for d in /storage/emulated/0/Delta/Autoexecute /storage/emulated/0/Delta/AutoExcecute; do " +
-            "mkdir -p \"${'$'}d\" && cp '${tmp.absolutePath}' \"${'$'}d/pilot_bridge.lua\" && chmod 666 \"${'$'}d/pilot_bridge.lua\"; " +
+            "mkdir -p \"${'$'}d\" && rm -f \"${'$'}d/pilot_bridge.lua\" && cp '${tmp.absolutePath}' \"${'$'}d/00_pilot_bridge.lua\" && chmod 666 \"${'$'}d/00_pilot_bridge.lua\"; " +
             "done; " +
             "for p in \$(pm list packages 2>/dev/null | grep 'com.roblox.clie' | sed 's/package://'); do " +
             "for sub in \"/storage/emulated/0/Android/data/${'$'}p/files/Delta/Autoexecute\" \"/storage/emulated/0/Android/data/${'$'}p/files/Delta/AutoExcecute\"; do " +
-            "mkdir -p \"${'$'}sub\" && cp '${tmp.absolutePath}' \"${'$'}sub/pilot_bridge.lua\" && chmod 666 \"${'$'}sub/pilot_bridge.lua\"; " +
+            "mkdir -p \"${'$'}sub\" && rm -f \"${'$'}sub/pilot_bridge.lua\" && cp '${tmp.absolutePath}' \"${'$'}sub/00_pilot_bridge.lua\" && chmod 666 \"${'$'}sub/00_pilot_bridge.lua\"; " +
             "done; done"
         )
         tmp.delete()
