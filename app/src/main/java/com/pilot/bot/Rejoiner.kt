@@ -1906,15 +1906,20 @@ object Rejoiner {
         PilotCore.clearLogs()
         PilotCore.log("[REJOINER] ⚡ Starting Auto-Rejoiner + Built-in RAM/FPS Optimizer...")
 
-        // Run device optimizer & deploy bridge Lua in background!
-        // (Do NOT blindly trust `license` file mtime on startup — Delta can keep/touch an expired
-        // license file. The 23h timer is only set after Put Delta Key or a proven live Lua bridge ping!)
+        // Run device optimizer in background; bridge Lua is deployed synchronously right before
+        // launch/restart inside spawnWatchdogLoop so new scripts are 100% on disk first!
         Thread {
             runCatching { optimizeDeviceForRoblox() }
-            runCatching { deployBridgeLua(appCtx, cfg) }
         }.apply { isDaemon = true; start() }
 
         spawnWatchdogLoop(appCtx, gen, runInitialAttach = true)
+    }
+
+    private fun getInstalledAppVersionCode(ctx: Context): Long {
+        return runCatching {
+            val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+            if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+        }.getOrDefault(0L)
     }
 
     private fun spawnWatchdogLoop(appCtx: Context, gen: Long, runInitialAttach: Boolean) {
@@ -1922,7 +1927,18 @@ object Rejoiner {
         watchdogThread = Thread({
             if (runInitialAttach) {
                 runCatching { restorePausedState(appCtx) }
-                runCatching { launchMissingAndAttachRunning(appCtx, reason = "Auto-Rejoiner started", alreadyDeployedLua = true) }
+                // Always deploy latest pilot_bridge.lua (and remove legacy 00_pilot_bridge.lua) BEFORE launching!
+                runCatching { deployBridgeLua(appCtx, loadConfig(appCtx)) }
+                val curVer = getInstalledAppVersionCode(appCtx)
+                val prevVer = PilotCore.prefs(appCtx).getLong("last_applied_ver_code", 0L)
+                val justUpdated = curVer > 0L && curVer != prevVer
+                if (justUpdated) {
+                    PilotCore.prefs(appCtx).edit().putLong("last_applied_ver_code", curVer).apply()
+                    PilotCore.log("[REJOINER] 🔄 Update ${PilotCore.APP_VERSION} (#$curVer) detected -> restarting clones so all new systems & scripts apply cleanly!")
+                    runCatching { killAllAndStaggeredRejoin(appCtx, reason = "Applied update ${PilotCore.APP_VERSION}", alreadyDeployedLua = true) }
+                } else {
+                    runCatching { launchMissingAndAttachRunning(appCtx, reason = "Auto-Rejoiner started", alreadyDeployedLua = true) }
+                }
             }
 
             var tickCount = 0

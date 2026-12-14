@@ -358,7 +358,13 @@ object AppUpdater {
                 date +%s > /data/data/com.pilot.bot/files/pilot_heartbeat.ts 2>/dev/null
                 cmd appops set com.pilot.bot SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
                 cmd appops set com.pilot.bot READ_CLIPBOARD allow >/dev/null 2>&1
-                sleep 1
+                if [ "${'$'}install_ok" -eq 1 ]; then
+                  # Force-restart com.pilot.bot cleanly so 100% of new APK code/services boot fresh!
+                  am force-stop com.pilot.bot >/dev/null 2>&1
+                  sleep 1
+                else
+                  sleep 1
+                fi
                 am start-foreground-service -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService $svcActionFlag >/dev/null 2>&1
                 has_rbx=0
                 for f in /proc/[0-9]*/cmdline; do
@@ -456,7 +462,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v2.1.0"
+    const val APP_VERSION = "v2.1.1"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
