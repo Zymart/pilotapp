@@ -1034,15 +1034,21 @@ object Rejoiner {
         val histUser = hp.getString(pkg, "").orEmpty()
         val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
 
-        if (cookie.length >= 40 || hasDiskSession) {
+        // Require a real `.ROBLOSECURITY` cookie (`cookie.length >= 40`) to treat a clone as logged in!
+        // Roblox's "All accounts / Sign in to another account" logout screen deletes `.ROBLOSECURITY`
+        // while leaving old `UserName`/`UserId` behind in `appStorage.json` (`hasDiskSession`), so we
+        // NEVER trust `appStorage.json` alone unless the clone is actively in-game (`memMb >= 950`).
+        val hasCookie = cookie.length >= 40
+        val looksLiveInGameNow = slot.memMb >= 950 && (slot.lastLaunchMs > 0L)
+        if (hasCookie || (hasDiskSession && looksLiveInGameNow)) {
             // fastCheck = true is 100% LOCAL & INSTANT (<30ms) — NEVER blocks startup/launches on HTTP!
             // Online cookie validation only runs on full scans (fastCheck = false) and is cached for 5 minutes.
-            val cachedOk = cookie.length >= 40 && cached != null && cached.first == cookie && (now - cached.third) < 300_000L
-            val skipNet = fastCheck || cookie.length < 40 || cachedOk
+            val cachedOk = hasCookie && cached != null && cached.first == cookie && (now - cached.third) < 300_000L
+            val skipNet = fastCheck || !hasCookie || cachedOk
 
             var explicitRevoked = false
             var netUser: String? = null
-            if (!skipNet && cookie.length >= 40) {
+            if (!skipNet && hasCookie) {
                 var allRevoked = true
                 for (cand in candidates) {
                     val outcome = SessionVault.validateCookieDetailed(cand)
@@ -1069,33 +1075,22 @@ object Rejoiner {
                 netUser = cached?.second
             }
 
-            if (explicitRevoked && !hasDiskSession) {
-                slot.logoutStrikes++
-                if (slot.status == "ACTIVE" && slot.logoutStrikes < 3) {
-                    return true
-                }
-                slot.logoutStrikes = 0
-                SessionVault.deleteVault(ctx, pkg)
-                val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
-                handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Session expired or logged out")
-                return false
-            }
-            if (explicitRevoked && hasDiskSession) {
-                // Roblox's "All accounts / Sign in to another account" logout screen leaves old UserName/UserId
-                // in appStorage.json even after all cookies are revoked! If cookies fail 3 full scans in a row
-                // AND the clone is not live in-game (no recent Lua ping & RAM < 950MB), treat as LOGGED OUT!
+            if (explicitRevoked) {
                 cookieCheckCache.remove(pkg)
                 val hasLivePing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < 120_000L
                 if (!hasLivePing && slot.memMb < 950) {
                     slot.logoutStrikes++
-                    if (slot.logoutStrikes >= 3) {
-                        slot.logoutStrikes = 0
-                        SessionVault.deleteVault(ctx, pkg)
-                        val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
-                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (cookies revoked)")
-                        return false
+                    if (slot.logoutStrikes < 2 && slot.status == "ACTIVE") {
+                        // Return BEFORE resetting logoutStrikes so strike #2 immediately logs out & kills ONLY this clone!
+                        return true
                     }
+                    slot.logoutStrikes = 0
+                    SessionVault.deleteVault(ctx, pkg)
+                    val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
+                    handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (cookies revoked)")
+                    return false
                 }
+                return true
             }
 
             val resolvedUser = netUser?.takeIf { it.isNotEmpty() }
@@ -1116,7 +1111,7 @@ object Rejoiner {
                 if (prevStatus == "LOGGED_OUT" || prevStatus == "REVOKED" || prevStatus == "EMPTY") {
                     PilotCore.onSlotsChanged?.invoke()
                 }
-                if (!fastCheck && cookie.length >= 40) {
+                if (!fastCheck && hasCookie) {
                     SessionVault.snapshot(ctx, pkg, resolvedUser)
                 }
                 return true
@@ -1125,8 +1120,8 @@ object Rejoiner {
             cookieCheckCache.remove(pkg)
         }
 
-        // Only attempt Vault restore when Auto-Rejoiner is running or if no active UI login is in progress
-        if (cookie.length < 40 && !hasDiskSession && isRunning() && !pausedGlobal.get() && !DeltaKeyWatcher.isFetching()) {
+        // Only attempt Vault restore when Auto-Rejoiner is running and no cookie exists on disk
+        if (!hasCookie && isRunning() && !pausedGlobal.get() && !DeltaKeyWatcher.isFetching()) {
             val (res, restoredUser) = SessionVault.tryRestore(ctx, pkg)
             when (res) {
                 SessionVault.RestoreResult.RESTORED -> {
@@ -2023,6 +2018,14 @@ object Rejoiner {
                         queueStaggeredLaunch(ctx, slot, "Disconnected ($code)", gen, clearCache = true)
                         continue
                     }
+                }
+            }
+
+            // Live logout check for low-RAM unpinged clones (catches Roblox "All accounts / Sign in" logout
+            // screen within ~30-60s, kills ONLY the signed-out clone, and removes it from console!)
+            if (tickCount % 8 == 0 && sinceLaunch >= 35_000L && slot.memMb in 1..850 && !recentlyPinged) {
+                if (!hasLoggedInAccount(ctx, slot.pkg, fastCheck = false)) {
+                    continue
                 }
             }
 
