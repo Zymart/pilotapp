@@ -1533,8 +1533,9 @@ object Rejoiner {
      * positives where Clone 1's old disconnect log would falsely trigger Clone 2 & Clone 3!).
      */
     private val REAL_DISCONNECT_CODES = setOf(
-        "256", "260", "262", "266", "267", "268", "273", "274",
-        "277", "278", "279", "280", "291", "292", "524", "529", "772", "773"
+        "256", "260", "262", "264", "266", "267", "268", "272", "273", "274", "275",
+        "277", "278", "279", "280", "284", "285", "290", "291", "292", "304",
+        "517", "522", "523", "524", "528", "529", "610", "769", "770", "771", "772", "773"
     )
 
     private fun detectOnScreenErrorForSlot(pkg: String, pid: Int = 0, launchMs: Long = 0L): Pair<String, String>? {
@@ -1566,7 +1567,7 @@ object Rejoiner {
                 "if [ -n \"\$f\" ]; then " +
                 "mt=\$(stat -c %Y \"\$f\" 2>/dev/null || echo 0); " +
                 "if [ \"\$mt\" -ge $launchEpochSec ]; then " +
-                "tail -n 60 \"\$f\" 2>/dev/null | grep -iE 'Error Code:|ErrorCode|kicked|failed to load|Connection lost|Disconnected|Lost connection' | tail -n 6; " +
+                "tail -n 60 \"\$f\" 2>/dev/null | grep -iE 'Error Code:|ErrorCode|kicked|failed to load|Connection lost|Disconnected|Lost connection|corrupted|already full|unexpected error|please rejoin' | tail -n 6; " +
                 "fi; fi"
         )
         if (logOut.isNotBlank()) {
@@ -1576,10 +1577,14 @@ object Rejoiner {
                 return code to line
             }
             if (logOut.contains("failed to load", ignoreCase = true) ||
-                logOut.contains("You have been kicked", ignoreCase = true)
+                logOut.contains("You have been kicked", ignoreCase = true) ||
+                logOut.contains("already full", ignoreCase = true) ||
+                logOut.contains("corrupted files", ignoreCase = true) ||
+                logOut.contains("please rejoin", ignoreCase = true)
             ) {
                 val line = logOut.lines().lastOrNull().orEmpty().take(160)
-                return "267" to line
+                val inferred = if (logOut.contains("corrupted", ignoreCase = true)) "304" else "267"
+                return inferred to line
             }
         }
         return null
@@ -1793,7 +1798,13 @@ object Rejoiner {
             return
         }
         val slot = slots.values.firstOrNull { it.username.equals(user, ignoreCase = true) } ?: return
-        if (System.currentTimeMillis() < slot.teleportGraceUntilMs && cleanCode.equals("PROMPT", true)) {
+        val lowMsg = cleanMsg.lowercase()
+        val isRealKickMsg = lowMsg.contains("kicked") || lowMsg.contains("disconnected") ||
+            lowMsg.contains("already full") || lowMsg.contains("failed to load") ||
+            lowMsg.contains("lost connection") || lowMsg.contains("corrupted") ||
+            lowMsg.contains("please rejoin") || lowMsg.contains("unexpected error") ||
+            lowMsg.contains("20 minutes") || lowMsg.contains("shut down")
+        if (System.currentTimeMillis() < slot.teleportGraceUntilMs && cleanCode.equals("PROMPT", true) && !isRealKickMsg) {
             PilotCore.log("[REJOINER] Ignored transient prompt for $user during teleport grace ($cleanMsg)")
             return
         }
@@ -1829,8 +1840,9 @@ object Rejoiner {
                     cleanMsg.contains("failed to load", true)
                 val isAfkKick = cleanCode == "278" || cleanMsg.contains("20 minutes", true) || cleanMsg.contains("idle", true)
                 val shouldClearCache = cleanCode in setOf(
-                    "256", "260", "262", "266", "267", "274", "277", "278", "279",
-                    "291", "292", "524", "529", "772", "773", "PROMPT"
+                    "256", "260", "262", "264", "266", "267", "272", "274", "275", "277", "278", "279",
+                    "284", "285", "290", "291", "292", "304", "517", "522", "523", "524", "528", "529",
+                    "610", "769", "770", "771", "772", "773", "PROMPT"
                 ) || isDataOrModKick || isAfkKick
                 val actionLabel = when {
                     isAfkKick -> "Auto-rejoining after 20m AFK kick (cache cleared)"
@@ -2100,18 +2112,19 @@ object Rejoiner {
             s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 180_000L
         }
 
-        // Shared visual Disconnected-modal + Frozen-frame scanner: runs ONE screencap every ~48s (tickCount % 12 == 0)
-        // across ALL live clones (catches Error 256/267/277/278/279 popups EVEN if Lua still pings, AND catches
-        // frozen "Travelling to..." screens across 2 consecutive scans = ~96s!). Skipped while waiting for Delta Key.
-        val (visualDcPkgs, visualFrozenPkgs) = if (tickCount > 0 && tickCount % 12 == 0 && !DeltaKeyWatcher.hasPendingSentLink(ctx)) {
+        // Shared visual Disconnected-modal + Frozen-frame scanner: runs ONE screencap every ~32s (tickCount % 8 == 0)
+        // across ALL live clones (catches Error 256/267/277/278/279/304 & "game is already full" popups EVEN during
+        // teleport grace or while Lua still pings, AND catches frozen "Travelling to..." screens across 2 scans = ~64s!).
+        val (visualDcPkgs, visualFrozenPkgs) = if (tickCount > 0 && tickCount % 8 == 0 && !DeltaKeyWatcher.hasPendingSentLink(ctx)) {
             val scanTargets = list.filter { s ->
                 !s.paused && !s.launchPending &&
                     liveMemMap.containsKey(s.pkg) &&
-                    (now - s.lastLaunchMs) >= 45_000L &&
-                    now >= s.teleportGraceUntilMs
+                    (now - s.lastLaunchMs) >= 30_000L
             }
             val unpingedSet = scanTargets.filter { s ->
-                !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L)
+                now >= s.teleportGraceUntilMs &&
+                    (now - s.lastLaunchMs) >= 60_000L &&
+                    !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L)
             }.map { it.pkg }.toSet()
             if (scanTargets.isNotEmpty()) scanClonesVisualHealth(ctx, scanTargets, unpingedSet)
             else emptySet<String>() to emptySet()
@@ -3192,6 +3205,11 @@ object Rejoiner {
                             or string.find(low, "lost connection", 1, true)
                             or string.find(low, "unknown error", 1, true)
                             or string.find(low, "please reconnect", 1, true)
+                            or string.find(low, "please rejoin", 1, true)
+                            or string.find(low, "already full", 1, true)
+                            or string.find(low, "unexpected error", 1, true)
+                            or string.find(low, "corrupted", 1, true)
+                            or string.find(low, "reinstall", 1, true)
                             or string.find(low, "failed to load", 1, true)
                             or string.find(low, "data", 1, true) and string.find(low, "rejoin", 1, true)
                             or string.find(low, "moderator", 1, true)
