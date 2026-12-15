@@ -57,6 +57,7 @@ data class CloneSlot(
     @Volatile var lastNoPingRejoinResetMs: Long = 0L,
     @Volatile var lastLogoutStrikeMs: Long = 0L,
     @Volatile var dcModalStrikes: Int = 0,
+    @Volatile var homeScreenStrikes: Int = 0,
     @Volatile var targetBounds: Rect? = null
 )
 
@@ -1674,20 +1675,70 @@ object Rejoiner {
     }
 
     /**
-     * Captures ONE shared screen bitmap and returns ONLY clone packages confirmed showing Roblox's
-     * gray `#393B3D` + bright-white `[ Leave ]` / `[ Reconnect ]` Disconnected modal across 2 consecutive
-     * scans (~80s) — ZERO false positives on 3D gameplay, lag, or unexecuted Delta!
+     * Detects Roblox Light-Mode Home screen (`#FFFFFF` / `#F2F4F5` white background & friend strip)
+     * inside a clone's content box — empirically verified: Home scores 0.494 white / 0.485 whiteRows,
+     * while live 3D game screens score 0.000 / 0.000!
+     */
+    private fun detectRobloxLightHomeInBitmap(bmp: android.graphics.Bitmap, box: Rect): Boolean {
+        val bL = box.left.coerceIn(0, bmp.width - 2)
+        val bT = box.top.coerceIn(0, bmp.height - 2)
+        val bR = box.right.coerceIn(bL + 2, bmp.width)
+        val bB = box.bottom.coerceIn(bT + 2, bmp.height)
+        val bW = bR - bL
+        val bH = bB - bT
+        if (bW < 180 || bH < 100) return false
+
+        var white = 0
+        var tot = 0
+        var whiteRows = 0
+        var totRows = 0
+        var y = bT
+        while (y < bB) {
+            var rw = 0
+            var rt = 0
+            var x = bL
+            while (x < bR) {
+                val px = bmp.getPixel(x, y)
+                val r = android.graphics.Color.red(px)
+                val g = android.graphics.Color.green(px)
+                val b = android.graphics.Color.blue(px)
+                tot++
+                rt++
+                if (r >= 232 && g >= 232 && b >= 232) {
+                    white++
+                    rw++
+                }
+                x += 4
+            }
+            totRows++
+            if (rt > 0 && rw.toFloat() / rt.toFloat() >= 0.45f) whiteRows++
+            y += 4
+        }
+        val whitePct = if (tot > 0) white.toFloat() / tot.toFloat() else 0f
+        val whiteRowFrac = if (totRows > 0) whiteRows.toFloat() / totRows.toFloat() else 0f
+        return whitePct >= 0.34f && whiteRowFrac >= 0.32f
+    }
+
+    /**
+     * Captures ONE shared screen bitmap and returns:
+     *   - first: clone packages confirmed showing Roblox's gray `#393B3D` + bright-white Disconnected modal (2x = ~80s)
+     *   - second: unpinged clone packages showing Light-Mode Roblox Home screen (strike 1 = warm nudge, strike 2 = rejoin!)
      */
     private fun scanClonesShowingDisconnectedModal(
         ctx: Context,
-        allLiveCandidates: List<CloneSlot>
-    ): Set<String> {
-        if (allLiveCandidates.isEmpty()) return emptySet()
+        allLiveCandidates: List<CloneSlot>,
+        unpingedPkgs: Set<String>
+    ): Pair<Set<String>, Pair<Set<String>, Set<String>>> {
+        val emptyRes = emptySet<String>() to (emptySet<String>() to emptySet<String>())
+        if (allLiveCandidates.isEmpty()) return emptyRes
         // Never scan when our own console app or launcher is covering the screen!
         val focusOut = SuShell.exec("dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4")
         if (focusOut.contains("com.pilot.bot")) {
-            allLiveCandidates.forEach { it.dcModalStrikes = 0 }
-            return emptySet()
+            allLiveCandidates.forEach {
+                it.dcModalStrikes = 0
+                it.homeScreenStrikes = 0
+            }
+            return emptyRes
         }
         val ts = System.nanoTime()
         val tmpPath = "/data/local/tmp/pilot_dcscan_$ts.png"
@@ -1698,10 +1749,12 @@ object Rejoiner {
                     "if [ -s '$tmpPath' ]; then cp '$tmpPath' '${localFile.absolutePath}' && chmod 666 '${localFile.absolutePath}'; fi; " +
                     "rm -f '$tmpPath'"
             )
-            if (!localFile.exists() || localFile.length() < 1024L) return emptySet()
-            val bmp = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath) ?: return emptySet()
+            if (!localFile.exists() || localFile.length() < 1024L) return emptyRes
+            val bmp = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath) ?: return emptyRes
             try {
                 val dcHits = HashSet<String>()
+                val homeNudgeHits = HashSet<String>()
+                val homeRejoinHits = HashSet<String>()
                 for (slot in allLiveCandidates) {
                     val liveBox = PilotCore.findLiveActivityWindowBounds(slot.pkg)
                     val targetBox = slot.targetBounds
@@ -1716,20 +1769,36 @@ object Rejoiner {
                     }
                     if (detectDisconnectedModalInBitmap(bmp, box)) {
                         slot.dcModalStrikes++
+                        slot.homeScreenStrikes = 0
                         if (slot.dcModalStrikes >= 2) {
                             dcHits.add(slot.pkg)
                             slot.dcModalStrikes = 0
                         }
+                        continue
                     } else {
                         slot.dcModalStrikes = 0
                     }
+
+                    if (slot.pkg in unpingedPkgs && detectRobloxLightHomeInBitmap(bmp, box)) {
+                        slot.homeScreenStrikes++
+                        slot.gameState = "Roblox Home (${slot.memMb}MB)"
+                        slot.reportedOnline = false
+                        if (slot.homeScreenStrikes == 1) {
+                            homeNudgeHits.add(slot.pkg)
+                        } else if (slot.homeScreenStrikes >= 2) {
+                            homeRejoinHits.add(slot.pkg)
+                            slot.homeScreenStrikes = 0
+                        }
+                    } else {
+                        slot.homeScreenStrikes = 0
+                    }
                 }
-                return dcHits
+                return dcHits to (homeNudgeHits to homeRejoinHits)
             } finally {
                 bmp.recycle()
             }
         } catch (_: Throwable) {
-            return emptySet()
+            return emptyRes
         } finally {
             runCatching { localFile.delete() }
         }
@@ -2092,17 +2161,24 @@ object Rejoiner {
             s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 180_000L
         }
 
-        // Shared visual Disconnected-modal scanner ONLY (zero pixel-freeze kills, zero Presence API spam!):
-        // Runs ONE screencap every ~40s (tickCount % 10 == 0) across live clones and requires 2 consecutive
-        // hits (~80s) of Roblox's exact #393B3D + bright-white Leave/Reconnect modal before rejoining.
-        val visualDcPkgs: Set<String> = if (tickCount > 0 && tickCount % 10 == 0 && !DeltaKeyWatcher.hasPendingSentLink(ctx)) {
+        // Shared visual Disconnected-modal + Light-Mode Roblox Home scanner (ZERO pixel-freeze kills!):
+        // Runs ONE screencap every ~40s (tickCount % 10 == 0):
+        //   - Disconnected modal: exact #393B3D + bright-white Leave/Reconnect across 2 consecutive scans (~80s)
+        //   - Light-Mode Roblox Home (even at 1180MB RAM!): unpinged clones with >=34% pure white -> nudge at 1x, rejoin at 2x!
+        val (visualDcPkgs, visualHomePair) = if (tickCount > 0 && tickCount % 10 == 0 && !DeltaKeyWatcher.hasPendingSentLink(ctx)) {
             val scanTargets = list.filter { s ->
                 !s.paused && !s.launchPending &&
                     liveMemMap.containsKey(s.pkg) &&
                     (now - s.lastLaunchMs) >= 45_000L
             }
-            if (scanTargets.isNotEmpty()) scanClonesShowingDisconnectedModal(ctx, scanTargets) else emptySet()
-        } else emptySet()
+            val unpingedHomeCandidates = scanTargets.filter { s ->
+                (now - s.lastLaunchMs) >= 60_000L &&
+                    !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L)
+            }.map { it.pkg }.toSet()
+            if (scanTargets.isNotEmpty()) scanClonesShowingDisconnectedModal(ctx, scanTargets, unpingedHomeCandidates)
+            else emptySet<String>() to (emptySet<String>() to emptySet<String>())
+        } else emptySet<String>() to (emptySet<String>() to emptySet<String>())
+        val (visualHomeNudgePkgs, visualHomeRejoinPkgs) = visualHomePair
 
         // Generous 180s+ startup/load grace so slow/laggy 4-clone UGPhones NEVER get cut off mid-load!
         val startupGraceMs = cfg.startupGraceSec.coerceIn(180, 420) * 1000L
@@ -2257,6 +2333,29 @@ object Rejoiner {
                 return
             }
 
+            // Visual Light-Mode Roblox Home recovery (catches clones stuck on Home EVEN at 1100MB+ RAM!):
+            //   - 1st detection -> 1 gentle warm direct-join deep-link nudge (zero kill!)
+            //   - 2nd consecutive detection (~40s later, still on Home!) -> kill & rejoin ONLY this clone!
+            if (slot.pkg in visualHomeNudgePkgs) {
+                val deepLink = buildLaunchUri(cfg, slot)
+                if (deepLink.isNotBlank() && running.get() && !forceStopped.get() && isBotActive(gen)) {
+                    PilotCore.log("[REJOINER] ${slot.username} visually on Roblox Home (${slot.memMb}MB, 1/2) -> sending warm direct-join nudge (no kill!)")
+                    SuShell.exec(buildDirectLaunchShell(slot.pkg, deepLink))
+                }
+                continue
+            }
+            if (slot.pkg in visualHomeRejoinPkgs) {
+                val reasonDesc = "Stuck on Roblox Home screen (${slot.memMb}MB, confirmed visually 2x after nudge)"
+                slot.status = "OFFLINE"
+                slot.gameState = "Stuck on Home"
+                slot.lastKickReason = reasonDesc
+                slot.reportedOnline = false
+                PilotCore.log("[REJOINER] ${slot.username} still on Roblox Home (${slot.memMb}MB, 2/2) -> rejoining ONLY this clone!")
+                notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone stuck on Roblox Home")
+                queueStaggeredLaunch(ctx, slot, "Stuck on Home (Visual)", gen, clearCache = false)
+                continue
+            }
+
             // Visual Disconnected-modal OR per-PID/log-file disconnect check:
             // Skip logcat/log-file polling for clones actively pinging within 30s (Lua bridge catches kicks in <2s!).
             val visualDcHit = slot.pkg in visualDcPkgs
@@ -2363,7 +2462,11 @@ object Rejoiner {
                 val prevMem = slot.lastPresenceMemMb
                 slot.lastPresenceMemMb = slot.memMb
                 val ramActivelyGrowing = prevMem > 0 && slot.memMb >= prevMem + 50
-                val highRamActiveInGame = slot.memMb >= 950 && slot.frozenTicks < 15
+                // Only trust `presence == 1` to override high RAM when THIS clone's own cookie was verified
+                // VALID (when authenticated as yourself, Roblox ALWAYS returns 2 if in-game regardless of privacy!).
+                val hasVerifiedOwnCookie = cookieCheckCache[slot.pkg]?.let { (now - it.third) < 600_000L } == true
+                val verifiedAuthHome = hasVerifiedOwnCookie && presence == 1 && sinceLaunch >= 180_000L && !ramActivelyGrowing
+                val highRamActiveInGame = slot.memMb >= 950 && slot.frozenTicks < 15 && !verifiedAuthHome
 
                 when {
                     presence == 2 || highRamActiveInGame -> {
@@ -2416,9 +2519,9 @@ object Rejoiner {
                     }
                     presence == 0 || presence == 1 -> {
                         slot.notInGameChecks++
-                        if (slot.notInGameChecks == 3 && slot.memMb < 850) {
-                            // ONE gentle warm nudge ONLY for genuinely low-RAM Home screens (< 850MB),
-                            // then give a full 60s grace before checking again!
+                        val canNudgeOrRejoin = (slot.memMb < 850) || verifiedAuthHome
+                        if (slot.notInGameChecks == 3 && canNudgeOrRejoin) {
+                            // ONE gentle warm nudge, then give a full 60s grace before checking again!
                             val deepLink = buildLaunchUri(cfg, slot)
                             if (deepLink.isNotBlank() && running.get() && !forceStopped.get() && isBotActive(gen)) {
                                 PilotCore.log("[REJOINER] ${slot.username} on Home (${slot.memMb}MB, 3/6) -> sending 1 warm direct-join nudge (no kill!)")
@@ -2426,7 +2529,7 @@ object Rejoiner {
                                 slot.lastPresenceCheckMs = now + 25_000L
                             }
                             slot.gameState = "Joining Game..."
-                        } else if (slot.notInGameChecks >= 6 && slot.memMb < 850) {
+                        } else if (slot.notInGameChecks >= 6 && canNudgeOrRejoin) {
                             val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed 6x by Roblox API)"
                             else "Not in game / Disconnected (${slot.memMb}MB, confirmed 6x by Roblox API)"
                             slot.status = "OFFLINE"
