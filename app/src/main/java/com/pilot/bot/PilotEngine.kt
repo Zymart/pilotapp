@@ -462,7 +462,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v2.1.7"
+    const val APP_VERSION = "v2.1.8"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -2108,10 +2108,14 @@ object PilotCore {
         return Rejoiner.arrangeSmartLayout(c, ensureLaunched = true)
     }
 
-    fun fmtLine(idx: Int, a: AccInfo): String {
+    fun fmtLine(idx: Int, a: AccInfo, liveMap: Map<String, Pair<Int, Boolean>>? = null): String {
         val slot = Rejoiner.slots[a.pkg]
         val now = System.currentTimeMillis()
-        val telemetry = if (slot != null && slot.lastPingMs > 0L) {
+        val liveEntry = liveMap?.get(a.pkg)
+        val liveRss = liveEntry?.first ?: slot?.memMb ?: 0
+        val hasWin = liveEntry?.second ?: (liveRss >= 450)
+        val isCloneOpen = liveRss >= 200 && (hasWin || liveRss >= 450)
+        val telemetry = if (isCloneOpen && slot != null && slot.lastPingMs > 0L) {
             val ago = (now - slot.lastPingMs) / 1000L
             " • `${slot.fps} FPS` • `${slot.pingMs}ms` • ping `${ago}s` ago"
         } else ""
@@ -2122,14 +2126,21 @@ object PilotCore {
             else -> ""
         }
         val tag = when (a.status) {
-            "ACTIVE" -> "🟢 *(Running)*$extra$telemetry"
+            "ACTIVE" -> if (isCloneOpen) {
+                "🟢 *(Running • ${liveRss}MB)*$extra$telemetry"
+            } else {
+                "⚫ *(Not Open)*$extra"
+            }
             "LOGGED OUT" -> "🔴 *(Logged Out)*"
             else -> "⚪ *(Empty)*"
         }
         return "`[${idx + 1}]` **${a.user}** $tag — `${a.pkg.removePrefix("com.roblox.")}`"
     }
 
-    fun fmtAll(list: List<AccInfo>) = list.mapIndexed { i, a -> fmtLine(i, a) }.joinToString("\n")
+    fun fmtAll(list: List<AccInfo>): String {
+        val liveMap = Rejoiner.readLiveClonePresenceMap(list.map { it.pkg })
+        return list.mapIndexed { i, a -> fmtLine(i, a, liveMap) }.joinToString("\n")
+    }
 
     fun similarity(s1: String, s2: String): Double {
         val longer = if (s1.length >= s2.length) s1 else s2

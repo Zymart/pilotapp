@@ -1539,11 +1539,19 @@ class MainActivity : Activity() {
         if (safeMode || isOnboardingActive || !::slotMatrixContainer.isInitialized || !::blackCardsContainer.isInitialized) return
         val now = System.currentTimeMillis()
         val slots = Rejoiner.slots.values.sortedBy { it.pkg }
-        val activeCount = slots.count { it.status == "ACTIVE" }
+        val onlineGaugeCount = slots.count { s ->
+            s.status != "LOGGED_OUT" &&
+                s.status != "REVOKED" &&
+                s.status != "EMPTY" &&
+                !s.paused &&
+                s.username.isNotBlank() &&
+                s.memMb >= 200 &&
+                (s.reportedOnline || (s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 60_000L))
+        }
 
         val ramPctVal = readRamPercentFast()
         arcGauge.ramPct = ramPctVal
-        arcGauge.activeSlots = activeCount
+        arcGauge.activeSlots = onlineGaugeCount
         arcGauge.totalSlots = slots.size.coerceAtLeast(1)
 
         val logDump = PilotCore.getLogs().takeLast(80).joinToString("\n").ifBlank { "Waiting for events..." }
@@ -1560,7 +1568,7 @@ class MainActivity : Activity() {
                 s.status != "LOGGED_OUT" && s.status != "REVOKED" && s.status != "EMPTY" && s.username.isNotBlank()
             }
             val onlineDisplayCount = displaySlots.count { s ->
-                s.memMb > 0 && (s.reportedOnline || (s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 60_000L))
+                s.memMb >= 200 && (s.reportedOnline || (s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 60_000L))
             }
             val pauseSuffix = if (Rejoiner.isPaused()) "  ·  PAUSED" else ""
             blackHeaderStatsTv.text = "$onlineDisplayCount/${displaySlots.size} ONLINE  ·  RAM ${ramPctVal.toInt()}%$pauseSuffix"
@@ -1626,7 +1634,7 @@ class MainActivity : Activity() {
     private fun buildLiveSlotCard(s: CloneSlot, now: Long, isBlackout: Boolean): LinearLayout {
         val isLoggedOut = s.status == "LOGGED_OUT" || s.status == "REVOKED"
         val isEmpty = s.status == "EMPTY" && s.username.isBlank()
-        val isOnline = !isLoggedOut && !isEmpty && s.memMb > 0 &&
+        val isOnline = !isLoggedOut && !isEmpty && !s.paused && s.memMb >= 200 &&
             (s.reportedOnline || (s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L))
 
         val accentHex = when {

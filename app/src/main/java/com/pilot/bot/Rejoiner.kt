@@ -183,6 +183,56 @@ object Rejoiner {
         )
         return out.lines().mapNotNull { it.trim().toIntOrNull() }.maxOrNull() ?: 0
     }
+
+    /**
+     * Returns live `(rssMb, hasLiveWindow)` for each requested `com.roblox.clie*` package in ONE fast root call.
+     * Prevents reporting "ONLINE" / "🟢 (Running)" when a clone is closed or only has a tiny AppCloner stub!
+     */
+    fun readLiveClonePresenceMap(pkgs: Collection<String>): Map<String, Pair<Int, Boolean>> {
+        val cleanPkgs = pkgs.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanPkgs.isEmpty()) return emptyMap()
+        val rssLoop = cleanPkgs.joinToString("; ") { p ->
+            "m=0; for pid in \$(pidof '$p' 2>/dev/null); do " +
+                "while read -r k v _; do [ \"\$k\" = 'VmRSS:' ] && { v=\$((v / 1024)); [ \"\$v\" -gt \"\$m\" ] && m=\"\$v\"; break; }; done < /proc/\$pid/status 2>/dev/null; " +
+                "done; echo \"RSS:$p:\$m\""
+        }
+        val out = SuShell.exec(
+            "echo '===RSS==='; $rssLoop; echo '===WIN==='; " +
+                "dumpsys window windows 2>/dev/null | grep -E 'Window #|ActivityNativeMain|ActivitySplash|ActivityProtocolLaunch|APPLICATION_OVERLAY|ty=2038|com\\.roblox\\.clie'; " +
+                "echo '===END==='",
+            timeoutMs = 6_000L
+        )
+        if (!out.contains("===RSS===")) return emptyMap()
+        val rssPart = out.substringAfter("===RSS===", "").substringBefore("===WIN===")
+        val winPart = out.substringAfter("===WIN===", "").substringBefore("===END===")
+
+        val rssMap = HashMap<String, Int>()
+        for (line in rssPart.lines()) {
+            if (!line.startsWith("RSS:")) continue
+            val parts = line.split(':')
+            if (parts.size >= 3) {
+                rssMap[parts[1].trim()] = parts[2].trim().toIntOrNull() ?: 0
+            }
+        }
+        val winPkgs = HashSet<String>()
+        if (winPart.isNotBlank()) {
+            val blocks = winPart.split("Window #")
+            for (b in blocks) {
+                val p = cleanPkgs.firstOrNull { b.contains(it) } ?: continue
+                val isReal = b.contains("ActivityNativeMain") ||
+                    b.contains("ActivitySplash") ||
+                    b.contains("ActivityProtocolLaunch") ||
+                    b.contains("APPLICATION_OVERLAY") ||
+                    b.contains("ty=2038")
+                if (isReal) winPkgs.add(p)
+            }
+        }
+        val result = LinkedHashMap<String, Pair<Int, Boolean>>()
+        for (p in cleanPkgs) {
+            result[p] = (rssMap[p] ?: 0) to (p in winPkgs)
+        }
+        return result
+    }
     private val running = AtomicBoolean(false)
     private val pausedGlobal = AtomicBoolean(false)
     private val pausedForDelta = AtomicBoolean(false)
@@ -2319,10 +2369,19 @@ object Rejoiner {
                         slot.noWindowTicks = 0
                     } else {
                         slot.noWindowTicks++
+                        // Tiny background AppCloner stub with no window is NOT online!
+                        if (slot.memMb < 220) {
+                            slot.reportedOnline = false
+                            slot.fps = 0
+                            slot.pingMs = 0
+                        }
                     }
                 }
             } else {
                 slot.memMb = 0
+                slot.fps = 0
+                slot.pingMs = 0
+                slot.reportedOnline = false
                 slot.lastCpuTicks = -1L
                 slot.frozenTicks = 0
                 slot.noWindowTicks = 0

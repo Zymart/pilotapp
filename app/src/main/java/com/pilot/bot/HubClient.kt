@@ -504,6 +504,42 @@ class HubClient(private val ctx: Context) {
                     }
                 }
                 val all = candidates.values.toList()
+                // Live OS process + window check (<60ms) so a closed clone NEVER reports Online / In-Game!
+                val liveMap = Rejoiner.readLiveClonePresenceMap(all.map { it.pkg })
+                fun describeLiveState(acc: AccInfo, s: CloneSlot?, nowMs: Long): Triple<String, String, Int> {
+                    if (acc.status == "LOGGED OUT" || s?.status == "LOGGED_OUT" || s?.status == "REVOKED") {
+                        return Triple("🔴", "Logged Out", 0xEF4444)
+                    }
+                    if (s?.paused == true) {
+                        return Triple("⏸️", "Paused", 0xF59E0B)
+                    }
+                    val (liveRss, hasWin) = liveMap[acc.pkg] ?: (0 to false)
+                    val isCloneOpen = liveRss >= 200 && (hasWin || liveRss >= 450)
+                    if (!isCloneOpen) {
+                        if (s != null) {
+                            s.memMb = 0
+                            s.fps = 0
+                            s.pingMs = 0
+                            s.reportedOnline = false
+                            if (s.status == "ACTIVE") {
+                                s.gameState = if (Rejoiner.isRunning()) "Closed" else "Not Open"
+                            }
+                        }
+                        val label = if (Rejoiner.isRunning()) "Not Open (Closed)" else "Not Open (Stopped)"
+                        return Triple("⚫", label, 0xEF4444)
+                    }
+                    if (s != null) s.memMb = liveRss
+                    val hasFreshPing = s != null && s.lastPingMs > 0L && (nowMs - s.lastPingMs) < 90_000L
+                    val isInGame = hasFreshPing || liveRss >= 900 || (s?.reportedOnline == true && liveRss >= 450)
+                    return if (isInGame) {
+                        Triple("🟢", "In-Game (${liveRss}MB)", 0x22C55E)
+                    } else {
+                        val gs = s?.gameState?.takeIf {
+                            it.isNotBlank() && !it.equals("Ready", true) && !it.equals("Stopped", true) && !it.equals("Closed", true)
+                        } ?: "Loading / Home"
+                        Triple("🟡", "$gs (${liveRss}MB)", 0xF59E0B)
+                    }
+                }
 
                 if (q.isEmpty() || q == "all") {
                     if (all.isEmpty()) {
@@ -513,13 +549,14 @@ class HubClient(private val ctx: Context) {
                     val now = System.currentTimeMillis()
                     val slotFields = all.take(12).map { acc ->
                         val s = Rejoiner.slots[acc.pkg]
-                        val pingAgo = if (s != null && s.lastPingMs > 0L) "${(now - s.lastPingMs) / 1000L}s ago" else "No ping"
-                        val state = s?.gameState?.ifBlank { acc.status } ?: acc.status
-                        val fpsPing = if (s != null) "${s.fps} FPS • ${s.pingMs}ms • ${s.memMb}MB" else "—"
+                        val (icon, liveState, _) = describeLiveState(acc, s, now)
+                        val isOpenNow = icon == "🟢" || icon == "🟡"
+                        val pingAgo = if (isOpenNow && s != null && s.lastPingMs > 0L) "${(now - s.lastPingMs) / 1000L}s ago" else "No ping"
+                        val fpsPing = if (isOpenNow && s != null) "${s.fps} FPS • ${s.pingMs}ms • ${s.memMb}MB" else "0 FPS • 0ms • 0MB"
                         val errInfo = s?.lastKickReason?.takeIf { it.isNotBlank() }?.let { "\nLast: `$it`" } ?: ""
                         Triple(
-                            "${if (acc.status == "ACTIVE") "🟢" else "🔴"} ${acc.user} (${acc.pkg.removePrefix("com.roblox.")})",
-                            "**$state** • $fpsPing\nPing: `$pingAgo`$errInfo",
+                            "$icon ${acc.user} (${acc.pkg.removePrefix("com.roblox.")})",
+                            "**$liveState** • $fpsPing\nPing: `$pingAgo`$errInfo",
                             true
                         )
                     }
@@ -550,13 +587,15 @@ class HubClient(private val ctx: Context) {
                 val acc = matches.first()
                 val slot = Rejoiner.slots[acc.pkg]
                 val now = System.currentTimeMillis()
-                val pingAgo = if (slot != null && slot.lastPingMs > 0L) "${(now - slot.lastPingMs) / 1000L}s ago" else "N/A"
+                val (statusIcon, liveStateText, statusColor) = describeLiveState(acc, slot, now)
+                val isOpenNow = statusIcon == "🟢" || statusIcon == "🟡"
+                val pingAgo = if (isOpenNow && slot != null && slot.lastPingMs > 0L) "${(now - slot.lastPingMs) / 1000L}s ago" else "N/A"
                 val fields = mutableListOf(
                     Triple("Device", "**$cl**", true),
                     Triple("Slot", "`${acc.pkg.removePrefix("com.roblox.")}`", true),
-                    Triple("Status", "${if (acc.status == "ACTIVE") "🟢" else "🔴"} ${slot?.gameState?.ifBlank { acc.status } ?: acc.status}", true),
+                    Triple("Status", "$statusIcon $liveStateText", true),
                     Triple("Place / Job", "`${slot?.placeId?.ifBlank { "Auto" } ?: "Auto"}` • `${slot?.jobId?.take(10)?.ifBlank { "—" } ?: "—"}`", true),
-                    Triple("FPS / Ping / RAM", "`${slot?.fps ?: 0} FPS` • `${slot?.pingMs ?: 0}ms` • `${slot?.memMb ?: 0}MB` ($pingAgo)", true)
+                    Triple("FPS / Ping / RAM", "`${if (isOpenNow) slot?.fps ?: 0 else 0} FPS` • `${if (isOpenNow) slot?.pingMs ?: 0 else 0}ms` • `${if (isOpenNow) slot?.memMb ?: 0 else 0}MB` ($pingAgo)", true)
                 )
                 if (!slot?.lastKickReason.isNullOrBlank()) {
                     fields.add(Triple("Last Disconnect", "`${slot?.lastKickReason}`", false))
@@ -566,8 +605,12 @@ class HubClient(private val ctx: Context) {
                     reply(
                         reqId, true,
                         "📊 Account Status: ${acc.user}",
-                        "Click **📸 Screenshot** below to maximize `${acc.user}`, capture full screen, and restore back to normal.",
-                        if (acc.status == "ACTIVE") 0x22C55E else 0xF59E0B,
+                        if (isOpenNow) {
+                            "Click **📸 Screenshot** below to maximize `${acc.user}`, capture full screen, and restore back to normal."
+                        } else {
+                            "Clone `${acc.pkg.removePrefix("com.roblox.")}` is **not currently open** on **$cl**."
+                        },
+                        statusColor,
                         fields,
                         data = JSONObject().put("pkg", acc.pkg).put("user", acc.user).put("paused", slot?.paused ?: false)
                     )
