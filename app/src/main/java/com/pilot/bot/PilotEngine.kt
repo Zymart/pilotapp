@@ -462,7 +462,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v2.1.3"
+    const val APP_VERSION = "v2.1.4"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -2230,6 +2230,8 @@ class PilotService : Service() {
                             PilotCore.log("[CORE] Ignored delayed START_REJOIN — user explicitly stopped Auto-Rejoiner")
                             return@runCatching
                         }
+                        // Brief settle so PilotService.onCreate's startup Rejoiner.start() wins cleanly with zero race
+                        runCatching { Thread.sleep(400L) }
                         val cur = Rejoiner.loadConfig(this)
                         if (!cur.enabled) Rejoiner.saveConfig(this, cur.copy(enabled = true))
                         if (!Rejoiner.isRunning()) Rejoiner.start(this)

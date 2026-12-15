@@ -225,12 +225,13 @@ object Rejoiner {
 
         val wd = watchdogThread
         val wdDead = wd == null || !wd.isAlive
-        val wdStuck = lastWatchdogTickMs > 0L && (now - lastWatchdogTickMs) > 90_000L
+        val wdLimitMs = if (launchingNow.get()) 180_000L else 90_000L
+        val wdStuck = lastWatchdogTickMs > 0L && (now - lastWatchdogTickMs) > wdLimitMs
         if (wdDead || wdStuck) {
-            PilotCore.log("[SELF-HEAL] Watchdog ${if (wdDead) "stopped" else "froze >90s"} -> resetting SuShell & reviving watchdog!")
+            PilotCore.log("[SELF-HEAL] Watchdog ${if (wdDead) "stopped" else "froze >${wdLimitMs / 1000L}s"} -> resetting SuShell & reviving watchdog!")
             SuShell.forceReset()
             runCatching { wd?.interrupt() }
-            spawnWatchdogLoop(ctx.applicationContext, sessionGeneration.incrementAndGet(), runInitialAttach = false)
+            spawnWatchdogLoop(ctx.applicationContext, sessionGeneration.incrementAndGet(), runInitialAttach = wdDead)
         }
     }
 
@@ -1952,6 +1953,7 @@ object Rejoiner {
         )
     }
 
+    @Synchronized
     fun start(ctx: Context) {
         val appCtx = ctx.applicationContext
         DeltaKeyWatcher.attach(appCtx)
@@ -1960,13 +1962,16 @@ object Rejoiner {
             PilotCore.log("[REJOINER] Disabled in CONFIG")
             return
         }
+        // CRITICAL: Acquire `running` FIRST before mutating sessionGeneration or any flags!
+        // Previously, concurrent start() calls (PilotService.onCreate + ACTION_START_REJOIN) incremented
+        // sessionGeneration AFTER the first start() began, invalidating its gen and aborting EVERY launch!
+        if (!running.compareAndSet(false, true)) return
         forceStopped.set(false)
         pausedGlobal.set(false)
         pausedForDelta.set(false)
         pausedForDeltaSinceMs = 0L
         launchingNow.set(false)
         val gen = sessionGeneration.incrementAndGet()
-        if (!running.compareAndSet(false, true)) return
 
         resetLaunchExecutor()
         revokedCookies.clear()
@@ -1995,19 +2000,28 @@ object Rejoiner {
         lastWatchdogTickMs = System.currentTimeMillis()
         watchdogThread = Thread({
             if (runInitialAttach) {
+                lastWatchdogTickMs = System.currentTimeMillis()
                 runCatching { restorePausedState(appCtx) }
                 // Always deploy latest pilot_bridge.lua (and remove legacy 00_pilot_bridge.lua) BEFORE launching!
                 runCatching { deployBridgeLua(appCtx, loadConfig(appCtx)) }
+                lastWatchdogTickMs = System.currentTimeMillis()
                 val curVer = getInstalledAppVersionCode(appCtx)
                 val prevVer = PilotCore.prefs(appCtx).getLong("last_applied_ver_code", 0L)
                 val justUpdated = curVer > 0L && curVer != prevVer
                 if (justUpdated) {
                     PilotCore.prefs(appCtx).edit().putLong("last_applied_ver_code", curVer).apply()
+                    // Clear any stale logout locks left over from earlier versions so valid accounts recover cleanly
+                    if (prevVer < 65L) {
+                        ensureLoggedOutLocksLoaded(appCtx)
+                        confirmedLoggedOutLocks.clear()
+                        saveLoggedOutLocks(appCtx)
+                    }
                     PilotCore.log("[REJOINER] 🔄 Update ${PilotCore.APP_VERSION} (#$curVer) detected -> restarting clones so all new systems & scripts apply cleanly!")
                     runCatching { killAllAndStaggeredRejoin(appCtx, reason = "Applied update ${PilotCore.APP_VERSION}", alreadyDeployedLua = true) }
                 } else {
                     runCatching { launchMissingAndAttachRunning(appCtx, reason = "Auto-Rejoiner started", alreadyDeployedLua = true) }
                 }
+                lastWatchdogTickMs = System.currentTimeMillis()
             }
 
             var tickCount = 0
