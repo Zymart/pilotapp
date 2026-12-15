@@ -75,7 +75,7 @@ data class RejoinConfig(
     val deltaPlatoUrl: String = "",
     val startupGraceSec: Int = 210,
     val pingTimeoutSec: Int = 360,
-    val staggerDelaySec: Int = 5
+    val staggerDelaySec: Int = 15
 )
 
 object Rejoiner {
@@ -446,9 +446,9 @@ object Rejoiner {
             nousigiKeyPath = p.getString("rj_nousigi_key_path", "").orEmpty(),
             autoGetDeltaKey = p.getBoolean("rj_auto_delta", true),
             deltaPlatoUrl = p.getString("rj_delta_url", "").orEmpty(),
-            startupGraceSec = p.getInt("rj_startup_grace", 120).coerceIn(120, 360),
-            pingTimeoutSec = p.getInt("rj_ping_timeout", 300).coerceIn(180, 600),
-            staggerDelaySec = p.getInt("rj_stagger_sec", 5).coerceIn(3, 12)
+            startupGraceSec = p.getInt("rj_startup_grace", 210).coerceIn(180, 420),
+            pingTimeoutSec = p.getInt("rj_ping_timeout", 360).coerceIn(300, 720),
+            staggerDelaySec = p.getInt("rj_stagger_sec", 15).coerceIn(15, 30)
         )
     }
 
@@ -1580,10 +1580,10 @@ object Rejoiner {
         }
         val errCodeRx = Regex("""(?:Error\s*Code|ErrorCode)[:=\s]+(\d{3,4})""", RegexOption.IGNORE_CASE)
 
-        // 1. Check per-PID Android logcat
+        // 1. Check per-PID Android logcat (strict explicit Error Code ONLY — NEVER random asset/sound warnings!)
         if (resolvedPid > 0) {
             val out = SuShell.exec(
-                "logcat -d --pid=$resolvedPid -t 120 2>/dev/null | grep -iE 'Error Code:|ErrorCode|TeleportInitFailed|Join Error|Disconnected|kicked|failed to load' | tail -n 8"
+                "logcat -d --pid=$resolvedPid -t 120 2>/dev/null | grep -iE 'Error Code:|ErrorCode:|TeleportInitFailed' | tail -n 8"
             )
             if (out.isNotBlank()) {
                 val code = errCodeRx.findAll(out).lastOrNull()?.groupValues?.get(1).orEmpty()
@@ -1594,16 +1594,16 @@ object Rejoiner {
             }
         }
 
-        // 2. Check Roblox's own internal `.log` file (Roblox v2.747+ writes Error Code 267 /
-        // "Game failed to load, please rejoin!" / "Connection lost" here even when logcat is quiet!)
-        // Only inspect logs modified AFTER this clone launched so old sessions never false-trigger.
-        val launchEpochSec = if (launchMs > 0L) (launchMs / 1000L) else 0L
+        // 2. Check Roblox's own internal `.log` file ONLY for logs written >= 10s AFTER this clone launched
+        //    (so old session logs NEVER false-trigger!). NEVER match generic "failed to load" (Roblox logs
+        //    normal texture/sound/animation "Failed to load rbxassetid://..." warnings on EVERY startup!).
+        val launchEpochSec = if (launchMs > 0L) (launchMs / 1000L) + 10L else 0L
         val logOut = SuShell.exec(
             "f=\$(ls -t '/data/data/$pkg/files/appData/logs/'*.log '/storage/emulated/0/Android/data/$pkg/files/logs/'*.log 2>/dev/null | head -n 1); " +
                 "if [ -n \"\$f\" ]; then " +
                 "mt=\$(stat -c %Y \"\$f\" 2>/dev/null || echo 0); " +
                 "if [ \"\$mt\" -ge $launchEpochSec ]; then " +
-                "tail -n 60 \"\$f\" 2>/dev/null | grep -iE 'Error Code:|ErrorCode|kicked|failed to load|Connection lost|Disconnected|Lost connection|corrupted|already full|unexpected error|please rejoin' | tail -n 6; " +
+                "tail -n 60 \"\$f\" 2>/dev/null | grep -iE 'Error Code:|ErrorCode:|Game failed to load, please rejoin|You have been kicked|missing or corrupted files|Lost connection due to|game is already full|Same account launched' | tail -n 6; " +
                 "fi; fi"
         )
         if (logOut.isNotBlank()) {
@@ -1612,14 +1612,18 @@ object Rejoiner {
                 val line = logOut.lines().lastOrNull { it.contains(code) }.orEmpty().take(160)
                 return code to line
             }
-            if (logOut.contains("failed to load", ignoreCase = true) ||
+            if (logOut.contains("Game failed to load, please rejoin", ignoreCase = true) ||
                 logOut.contains("You have been kicked", ignoreCase = true) ||
-                logOut.contains("already full", ignoreCase = true) ||
-                logOut.contains("corrupted files", ignoreCase = true) ||
-                logOut.contains("please rejoin", ignoreCase = true)
+                logOut.contains("game is already full", ignoreCase = true) ||
+                logOut.contains("missing or corrupted files", ignoreCase = true) ||
+                logOut.contains("Lost connection due to", ignoreCase = true)
             ) {
                 val line = logOut.lines().lastOrNull().orEmpty().take(160)
-                val inferred = if (logOut.contains("corrupted", ignoreCase = true)) "304" else "267"
+                val inferred = when {
+                    logOut.contains("corrupted", ignoreCase = true) -> "304"
+                    logOut.contains("Lost connection", ignoreCase = true) -> "277"
+                    else -> "267"
+                }
                 return inferred to line
             }
         }
@@ -2265,7 +2269,7 @@ object Rejoiner {
             }
 
             if (slot.launchPending) {
-                val stuckLimitMs = if (launchingNow.get()) 45_000L else 30_000L
+                val stuckLimitMs = if (launchingNow.get()) 150_000L else 60_000L
                 if (slot.launchPendingSinceMs > 0L && (now - slot.launchPendingSinceMs) > stuckLimitMs) {
                     PilotCore.log("[REJOINER] Cleared stuck launchPending for ${slot.username}")
                     slot.launchPending = false
@@ -2414,9 +2418,10 @@ object Rejoiner {
             }
 
             // ULTIMATE DETECTOR Layer 3 & 5: Visual Disconnected-modal + per-PID logcat + Roblox .log check!
+            // Require >= 45s uptime before log/logcat scanning so previous-session logs NEVER false-trigger!
             val visualDcHit = slot.pkg in visualDcPkgs
             val recentlyPinged = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 30_000L
-            val runLogErrCheck = visualDcHit || (!recentlyPinged && tickCount % 8 == 0 && sinceLaunch >= 25_000L && now >= slot.teleportGraceUntilMs)
+            val runLogErrCheck = visualDcHit || (!recentlyPinged && tickCount % 10 == 0 && sinceLaunch >= 45_000L && now >= slot.teleportGraceUntilMs)
             if (runLogErrCheck) {
                 val pidErr = detectOnScreenErrorForSlot(slot.pkg, pidNow, slot.lastLaunchMs)
                     ?: if (visualDcHit) ("267" to "Disconnected popup detected on screen (Leave / Reconnect dialog)") else null
@@ -2696,16 +2701,22 @@ object Rejoiner {
         clearCache: Boolean = false,
         skipAccountVerify: Boolean = false,
         isBatchItem: Boolean = false,
-        allowWhenStopped: Boolean = false
+        allowWhenStopped: Boolean = false,
+        paceAfterSec: Int = 0
     ) {
         if ((!allowWhenStopped && (!running.get() || forceStopped.get())) || isPaused()) {
             slot.launchPending = false
             slot.launchPendingSinceMs = 0L
             return
         }
+        val nowQ = System.currentTimeMillis()
+        // Prevent duplicate back-to-back single-clone launches while one is already queued!
+        if (!isBatchItem && slot.launchPending && slot.launchPendingSinceMs > 0L && (nowQ - slot.launchPendingSinceMs) < 60_000L) {
+            return
+        }
         if (allowWhenStopped) forceStopped.set(false)
         slot.launchPending = true
-        slot.launchPendingSinceMs = System.currentTimeMillis()
+        slot.launchPendingSinceMs = nowQ
         slot.reportedOnline = false
         launchExec.execute {
             launchTaskStartedMs = System.currentTimeMillis()
@@ -2776,6 +2787,8 @@ object Rejoiner {
                 slot.noWindowTicks = 0
                 slot.notInGameChecks = 0
                 slot.zeroFpsPings = 0
+                slot.dcModalStrikes = 0
+                slot.homeScreenStrikes = 0
                 slot.reportedOnline = false
                 slot.status = "ACTIVE"
                 slot.gameState = "Running"
@@ -2787,12 +2800,32 @@ object Rejoiner {
 
             if (launchedOk) {
                 if (isBatchItem) {
-                    // Calm 8s stagger between clones so 4 clones don't fight over CPU/GPU shader compilation at once!
-                    val staggerMs = (loadConfig(ctx).staggerDelaySec.coerceIn(6, 15) * 1_000L)
-                    sleepWhileLaunchActive(staggerMs, expectedLaunchGen)
+                    // Anti-lag paced launch timer: 1st clone launches INSTANTLY, then waits ~15s
+                    // before launching 2nd, 3rd, 4th so clones NEVER fight over CPU/RAM at once!
+                    val waitSec = if (paceAfterSec > 0) paceAfterSec else 0
+                    if (waitSec > 0) {
+                        PilotCore.log("[REJOINER] ⏱️ Waiting ${waitSec}s before next clone (anti-lag stagger)...")
+                        val endAt = System.currentTimeMillis() + (waitSec * 1_000L)
+                        while (System.currentTimeMillis() < endAt) {
+                            launchTaskStartedMs = System.currentTimeMillis()
+                            // Refresh queued siblings' timestamps so watchdog never clears them early
+                            slots.values.forEach { s ->
+                                if (s.launchPending) s.launchPendingSinceMs = launchTaskStartedMs
+                            }
+                            // If this clone ALREADY loaded & sent a live Lua bridge ping after >=6s, advance early!
+                            val waitedMs = (waitSec * 1_000L) - (endAt - System.currentTimeMillis())
+                            if (waitedMs >= 6_000L && slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L) {
+                                PilotCore.log("[REJOINER] ⚡ ${slot.username} joined early -> launching next clone now!")
+                                break
+                            }
+                            if (!sleepWhileLaunchActive(1_000L, expectedLaunchGen)) break
+                        }
+                    }
                 } else {
-                    // Single-clone rejoin: verify it spawned & warm-nudge if it landed on Home (NEVER kills booting clone!)
-                    postVerifyLaunchedClones(ctx, listOf(slot), expectedLaunchGen)
+                    // Run single-clone postVerify in its OWN daemon thread so it NEVER blocks launchExec for 22s!
+                    Thread {
+                        runCatching { postVerifyLaunchedClones(ctx, listOf(slot), expectedLaunchGen) }
+                    }.apply { isDaemon = true; start() }
                 }
             }
             launchTaskStartedMs = 0L
@@ -2950,9 +2983,11 @@ object Rejoiner {
                 }.apply { isDaemon = true; start() }
             }
             if (missing.isNotEmpty()) {
+                val paceSec = loadConfig(ctx).staggerDelaySec.coerceIn(10, 30)
                 purgeFreeformStacksAndTasks(missing.map { it.pkg })
-                missing.forEach { slot ->
-                    queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = false, skipAccountVerify = true, isBatchItem = true)
+                missing.forEachIndexed { idx, slot ->
+                    val waitAfter = if (idx < missing.lastIndex) paceSec else 0
+                    queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = false, skipAccountVerify = true, isBatchItem = true, paceAfterSec = waitAfter)
                 }
             }
 
@@ -3041,8 +3076,10 @@ object Rejoiner {
                 slot.gameState = "Queued"
             }
 
-            eligible.forEach { slot ->
-                queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = true, skipAccountVerify = true, isBatchItem = true)
+            val paceSec = loadConfig(ctx).staggerDelaySec.coerceIn(10, 30)
+            eligible.forEachIndexed { idx, slot ->
+                val waitAfter = if (idx < eligible.lastIndex) paceSec else 0
+                queueStaggeredLaunch(ctx, slot, reason, gen, lGen, alreadyKilled = true, skipAccountVerify = true, isBatchItem = true, paceAfterSec = waitAfter)
             }
 
             queuedBatchReset = true
