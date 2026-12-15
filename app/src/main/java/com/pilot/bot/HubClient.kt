@@ -777,6 +777,20 @@ class HubClient(private val ctx: Context) {
                 )
             }
 
+            "gofile_browse" -> {
+                val cid = args.optString("content_id").trim()
+                val fbId = args.optString("fallback_id").trim()
+                val pw = args.optString("password").trim()
+                val (ok, dataObj) = GoFileInstaller.browseContents(cid, fbId, pw)
+                reply(
+                    reqId, ok,
+                    if (ok) "GoFile Browse OK" else "GoFile Browse Failed",
+                    if (ok) "OK" else dataObj.optString("error", "Unknown GoFile error"),
+                    if (ok) 0x22C55E else 0xEF4444,
+                    data = dataObj
+                )
+            }
+
             "nousigi_state" -> {
                 val list = PilotCore.scanRbx(ctx).filter { it.user != "Empty" }
                 val targetUser = args.optString("account").trim().ifBlank { list.firstOrNull()?.user.orEmpty() }
