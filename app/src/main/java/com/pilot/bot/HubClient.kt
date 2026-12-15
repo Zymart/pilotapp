@@ -753,6 +753,30 @@ class HubClient(private val ctx: Context) {
                 reply(reqId, ok, if (ok) "✅ Nousigi Key Updated ($cl)" else "❌ Update Failed ($cl)", msg)
             }
 
+            "install_gofile_apks" -> {
+                val filesArr = args.optJSONArray("files") ?: JSONArray()
+                val token = args.optString("token").trim()
+                val ua = args.optString("ua").trim()
+                val (ok, msg) = GoFileInstaller.startBatch(ctx, filesArr, token, ua)
+                reply(
+                    reqId, ok,
+                    if (ok) "⬇️ GoFile Download & Install ($cl)" else "⚠️ GoFile Installer Busy ($cl)",
+                    msg,
+                    if (ok) 0x38BDF8 else 0xF59E0B
+                )
+            }
+
+            "gofile_install_status" -> {
+                val st = GoFileInstaller.formatStatus()
+                val busy = GoFileInstaller.isRunning()
+                reply(
+                    reqId, true,
+                    "${if (busy) "⏳" else "📦"} GoFile Install Status ($cl)",
+                    st,
+                    if (busy) 0x38BDF8 else 0x22C55E
+                )
+            }
+
             "nousigi_state" -> {
                 val list = PilotCore.scanRbx(ctx).filter { it.user != "Empty" }
                 val targetUser = args.optString("account").trim().ifBlank { list.firstOrNull()?.user.orEmpty() }
