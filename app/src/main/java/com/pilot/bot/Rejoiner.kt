@@ -118,8 +118,8 @@ object Rejoiner {
     private fun cookieFingerprint(cookie: String): String =
         if (cookie.length < 20) "" else "${cookie.length}:${cookie.take(18)}:${cookie.takeLast(18)}"
 
-    private fun buildLogoutLockFp(diskUser: String, diskUid: Long, cookie: String): String =
-        "${diskUser.lowercase()}|$diskUid|${cookieFingerprint(cookie)}"
+    private fun buildLogoutLockFp(diskUser: String, diskUid: Long, cookie: String, storageMtimeSec: Long = 0L): String =
+        "${diskUser.lowercase()}|$diskUid|${cookieFingerprint(cookie)}|$storageMtimeSec"
 
     private fun ensureLoggedOutLocksLoaded(ctx: Context) {
         if (loggedOutLocksLoaded) return
@@ -141,9 +141,16 @@ object Rejoiner {
         PilotCore.prefs(ctx).edit().putString("confirmed_logged_out_locks", obj.toString()).apply()
     }
 
-    private fun markLoggedOutLock(ctx: Context, pkg: String, diskUser: String, diskUid: Long, cookie: String) {
+    private fun markLoggedOutLock(
+        ctx: Context,
+        pkg: String,
+        diskUser: String,
+        diskUid: Long,
+        cookie: String,
+        storageMtimeSec: Long = 0L
+    ) {
         ensureLoggedOutLocksLoaded(ctx)
-        confirmedLoggedOutLocks[pkg] = buildLogoutLockFp(diskUser, diskUid, cookie)
+        confirmedLoggedOutLocks[pkg] = buildLogoutLockFp(diskUser, diskUid, cookie, storageMtimeSec)
         saveLoggedOutLocks(ctx)
     }
 
@@ -1013,16 +1020,39 @@ object Rejoiner {
         return SessionVault.extractCookie(pkg)
     }
 
-    fun readDiskAccount(pkg: String): Pair<String, Long> {
+    fun readDiskAccountWithMtime(pkg: String): Triple<String, Long, Long> {
         val raw = SuShell.exec(
-            "cat '/data/data/$pkg/files/appData/LocalStorage/appStorage.json' '/data/data/$pkg/files/LocalStorage/appStorage.json' 2>/dev/null; " +
-            "grep -rnEI 'UserName|Username|DisplayName|UserId|userId' '/data/data/$pkg/shared_prefs/' 2>/dev/null | head -n 30"
+            "m=0; for p in " +
+                "'/data/data/$pkg/files/appData/LocalStorage/appStorage.json' " +
+                "'/data/data/$pkg/files/LocalStorage/appStorage.json' " +
+                "'/data/data/$pkg/app_webview/Default/Network/Cookies' " +
+                "'/data/data/$pkg/app_webview/Default/Network/Cookies-wal' " +
+                "'/data/data/$pkg/app_webview/Default/Cookies'; do " +
+                "t=\$(stat -c '%Y' \"\$p\" 2>/dev/null || echo 0); " +
+                "case \"\$t\" in ''|*[!0-9]*) t=0;; esac; " +
+                "[ \"\$t\" -gt \"\$m\" ] && m=\"\$t\"; done; " +
+                "echo \"__MTIME__:\$m\"; " +
+                "cat '/data/data/$pkg/files/appData/LocalStorage/appStorage.json' '/data/data/$pkg/files/LocalStorage/appStorage.json' 2>/dev/null; " +
+                "grep -rnEI 'UserName|Username|DisplayName|UserId|userId' '/data/data/$pkg/shared_prefs/' 2>/dev/null | head -n 30"
         )
+        val mtimeSec = Regex("""__MTIME__:(\d+)""").find(raw)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
         val userRx = Regex("""(?:UserName|Username)["'>:\s]+([a-zA-Z0-9_]{3,20})""")
         val idRx = Regex("""(?:UserId|userId)["'>:\s]+(-?\d+)""")
-        val user = userRx.find(raw)?.groupValues?.get(1).orEmpty()
-        val uid = idRx.find(raw)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-        return user to uid
+        val badUsers = setOf("null", "none", "true", "false", "unknown", "empty")
+        val user = userRx.findAll(raw)
+            .map { it.groupValues[1] }
+            .firstOrNull { it.lowercase() !in badUsers }
+            .orEmpty()
+        val uid = idRx.findAll(raw)
+            .mapNotNull { it.groupValues[1].toLongOrNull() }
+            .firstOrNull { it > 0L }
+            ?: 0L
+        return Triple(user, uid, mtimeSec)
+    }
+
+    fun readDiskAccount(pkg: String): Pair<String, Long> {
+        val (u, id, _) = readDiskAccountWithMtime(pkg)
+        return u to id
     }
 
     fun forceRescanSlot(ctx: Context, pkg: String): CloneSlot {
@@ -1125,19 +1155,27 @@ object Rejoiner {
 
         ensureLoggedOutLocksLoaded(ctx)
         val rawCandidates = SessionVault.extractCookieCandidates(pkg)
-        val (diskUser, diskUid) = readDiskAccount(pkg)
+        val (diskUser, diskUid, storageMtimeSec) = readDiskAccountWithMtime(pkg)
         val histUser = hp.getString(pkg, "").orEmpty()
         val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
 
-        // If this clone was CONFIRMED logged out earlier, NEVER re-open or include it in rejoining
-        // just from stale `appStorage.json` or an old revoked cookie! Only unlock once a genuinely
-        // NEW valid login cookie passes Roblox auth (or a live Lua ping arrives).
+        // If this clone was CONFIRMED logged out earlier, NEVER re-open it from a dead stale session,
+        // BUT ALWAYS unlock immediately when the user logs back in (new valid cookie, updated appStorage.json
+        // with a real UserName+UserId, OR clone actively running past the login screen at >= 450MB!).
         val lockedFp = confirmedLoggedOutLocks[pkg]
         if (lockedFp != null) {
-            val curFp = buildLogoutLockFp(diskUser, diskUid, rawCandidates.firstOrNull().orEmpty())
-            val sameStaleSession = (curFp == lockedFp) ||
-                (rawCandidates.isEmpty() && diskUser.equals(lockedFp.substringBefore('|'), ignoreCase = true))
-            if (fastCheck || sameStaleSession) {
+            val parts = lockedFp.split('|')
+            val lockedUser = parts.getOrNull(0).orEmpty()
+            val lockedCookieFp = parts.getOrNull(2).orEmpty()
+            val lockedMtime = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+            val curCookieFp = cookieFingerprint(rawCandidates.firstOrNull().orEmpty())
+            val diskUpdated = storageMtimeSec > 0L && (lockedMtime == 0L || storageMtimeSec > lockedMtime)
+            val userChanged = diskUser.isNotEmpty() && !diskUser.equals(lockedUser, ignoreCase = true)
+            val cookieChanged = curCookieFp.isNotEmpty() && curCookieFp != lockedCookieFp
+            val liveRssNow = if (hasDiskSession && (!fastCheck || diskUpdated || userChanged)) readLiveRssMb(pkg) else 0
+
+            val shouldAttemptUnlock = !fastCheck || diskUpdated || userChanged || cookieChanged || liveRssNow >= 450
+            if (!shouldAttemptUnlock) {
                 if (slot.status != "LOGGED_OUT") {
                     slot.status = "LOGGED_OUT"
                     slot.gameState = "Logged Out"
@@ -1145,7 +1183,8 @@ object Rejoiner {
                 }
                 return false
             }
-            // Different cookie or different user appeared — verify a REAL valid cookie before unlocking!
+
+            // Unlock path 1: Check ALL candidate cookies on disk against Roblox auth API
             var unlockedUser: String? = null
             var unlockedCookie = ""
             for (cand in rawCandidates) {
@@ -1156,16 +1195,33 @@ object Rejoiner {
                     break
                 }
             }
-            if (unlockedUser == null) {
+
+            // Unlock path 2: Fresh login written to appStorage.json (Roblox 2.750+ often stores encrypted/unflushed
+            // Chromium cookies while appStorage.json already has the real UserName + UserId!), OR clone is live
+            // past the login screen (>= 450MB RAM — e.g. user manually opened Roblox 1 & is logged into Home/Game).
+            val unlockedByFreshDisk = unlockedUser == null && hasDiskSession &&
+                ((rawCandidates.isEmpty() && (diskUpdated || userChanged || liveRssNow >= 450)) || liveRssNow >= 550)
+
+            if (unlockedUser != null) {
+                clearLoggedOutLock(ctx, pkg)
+                revokedCookies.remove(cookieFingerprint(unlockedCookie))
+                cookieCheckCache[pkg] = Triple(unlockedCookie, unlockedUser, now)
+                PilotCore.log("[REJOINER] Detected valid login for $unlockedUser (${pkg.removePrefix("com.roblox.")}) -> unlocking slot!")
+            } else if (unlockedByFreshDisk) {
+                clearLoggedOutLock(ctx, pkg)
+                PilotCore.log("[REJOINER] Detected active session on disk for $diskUser (${pkg.removePrefix("com.roblox.")}) -> unlocking slot!")
+            } else {
                 // Still not validly logged in -> keep locked & excluded from Auto-Rejoiner!
-                markLoggedOutLock(ctx, pkg, diskUser, diskUid, rawCandidates.firstOrNull().orEmpty())
-                slot.status = "LOGGED_OUT"
-                slot.gameState = "Logged Out"
+                if (storageMtimeSec > lockedMtime && lockedMtime == 0L) {
+                    markLoggedOutLock(ctx, pkg, diskUser, diskUid, rawCandidates.firstOrNull().orEmpty(), storageMtimeSec)
+                }
+                if (slot.status != "LOGGED_OUT") {
+                    slot.status = "LOGGED_OUT"
+                    slot.gameState = "Logged Out"
+                    if (slot.username.isBlank()) slot.username = diskUser.ifEmpty { histUser }
+                }
                 return false
             }
-            clearLoggedOutLock(ctx, pkg)
-            cookieCheckCache[pkg] = Triple(unlockedCookie, unlockedUser, now)
-            PilotCore.log("[REJOINER] Detected NEW valid login for $unlockedUser (${pkg.removePrefix("com.roblox.")}) -> unlocking slot!")
         }
 
         // IMMEDIATELY exclude any cookie already confirmed REVOKED by Roblox!
@@ -1218,16 +1274,17 @@ object Rejoiner {
                 ?: diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
 
             var pendingRevokeStrike = false
-            // Also detect a clone whose `.ROBLOSECURITY` cookie was deleted on logout while stale
-            // `appStorage.json` (`hasDiskSession`) remained — ONLY when actively running >= 45s at < 550MB!
-            val suspectNoCookieLogout = !fastCheck && !hasCookie && hasDiskSession
-            if (explicitRevoked || suspectNoCookieLogout) {
+            // ONLY count a logout strike when Roblox's own auth API EXPLICITLY returned HTTP 401/403
+            // for every cookie candidate on disk! NEVER treat missing plaintext WebView cookies on a
+            // clone with a valid `appStorage.json` (`hasDiskSession`) as logged out — Roblox 2.750+
+            // often stores encrypted or unflushed Chromium cookies while the account IS logged in!
+            if (explicitRevoked) {
                 cookieCheckCache.remove(pkg)
-                // WebView cookie files go STALE when Roblox rotates its session natively, so a 401/missing cookie
-                // is NEVER proof of logout on startup before the clone runs!
+                // WebView cookie files go STALE when Roblox rotates its session natively, so a 401
+                // is NEVER proof of logout on startup or while sitting on Roblox Home!
                 // ONLY count a logout strike when ALL of these hold at once:
-                //   1) Clone is ACTUALLY running AND has been up >= 45s after launch (never kill stopped/booting clones!)
-                //   2) REAL live RSS is small (1..549MB — stuck on Login/"All accounts" screen, NOT in-game!)
+                //   1) Clone is ACTUALLY running AND has been up >= 60s after launch (never kill stopped/booting clones!)
+                //   2) REAL live RSS is small (1..419MB — true Login screen, well below Roblox Home's ~450-540MB!)
                 //   3) No recent Lua bridge ping (< 180s)
                 //   4) Roblox Presence for this userId is NOT in-game (2)
                 //   5) Confirmed 3 consecutive times spaced >= 45s apart (~2.25 minutes)
@@ -1236,8 +1293,8 @@ object Rejoiner {
                 val liveRss = readLiveRssMb(pkg)
                 if (liveRss > 0) slot.memMb = liveRss
                 val hasLivePing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < 180_000L
-                val runningLongEnough = liveRss > 0 && slot.lastLaunchMs > 0L && (now - slot.lastLaunchMs) >= 45_000L
-                val stuckOnLoginScreenRam = runningLongEnough && liveRss < 550
+                val runningLongEnough = liveRss > 0 && slot.lastLaunchMs > 0L && (now - slot.lastLaunchMs) >= 60_000L
+                val stuckOnLoginScreenRam = runningLongEnough && liveRss < 420
                 val isInGamePresence = !hasLivePing && stuckOnLoginScreenRam && slot.username.isNotBlank() &&
                     checkRobloxPresence(slot, requireAuth = false) == 2
                 if (hasLivePing || !stuckOnLoginScreenRam || isInGamePresence) {
@@ -1252,11 +1309,10 @@ object Rejoiner {
                         slot.logoutStrikes = 0
                         slot.lastLogoutStrikeMs = 0L
                         candidates.forEach { markCookieRevoked(ctx, it) }
-                        markLoggedOutLock(ctx, pkg, diskUser, diskUid, rawCandidates.firstOrNull().orEmpty())
+                        markLoggedOutLock(ctx, pkg, diskUser, diskUid, rawCandidates.firstOrNull().orEmpty(), storageMtimeSec)
                         SessionVault.deleteVault(ctx, pkg)
                         val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
-                        val why = if (explicitRevoked) "cookie revoked" else "no session cookie"
-                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (confirmed 3x: $why, ${liveRss}MB on login screen)")
+                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (confirmed 3x: cookie revoked, ${liveRss}MB on login screen)")
                         return false
                     }
                     pendingRevokeStrike = true
@@ -2010,8 +2066,8 @@ object Rejoiner {
                 val justUpdated = curVer > 0L && curVer != prevVer
                 if (justUpdated) {
                     PilotCore.prefs(appCtx).edit().putLong("last_applied_ver_code", curVer).apply()
-                    // Clear any stale logout locks left over from earlier versions so valid accounts recover cleanly
-                    if (prevVer < 65L) {
+                    // Clear any stale logout locks left over from earlier versions (<= v2.1.6) so valid accounts recover cleanly
+                    if (prevVer < 68L) {
                         ensureLoggedOutLocksLoaded(appCtx)
                         confirmedLoggedOutLocks.clear()
                         saveLoggedOutLocks(appCtx)
@@ -2819,8 +2875,14 @@ object Rejoiner {
             val eligible = mutableListOf<CloneSlot>()
             for (s in allClones) {
                 if (s.paused) continue
-                if (s.status == "LOGGED_OUT" || s.status == "REVOKED" || isSlotLockedLoggedOut(ctx, s.pkg)) {
-                    PilotCore.log("[REJOINER] Skipping ${s.username.ifBlank { s.pkg }} (Logged Out — excluded from rejoin)")
+                val wasLockedOrOut = s.status == "LOGGED_OUT" || s.status == "REVOKED" || isSlotLockedLoggedOut(ctx, s.pkg)
+                if (wasLockedOrOut) {
+                    // Re-check with fastCheck=false on start so accounts logged back in manually unlock immediately!
+                    if (hasLoggedInAccount(ctx, s.pkg, fastCheck = false)) {
+                        eligible.add(s)
+                    } else {
+                        PilotCore.log("[REJOINER] Skipping ${s.username.ifBlank { s.pkg }} (Logged Out — excluded from rejoin)")
+                    }
                     continue
                 }
                 if (hasLoggedInAccount(ctx, s.pkg, fastCheck = true) || s.pkg in visibleRunningPkgs) {
@@ -2932,7 +2994,8 @@ object Rejoiner {
             val eligible = mutableListOf<CloneSlot>()
             for (s in allClones) {
                 if (s.paused) continue
-                if (hasLoggedInAccount(ctx, s.pkg, fastCheck = true)) {
+                val needsFullRecheck = s.status == "LOGGED_OUT" || s.status == "REVOKED" || isSlotLockedLoggedOut(ctx, s.pkg)
+                if (hasLoggedInAccount(ctx, s.pkg, fastCheck = !needsFullRecheck)) {
                     eligible.add(s)
                 } else {
                     PilotCore.log("[REJOINER] Skipping ${s.username.ifBlank { s.pkg }} (${s.gameState})")

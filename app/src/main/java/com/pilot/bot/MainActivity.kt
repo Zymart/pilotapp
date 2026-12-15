@@ -398,6 +398,8 @@ class MainActivity : Activity() {
         syncPowerButton()
     }
 
+    private var lastResumeRescanMs: Long = 0L
+
     override fun onResume() {
         super.onResume()
         if (safeMode) return
@@ -414,6 +416,26 @@ class MainActivity : Activity() {
             flowClock.start()
             if (::rootLayout.isInitialized) {
                 rootLayout.invalidate()
+            }
+            // If any slot currently shows LOGGED OUT / EMPTY (e.g. user just logged into Roblox 1),
+            // re-check it off the UI thread so the badge flips back to active immediately!
+            val nowMs = System.currentTimeMillis()
+            val hasInactiveSlot = Rejoiner.slots.values.any {
+                it.status == "LOGGED_OUT" || it.status == "REVOKED" || it.status == "EMPTY" || it.username.isBlank()
+            }
+            if ((hasInactiveSlot || Rejoiner.slots.isEmpty()) && (nowMs - lastResumeRescanMs) >= 5_000L) {
+                lastResumeRescanMs = nowMs
+                Thread {
+                    runCatching {
+                        PilotCore.scanRbx(this@MainActivity, fastCheck = false)
+                        uiHandler.post {
+                            if (!isFinishing && !isDestroyed && !safeMode) {
+                                resetRenderCaches()
+                                refreshTelemetry()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
             }
         }
     }
@@ -1716,6 +1738,24 @@ class MainActivity : Activity() {
         })
 
         card.addView(contentCol)
+        if (isLoggedOut || isEmpty) {
+            card.setOnClickListener {
+                toast("Rechecking ${s.username.ifBlank { slotTag }}...")
+                Thread {
+                    runCatching {
+                        Rejoiner.clearLoggedOutLock(this@MainActivity, s.pkg)
+                        Rejoiner.hasLoggedInAccount(this@MainActivity, s.pkg, fastCheck = false)
+                        PilotCore.scanRbx(this@MainActivity, fastCheck = true)
+                        uiHandler.post {
+                            if (!isFinishing && !isDestroyed && !safeMode) {
+                                resetRenderCaches()
+                                refreshTelemetry()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }
         return card
     }
 
