@@ -73,9 +73,9 @@ data class RejoinConfig(
     val nousigiKeyPath: String = "",
     val autoGetDeltaKey: Boolean = true,
     val deltaPlatoUrl: String = "",
-    val startupGraceSec: Int = 180,
+    val startupGraceSec: Int = 210,
     val pingTimeoutSec: Int = 360,
-    val staggerDelaySec: Int = 8
+    val staggerDelaySec: Int = 5
 )
 
 object Rejoiner {
@@ -159,12 +159,18 @@ object Rejoiner {
         if (confirmedLoggedOutLocks.remove(pkg) != null) {
             saveLoggedOutLocks(ctx)
         }
+        cookieCheckCache.remove(pkg)
+        slots[pkg]?.apply {
+            logoutStrikes = 0
+            lastLogoutStrikeMs = 0L
+            if (status == "LOGGED_OUT" || status == "REVOKED") {
+                status = "EMPTY"
+            }
+        }
     }
 
-    fun isSlotLockedLoggedOut(ctx: Context, pkg: String): Boolean {
-        ensureLoggedOutLocksLoaded(ctx)
-        return confirmedLoggedOutLocks.containsKey(pkg)
-    }
+    // v1.8.2-style clean account checking: NEVER permanently lock out slots!
+    fun isSlotLockedLoggedOut(@Suppress("UNUSED_PARAMETER") ctx: Context, @Suppress("UNUSED_PARAMETER") pkg: String): Boolean = false
 
     private fun markCookieRevoked(@Suppress("UNUSED_PARAMETER") ctx: Context, cookie: String) {
         if (cookie.length < 20) return
@@ -198,7 +204,7 @@ object Rejoiner {
         }
         val out = SuShell.exec(
             "echo '===RSS==='; $rssLoop; echo '===WIN==='; " +
-                "dumpsys window windows 2>/dev/null | grep -E 'Window #|ActivityNativeMain|ActivitySplash|ActivityProtocolLaunch|APPLICATION_OVERLAY|ty=2038|com\\.roblox\\.clie'; " +
+                "dumpsys window windows 2>/dev/null | grep -E 'Window #|ActivityNativeMain|ActivitySplash|ty=BASE_APPLICATION|ty=APPLICATION|ty=1 |APPLICATION_OVERLAY|ty=2038|com\\.roblox\\.clie'; " +
                 "echo '===END==='",
             timeoutMs = 6_000L
         )
@@ -216,12 +222,17 @@ object Rejoiner {
         }
         val winPkgs = HashSet<String>()
         if (winPart.isNotBlank()) {
-            val blocks = winPart.split("Window #")
+            val blocks = winPart.split("Window #").drop(1)
             for (b in blocks) {
+                val header = b.lineSequence().firstOrNull().orEmpty()
+                if (header.contains("ActivityProtocolLaunch")) continue
                 val p = cleanPkgs.firstOrNull { b.contains(it) } ?: continue
-                val isReal = b.contains("ActivityNativeMain") ||
+                val isReal = header.contains("$p/com.roblox.client.") ||
+                    b.contains("ActivityNativeMain") ||
                     b.contains("ActivitySplash") ||
-                    b.contains("ActivityProtocolLaunch") ||
+                    b.contains("ty=BASE_APPLICATION") ||
+                    b.contains("ty=APPLICATION") ||
+                    b.contains("ty=1 ") ||
                     b.contains("APPLICATION_OVERLAY") ||
                     b.contains("ty=2038")
                 if (isReal) winPkgs.add(p)
@@ -1190,6 +1201,13 @@ object Rejoiner {
         PilotCore.onSlotsChanged?.invoke()
     }
 
+    /**
+     * v1.8.2 clean, simple account checker (ZERO permanent logout lock traps!):
+     * - If the clone has a live Lua ping (<90s), a cookie (>=40 chars), OR a valid disk session
+     *   (`appStorage.json` UserName + UserId > 0), it is ACTIVE.
+     * - Only marks LOGGED_OUT on explicit Roblox 401/403 cookie revocation confirmed 3x while
+     *   running on low-RAM login screen (<450MB, >=45s) OR genuinely no cookie & no disk session.
+     */
     fun hasLoggedInAccount(ctx: Context, pkg: String, fastCheck: Boolean = false): Boolean {
         val slot = slots.getOrPut(pkg) { CloneSlot(pkg) }
         val hp = ctx.applicationContext.getSharedPreferences("pilot_hist", Context.MODE_PRIVATE)
@@ -1197,103 +1215,29 @@ object Rejoiner {
 
         // If the Lua bridge JUST pinged from inside this live game, the account is 100% logged in!
         if (slot.username.isNotBlank() && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 90_000L) {
-            clearLoggedOutLock(ctx, pkg)
             slot.logoutStrikes = 0
+            slot.lastLogoutStrikeMs = 0L
             if (!slot.paused) slot.status = "ACTIVE"
             return true
         }
 
-        ensureLoggedOutLocksLoaded(ctx)
-        val rawCandidates = SessionVault.extractCookieCandidates(pkg)
-        val (diskUser, diskUid, storageMtimeSec) = readDiskAccountWithMtime(pkg)
+        val candidates = SessionVault.extractCookieCandidates(pkg)
+        val cached = cookieCheckCache[pkg]
+        var cookie = candidates.firstOrNull { cached != null && it == cached.first }
+            ?: candidates.firstOrNull().orEmpty()
+        val (diskUser, diskUid) = readDiskAccount(pkg)
         val histUser = hp.getString(pkg, "").orEmpty()
         val hasDiskSession = diskUser.isNotEmpty() && diskUid > 0L
 
-        // If this clone was CONFIRMED logged out earlier, NEVER re-open it from a dead stale session,
-        // BUT ALWAYS unlock immediately when the user logs back in (new valid cookie, updated appStorage.json
-        // with a real UserName+UserId, OR clone actively running past the login screen at >= 450MB!).
-        val lockedFp = confirmedLoggedOutLocks[pkg]
-        if (lockedFp != null) {
-            val parts = lockedFp.split('|')
-            val lockedUser = parts.getOrNull(0).orEmpty()
-            val lockedCookieFp = parts.getOrNull(2).orEmpty()
-            val lockedMtime = parts.getOrNull(3)?.toLongOrNull() ?: 0L
-            val curCookieFp = cookieFingerprint(rawCandidates.firstOrNull().orEmpty())
-            val diskUpdated = storageMtimeSec > 0L && (lockedMtime == 0L || storageMtimeSec > lockedMtime)
-            val userChanged = diskUser.isNotEmpty() && !diskUser.equals(lockedUser, ignoreCase = true)
-            val cookieChanged = curCookieFp.isNotEmpty() && curCookieFp != lockedCookieFp
-            val liveRssNow = if (hasDiskSession && (!fastCheck || diskUpdated || userChanged)) readLiveRssMb(pkg) else 0
-
-            val shouldAttemptUnlock = !fastCheck || diskUpdated || userChanged || cookieChanged || liveRssNow >= 450
-            if (!shouldAttemptUnlock) {
-                if (slot.status != "LOGGED_OUT") {
-                    slot.status = "LOGGED_OUT"
-                    slot.gameState = "Logged Out"
-                    if (slot.username.isBlank()) slot.username = diskUser.ifEmpty { histUser }
-                }
-                return false
-            }
-
-            // Unlock path 1: Check ALL candidate cookies on disk against Roblox auth API
-            var unlockedUser: String? = null
-            var unlockedCookie = ""
-            for (cand in rawCandidates) {
-                val out = SessionVault.validateCookieDetailed(cand)
-                if (out.status == SessionVault.CookieStatus.VALID && out.username.isNotEmpty()) {
-                    unlockedUser = out.username
-                    unlockedCookie = cand
-                    break
-                }
-            }
-
-            // Unlock path 2: Fresh login written to appStorage.json (Roblox 2.750+ often stores encrypted/unflushed
-            // Chromium cookies while appStorage.json already has the real UserName + UserId!), OR clone is live
-            // past the login screen (>= 450MB RAM — e.g. user manually opened Roblox 1 & is logged into Home/Game).
-            val unlockedByFreshDisk = unlockedUser == null && hasDiskSession &&
-                ((rawCandidates.isEmpty() && (diskUpdated || userChanged || liveRssNow >= 450)) || liveRssNow >= 550)
-
-            if (unlockedUser != null) {
-                clearLoggedOutLock(ctx, pkg)
-                revokedCookies.remove(cookieFingerprint(unlockedCookie))
-                cookieCheckCache[pkg] = Triple(unlockedCookie, unlockedUser, now)
-                PilotCore.log("[REJOINER] Detected valid login for $unlockedUser (${pkg.removePrefix("com.roblox.")}) -> unlocking slot!")
-            } else if (unlockedByFreshDisk) {
-                clearLoggedOutLock(ctx, pkg)
-                PilotCore.log("[REJOINER] Detected active session on disk for $diskUser (${pkg.removePrefix("com.roblox.")}) -> unlocking slot!")
-            } else {
-                // Still not validly logged in -> keep locked & excluded from Auto-Rejoiner!
-                if (storageMtimeSec > lockedMtime && lockedMtime == 0L) {
-                    markLoggedOutLock(ctx, pkg, diskUser, diskUid, rawCandidates.firstOrNull().orEmpty(), storageMtimeSec)
-                }
-                if (slot.status != "LOGGED_OUT") {
-                    slot.status = "LOGGED_OUT"
-                    slot.gameState = "Logged Out"
-                    if (slot.username.isBlank()) slot.username = diskUser.ifEmpty { histUser }
-                }
-                return false
-            }
-        }
-
-        // IMMEDIATELY exclude any cookie already confirmed REVOKED by Roblox!
-        val candidates = rawCandidates.filter { !isCookieRevoked(ctx, it) }
-        val cached = cookieCheckCache[pkg]?.takeIf { !isCookieRevoked(ctx, it.first) }
-        var cookie = candidates.firstOrNull { cached != null && it == cached.first }
-            ?: candidates.firstOrNull().orEmpty()
-
-        // Keep any clone ACTIVE if it has a non-revoked cookie OR a real disk session (`appStorage.json`
-        // UserName + UserId) that hasn't been confirmed logged out! Never drop an account just because
-        // Chromium's SQLite `Cookies` file was locked, encrypted, or temporarily unreadable on startup.
-        val hasCookie = cookie.length >= 40
-        val hadOnlyRevokedCookies = !hasCookie && rawCandidates.isNotEmpty()
-        if (hasCookie || (hasDiskSession && !hadOnlyRevokedCookies)) {
+        if (cookie.length >= 40 || hasDiskSession) {
             // fastCheck = true is 100% LOCAL & INSTANT (<30ms) — NEVER blocks startup/launches on HTTP!
             // Online cookie validation only runs on full scans (fastCheck = false) and is cached for 5 minutes.
-            val cachedOk = hasCookie && cached != null && cached.first == cookie && (now - cached.third) < 300_000L
-            val skipNet = fastCheck || !hasCookie || cachedOk
+            val cachedOk = cookie.length >= 40 && cached != null && cached.first == cookie && (now - cached.third) < 300_000L
+            val skipNet = fastCheck || cookie.length < 40 || cachedOk
 
             var explicitRevoked = false
             var netUser: String? = null
-            if (!skipNet && hasCookie) {
+            if (!skipNet && cookie.length >= 40) {
                 var allRevoked = true
                 for (cand in candidates) {
                     val outcome = SessionVault.validateCookieDetailed(cand)
@@ -1320,54 +1264,54 @@ object Rejoiner {
                 netUser = cached?.second
             }
 
-            val resolvedUser = netUser?.takeIf { it.isNotEmpty() }
-                ?: diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
+            if (explicitRevoked && !hasDiskSession) {
+                slot.logoutStrikes++
+                if (slot.status == "ACTIVE" && slot.logoutStrikes < 3) {
+                    return true
+                }
+                slot.logoutStrikes = 0
+                SessionVault.deleteVault(ctx, pkg)
+                val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
+                handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Session expired or logged out")
+                return false
+            }
 
             var pendingRevokeStrike = false
-            // ONLY count a logout strike when Roblox's own auth API EXPLICITLY returned HTTP 401/403
-            // for every cookie candidate on disk! NEVER treat missing plaintext WebView cookies on a
-            // clone with a valid `appStorage.json` (`hasDiskSession`) as logged out — Roblox 2.750+
-            // often stores encrypted or unflushed Chromium cookies while the account IS logged in!
-            if (explicitRevoked) {
+            if (explicitRevoked && hasDiskSession) {
+                // Only confirm logout when running >= 45s on true low-RAM login screen (< 450MB),
+                // no live Lua ping, not in-game by Roblox Presence, confirmed 3x spaced >= 30s apart.
                 cookieCheckCache.remove(pkg)
-                // WebView cookie files go STALE when Roblox rotates its session natively, so a 401
-                // is NEVER proof of logout on startup or while sitting on Roblox Home!
-                // ONLY count a logout strike when ALL of these hold at once:
-                //   1) Clone is ACTUALLY running AND has been up >= 60s after launch (never kill stopped/booting clones!)
-                //   2) REAL live RSS is small (1..419MB — true Login screen, well below Roblox Home's ~450-540MB!)
-                //   3) No recent Lua bridge ping (< 180s)
-                //   4) Roblox Presence for this userId is NOT in-game (2)
-                //   5) Confirmed 3 consecutive times spaced >= 45s apart (~2.25 minutes)
-                if (resolvedUser.isNotEmpty() && slot.username.isBlank()) slot.username = resolvedUser
+                if (diskUser.isNotEmpty() && slot.username.isBlank()) slot.username = diskUser
                 if (diskUid > 0L && slot.userId <= 0L) slot.userId = diskUid
                 val liveRss = readLiveRssMb(pkg)
                 if (liveRss > 0) slot.memMb = liveRss
                 val hasLivePing = slot.lastPingMs > 0L && (now - slot.lastPingMs) < 180_000L
-                val runningLongEnough = liveRss > 0 && slot.lastLaunchMs > 0L && (now - slot.lastLaunchMs) >= 60_000L
-                val stuckOnLoginScreenRam = runningLongEnough && liveRss < 420
+                val runningLongEnough = liveRss > 0 && slot.lastLaunchMs > 0L && (now - slot.lastLaunchMs) >= 45_000L
+                val stuckOnLoginScreenRam = runningLongEnough && liveRss < 450
                 val isInGamePresence = !hasLivePing && stuckOnLoginScreenRam && slot.username.isNotBlank() &&
                     checkRobloxPresence(slot, requireAuth = false) == 2
                 if (hasLivePing || !stuckOnLoginScreenRam || isInGamePresence) {
                     slot.logoutStrikes = 0
                     slot.lastLogoutStrikeMs = 0L
                 } else {
-                    if (slot.lastLogoutStrikeMs == 0L || (now - slot.lastLogoutStrikeMs) >= 45_000L) {
+                    if (slot.lastLogoutStrikeMs == 0L || (now - slot.lastLogoutStrikeMs) >= 30_000L) {
                         slot.logoutStrikes++
                         slot.lastLogoutStrikeMs = now
                     }
                     if (slot.logoutStrikes >= 3) {
                         slot.logoutStrikes = 0
                         slot.lastLogoutStrikeMs = 0L
-                        candidates.forEach { markCookieRevoked(ctx, it) }
-                        markLoggedOutLock(ctx, pkg, diskUser, diskUid, rawCandidates.firstOrNull().orEmpty(), storageMtimeSec)
                         SessionVault.deleteVault(ctx, pkg)
                         val knownUser = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
-                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (confirmed 3x: cookie revoked, ${liveRss}MB on login screen)")
+                        handleCloneLoggedOut(ctx, slot, knownUser, emptySlot = false, reason = "Account signed out (cookies revoked, ${liveRss}MB)")
                         return false
                     }
                     pendingRevokeStrike = true
                 }
             }
+
+            val resolvedUser = netUser?.takeIf { it.isNotEmpty() }
+                ?: diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
 
             if (resolvedUser.isNotEmpty()) {
                 val prevStatus = slot.status
@@ -1384,7 +1328,7 @@ object Rejoiner {
                 if (prevStatus == "LOGGED_OUT" || prevStatus == "REVOKED" || prevStatus == "EMPTY") {
                     PilotCore.onSlotsChanged?.invoke()
                 }
-                if (!fastCheck && hasCookie && !explicitRevoked) {
+                if (!fastCheck && cookie.length >= 40 && !explicitRevoked) {
                     SessionVault.snapshot(ctx, pkg, resolvedUser)
                 }
                 return true
@@ -1393,23 +1337,8 @@ object Rejoiner {
             cookieCheckCache.remove(pkg)
         }
 
-        // If the clone is actively running in-game (>= 550MB) with a known username, NEVER drop it
-        // just because SQLite/appStorage was momentarily locked during a read!
-        val fallbackKnown = diskUser.ifEmpty { slot.username }.ifEmpty { histUser }
-        if (!hadOnlyRevokedCookies && fallbackKnown.isNotBlank()) {
-            val liveRss = readLiveRssMb(pkg)
-            if (liveRss >= 550) {
-                slot.memMb = liveRss
-                slot.username = fallbackKnown
-                if (diskUid > 0L) slot.userId = diskUid
-                if (!slot.paused) slot.status = "ACTIVE"
-                slot.logoutStrikes = 0
-                return true
-            }
-        }
-
-        // Only attempt Vault restore when Auto-Rejoiner is running and no cookie exists on disk
-        if (!hasCookie && isRunning() && !pausedGlobal.get() && !DeltaKeyWatcher.isFetching()) {
+        // Only attempt Vault restore when Auto-Rejoiner is running and no cookie/disk session exists
+        if (cookie.length < 40 && !hasDiskSession && isRunning() && !pausedGlobal.get() && !DeltaKeyWatcher.isFetching()) {
             val (res, restoredUser) = SessionVault.tryRestore(ctx, pkg)
             when (res) {
                 SessionVault.RestoreResult.RESTORED -> {
@@ -2116,8 +2045,8 @@ object Rejoiner {
                 val justUpdated = curVer > 0L && curVer != prevVer
                 if (justUpdated) {
                     PilotCore.prefs(appCtx).edit().putLong("last_applied_ver_code", curVer).apply()
-                    // Clear any stale logout locks left over from earlier versions (<= v2.1.6) so valid accounts recover cleanly
-                    if (prevVer < 68L) {
+                    // Clear any leftover logout locks from earlier versions (<= v2.1.8)
+                    if (prevVer < 70L) {
                         ensureLoggedOutLocksLoaded(appCtx)
                         confirmedLoggedOutLocks.clear()
                         saveLoggedOutLocks(appCtx)
@@ -2133,12 +2062,12 @@ object Rejoiner {
             var tickCount = 0
             while (running.get() && isBotActive(gen)) {
                 lastWatchdogTickMs = System.currentTimeMillis()
-                // Calm 4s tick interval (cuts background root/CPU overhead in half vs 2s!)
-                if (!sleepWhileActive(4_000L, gen)) break
+                // v1.8.2 snappy 2s tick interval for instant closed/crash detection!
+                if (!sleepWhileActive(2_000L, gen)) break
                 val nowLoop = System.currentTimeMillis()
                 lastWatchdogTickMs = nowLoop
-                // Periodic RAM cache trim every ~15 minutes (225 ticks * 4s = 900s)
-                if (tickCount > 0 && tickCount % 225 == 0) {
+                // Periodic RAM cache trim every ~15 minutes (450 ticks * 2s = 900s)
+                if (tickCount > 0 && tickCount % 450 == 0) {
                     runCatching { SuShell.exec("echo 3 > /proc/sys/vm/drop_caches 2>/dev/null", timeoutMs = 4_000L) }
                 }
                 // Self-healing #1: recover if DeltaKeyWatcher ever hangs for > 3 minutes
@@ -2253,14 +2182,10 @@ object Rejoiner {
             }
         }
 
-        // Lightweight `dumpsys window windows` pass ONLY every ~40s (tickCount % 10 == 0) AND ONLY if at
-        // least one running clone has low RAM (< 320MB) & no fresh Lua ping! (Zero WindowManager overhead when healthy!)
-        val needLowRamWindowCheck = (tickCount % 10 == 0) && list.any { s ->
-            !s.paused && liveMemMap.containsKey(s.pkg) &&
-                (liveMemMap[s.pkg] ?: 0) < 320 &&
-                !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 120_000L)
-        }
-        val liveWindowPkgs: Set<String>? = if (needLowRamWindowCheck) {
+        // ULTIMATE DETECTOR Layer 2: Shared `dumpsys window windows` pass every 4th tick (8s) across ALL clones!
+        // Checks EVERY clone regardless of RAM (catches 500MB+ dead zombie processes whose window closed!).
+        val checkWindowsThisTick = (tickCount % 4 == 0)
+        val liveWindowPkgs: Set<String>? = if (checkWindowsThisTick) {
             val winDump = SuShell.exec("dumpsys window windows 2>/dev/null", timeoutMs = 8_000L)
             if (winDump.length < 400 || !winDump.contains("Window #")) null else {
                 val found = HashSet<String>()
@@ -2269,7 +2194,16 @@ object Rejoiner {
                     val header = block.lineSequence().firstOrNull().orEmpty()
                     if (header.contains("ActivityProtocolLaunch")) continue
                     val m = pkgLineRx.find(header) ?: pkgLineRx.find(block) ?: continue
-                    found.add(m.groupValues[1])
+                    val p = m.groupValues[1]
+                    val isRealWin = header.contains("$p/com.roblox.client.") ||
+                        block.contains("ActivityNativeMain") ||
+                        block.contains("ActivitySplash") ||
+                        block.contains("ty=BASE_APPLICATION") ||
+                        block.contains("ty=APPLICATION") ||
+                        block.contains("ty=1 ") ||
+                        block.contains("APPLICATION_OVERLAY") ||
+                        block.contains("ty=2038")
+                    if (isRealWin) found.add(p)
                 }
                 found
             }
@@ -2281,28 +2215,28 @@ object Rejoiner {
             s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 180_000L
         }
 
-        // Shared visual Disconnected-modal + Light-Mode Roblox Home scanner (ZERO pixel-freeze kills!):
-        // Runs ONE screencap every ~40s (tickCount % 10 == 0):
-        //   - Disconnected modal: exact #393B3D + bright-white Leave/Reconnect across 2 consecutive scans (~80s)
+        // ULTIMATE DETECTOR Layer 3 & 4: Shared visual Disconnected-modal + Light-Mode Roblox Home scanner!
+        // Runs ONE screencap every ~24s (tickCount % 12 == 0):
+        //   - Disconnected modal: exact #393B3D + bright-white Leave/Reconnect across 2 consecutive scans (~48s)
         //   - Light-Mode Roblox Home (even at 1180MB RAM!): unpinged clones with >=34% pure white -> nudge at 1x, rejoin at 2x!
-        val (visualDcPkgs, visualHomePair) = if (tickCount > 0 && tickCount % 10 == 0 && !DeltaKeyWatcher.hasPendingSentLink(ctx)) {
+        val (visualDcPkgs, visualHomePair) = if (tickCount > 0 && tickCount % 12 == 0 && !DeltaKeyWatcher.hasPendingSentLink(ctx)) {
             val scanTargets = list.filter { s ->
                 !s.paused && !s.launchPending &&
                     liveMemMap.containsKey(s.pkg) &&
-                    (now - s.lastLaunchMs) >= 45_000L
+                    (now - s.lastLaunchMs) >= 25_000L
             }
             val unpingedHomeCandidates = scanTargets.filter { s ->
                 (now - s.lastLaunchMs) >= 60_000L &&
-                    !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 45_000L)
+                    !(s.lastPingMs >= s.lastLaunchMs && s.lastPingMs > 0L && (now - s.lastPingMs) < 60_000L)
             }.map { it.pkg }.toSet()
             if (scanTargets.isNotEmpty()) scanClonesShowingDisconnectedModal(ctx, scanTargets, unpingedHomeCandidates)
             else emptySet<String>() to (emptySet<String>() to emptySet<String>())
         } else emptySet<String>() to (emptySet<String>() to emptySet<String>())
         val (visualHomeNudgePkgs, visualHomeRejoinPkgs) = visualHomePair
 
-        // Generous 180s+ startup/load grace so slow/laggy 4-clone UGPhones NEVER get cut off mid-load!
+        // EXTENDED ping checking & generous startup grace so slow 4-clone UGPhones load calmly!
         val startupGraceMs = cfg.startupGraceSec.coerceIn(180, 420) * 1000L
-        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(240, 600) * 1000L
+        val pingTimeoutMs = cfg.pingTimeoutSec.coerceIn(300, 720) * 1000L
 
         for (slot in list) {
             if (!isBotActive(gen) || isPaused() || DeltaKeyWatcher.isFetching()) return
@@ -2317,9 +2251,7 @@ object Rejoiner {
             }
 
             if (slot.username.isBlank() || slot.status == "EMPTY" || slot.status == "LOGGED_OUT" || slot.status == "REVOKED") {
-                // Logged-out slots stay completely excluded from rejoining (zero spam opening/killing!)
-                // Only re-check every ~60s for a brand-new VALID login cookie via confirmedLoggedOutLocks.
-                val checkMod = if (slot.status == "LOGGED_OUT" || slot.status == "REVOKED") 15 else 6
+                val checkMod = if (slot.status == "LOGGED_OUT" || slot.status == "REVOKED") 20 else 8
                 if (tickCount > 0 && tickCount % checkMod == 0 && hasLoggedInAccount(ctx, slot.pkg, fastCheck = false)) {
                     PilotCore.log("[REJOINER] Detected active session for ${slot.username} (${slot.pkg.removePrefix("com.roblox.")}) -> launching")
                     queueStaggeredLaunch(ctx, slot, "Session detected", gen)
@@ -2327,12 +2259,12 @@ object Rejoiner {
                     slot.memMb = 0
                     slot.fps = 0
                     slot.pingMs = 0
+                    slot.reportedOnline = false
                 }
                 continue
             }
 
             if (slot.launchPending) {
-                // Clear stuck launchPending swiftly (35s) so a dropped clone NEVER gets left behind!
                 val stuckLimitMs = if (launchingNow.get()) 45_000L else 30_000L
                 if (slot.launchPendingSinceMs > 0L && (now - slot.launchPendingSinceMs) > stuckLimitMs) {
                     PilotCore.log("[REJOINER] Cleared stuck launchPending for ${slot.username}")
@@ -2347,12 +2279,13 @@ object Rejoiner {
             val hasProcess = liveMemMap.containsKey(slot.pkg)
             val pidNow = livePidMap[slot.pkg] ?: 0
             slot.lastPid = pidNow
+            val hasRecentBridgePing = slot.lastPingMs >= slot.lastLaunchMs &&
+                slot.lastPingMs > 0L && (now - slot.lastPingMs) < 90_000L
 
             if (hasProcess) {
                 val rss = liveMemMap[slot.pkg] ?: 0
                 if (rss > 0) slot.memMb = rss
                 val cpu = liveCpuMap[slot.pkg] ?: 0L
-                // Only track CPU freezes when CPU ticks are genuinely readable (cpu > 0L)
                 if (cpu > 0L) {
                     val cpuDelta = if (slot.lastCpuTicks > 0L && cpu >= slot.lastCpuTicks) cpu - slot.lastCpuTicks else -1L
                     slot.lastCpuTicks = cpu
@@ -2369,8 +2302,8 @@ object Rejoiner {
                         slot.noWindowTicks = 0
                     } else {
                         slot.noWindowTicks++
-                        // Tiny background AppCloner stub with no window is NOT online!
-                        if (slot.memMb < 220) {
+                        // CRITICAL: NEVER report ONLINE when the clone has NO window on screen & no fresh ping!
+                        if (!hasRecentBridgePing) {
                             slot.reportedOnline = false
                             slot.fps = 0
                             slot.pingMs = 0
@@ -2393,11 +2326,8 @@ object Rejoiner {
                 continue
             }
 
+            // ULTIMATE DETECTOR Layer 1: Instant Process Exit -> instant rejoin ONLY this clone!
             if (!hasProcess) {
-                // Never relaunch a clone whose cookie was just revoked / logged out!
-                if (!hasLoggedInAccount(ctx, slot.pkg, fastCheck = true)) {
-                    continue
-                }
                 val reasonDesc = "Roblox app closed or crashed (process exited)"
                 slot.status = "OFFLINE"
                 slot.gameState = "Closed"
@@ -2409,42 +2339,42 @@ object Rejoiner {
                 continue
             }
 
-            // Missing-window / dead zombie detector:
-            // ONLY triggers for true dead low-RAM zombies (< 320MB, NO Lua bridge pings, AND Roblox API
-            // confirms NOT in-game!). NEVER kills a live 400-2200MB in-game clone on screen!
-            val hasRecentBridgePing = slot.lastPingMs >= slot.lastLaunchMs &&
-                slot.lastPingMs > 0L && (now - slot.lastPingMs) < 180_000L
-            if (sinceLaunch >= 60_000L && slot.noWindowTicks >= 4 && !hasRecentBridgePing && slot.memMb < 320) {
-                val presCheck = checkRobloxPresence(slot)
-                if (presCheck == 2) {
+            // ULTIMATE DETECTOR Layer 2: Missing / Closed Window Zombie Detector (catches 513MB closed ghosts too!)
+            // If the clone has NO live window on screen for 4 checks (~32s) AND NO fresh Lua ping (<90s):
+            //   - < 950MB -> 100% closed/zombie background process -> kill & rejoin ONLY this clone!
+            //   - >= 950MB -> verify Roblox Presence API != 2 first so a hidden live window never false-triggers!
+            if (sinceLaunch >= 45_000L && slot.noWindowTicks >= 4 && !hasRecentBridgePing) {
+                val confirmStillInGame = slot.memMb >= 950 && checkRobloxPresence(slot, requireAuth = false) == 2
+                if (confirmStillInGame) {
                     slot.noWindowTicks = 0
                 } else {
-                    val reasonDesc = "Clone has no live window on screen (${slot.memMb}MB, zombie/closed)"
+                    val zombieMb = slot.memMb
+                    val reasonDesc = "Clone not open on screen (${zombieMb}MB zombie process, no live window)"
                     slot.status = "OFFLINE"
-                    slot.gameState = "No Window"
+                    slot.gameState = "Not Open"
                     slot.lastKickReason = reasonDesc
                     slot.reportedOnline = false
                     slot.noWindowTicks = 0
-                    PilotCore.log("[REJOINER] ${slot.username} missing from screen (${slot.memMb}MB, no live window) -> rejoining!")
-                    notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining missing clone")
-                    queueStaggeredLaunch(ctx, slot, "No Live Window", gen)
+                    slot.memMb = 0
+                    PilotCore.log("[REJOINER] ${slot.username} not open on screen (${zombieMb}MB zombie, no window) -> rejoining ONLY this clone!")
+                    notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining closed/zombie clone")
+                    queueStaggeredLaunch(ctx, slot, "Not Open (No Window)", gen, clearCache = false)
                     continue
                 }
-            } else if (hasRecentBridgePing || slot.memMb >= 320) {
+            } else if (hasRecentBridgePing) {
                 slot.noWindowTicks = 0
             }
 
             // While waiting for staff to submit a Delta Key Link, keep clones alive & un-minimized — NEVER spam rejoins!
             if (DeltaKeyWatcher.hasPendingSentLink(ctx) && slot.lastPingMs == 0L) {
                 slot.gameState = "Waiting for Key"
-                if (tickCount % 6 == 0 && PilotCore.findLiveActivityWindowBounds(slot.pkg) == null) {
+                if (tickCount % 8 == 0 && PilotCore.findLiveActivityWindowBounds(slot.pkg) == null) {
                     PilotCore.restoreMinimizedCloneIfNeeded(slot.pkg)
                 }
                 continue
             }
 
             // Fast auto Delta Key detection when NO clone on this phone is keyed yet!
-            // Runs as soon as a clone is in-game (>= 850MB, >= 65s since launch) instead of waiting 3-6 minutes.
             val anyLaunchInFlightEarly = launchingNow.get() || list.any { it.launchPending }
             if (!anyCloneActivelyKeyed &&
                 !DeltaKeyWatcher.isKeyTimerActive(ctx) &&
@@ -2462,9 +2392,7 @@ object Rejoiner {
                 return
             }
 
-            // Visual Light-Mode Roblox Home recovery (catches clones stuck on Home EVEN at 1100MB+ RAM!):
-            //   - 1st detection -> 1 gentle warm direct-join deep-link nudge (zero kill!)
-            //   - 2nd consecutive detection (~40s later, still on Home!) -> kill & rejoin ONLY this clone!
+            // ULTIMATE DETECTOR Layer 4a: Visual Light-Mode Roblox Home recovery (catches 1100MB+ Home!)
             if (slot.pkg in visualHomeNudgePkgs) {
                 val deepLink = buildLaunchUri(cfg, slot)
                 if (deepLink.isNotBlank() && running.get() && !forceStopped.get() && isBotActive(gen)) {
@@ -2485,11 +2413,10 @@ object Rejoiner {
                 continue
             }
 
-            // Visual Disconnected-modal OR per-PID/log-file disconnect check:
-            // Skip logcat/log-file polling for clones actively pinging within 30s (Lua bridge catches kicks in <2s!).
+            // ULTIMATE DETECTOR Layer 3 & 5: Visual Disconnected-modal + per-PID logcat + Roblox .log check!
             val visualDcHit = slot.pkg in visualDcPkgs
             val recentlyPinged = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 30_000L
-            val runLogErrCheck = visualDcHit || (!recentlyPinged && tickCount % 7 == 0 && sinceLaunch >= 45_000L && now >= slot.teleportGraceUntilMs)
+            val runLogErrCheck = visualDcHit || (!recentlyPinged && tickCount % 8 == 0 && sinceLaunch >= 25_000L && now >= slot.teleportGraceUntilMs)
             if (runLogErrCheck) {
                 val pidErr = detectOnScreenErrorForSlot(slot.pkg, pidNow, slot.lastLaunchMs)
                     ?: if (visualDcHit) ("267" to "Disconnected popup detected on screen (Leave / Reconnect dialog)") else null
@@ -2525,9 +2452,8 @@ object Rejoiner {
                 }
             }
 
-            // Live logout check for low-RAM unpinged clones (catches Roblox "All accounts / Sign in" logout
-            // screen within ~30-60s, kills ONLY the signed-out clone, and removes it from console!)
-            if (tickCount % 8 == 0 && sinceLaunch >= 35_000L && slot.memMb in 1..850 && !recentlyPinged) {
+            // Live logout check for low-RAM unpinged clones (only < 450MB true login screen!)
+            if (tickCount % 16 == 0 && sinceLaunch >= 45_000L && slot.memMb in 1..449 && !recentlyPinged) {
                 if (!hasLoggedInAccount(ctx, slot.pkg, fastCheck = false)) {
                     continue
                 }
@@ -2535,15 +2461,14 @@ object Rejoiner {
 
             if (now < slot.teleportGraceUntilMs) continue
 
-            // OS-LEVEL HARD FREEZE DETECTOR ONLY (zero false kills on lag, loading, or unexecuted Delta!):
-            // Only fires when Linux /proc/<pid>/stat proves Roblox itself consumed 0-1 CPU ticks for 80 FULL SECONDS!
-            val isHardFrozen = sinceLaunch >= 90_000L && slot.lastCpuTicks > 0L && slot.frozenTicks >= 20
-            val isRenderFrozen = sinceLaunch >= 90_000L && !cfg.render3dOff && slot.zeroFpsPings >= 25 && slot.frozenTicks >= 12
+            // ULTIMATE DETECTOR Layer 7: OS-Level Hard Freeze Detector (2s tick -> 40 ticks = 80s of 0 CPU!)
+            val isHardFrozen = sinceLaunch >= 90_000L && slot.lastCpuTicks > 0L && slot.frozenTicks >= 40
+            val isRenderFrozen = sinceLaunch >= 90_000L && !cfg.render3dOff && slot.zeroFpsPings >= 30 && slot.frozenTicks >= 24
             if (isHardFrozen || isRenderFrozen) {
                 val reasonDesc = if (isRenderFrozen) {
-                    "Roblox render frozen (0 FPS & 0 CPU for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
+                    "Roblox render frozen (0 FPS & 0 CPU for ${slot.frozenTicks * 2}s, ${slot.memMb}MB)"
                 } else {
-                    "Roblox frozen/hung (0 CPU activity for ${slot.frozenTicks * 4}s, ${slot.memMb}MB)"
+                    "Roblox frozen/hung (0 CPU activity for ${slot.frozenTicks * 2}s, ${slot.memMb}MB)"
                 }
                 slot.status = "OFFLINE"
                 slot.gameState = "Frozen -> Rejoin"
@@ -2554,10 +2479,11 @@ object Rejoiner {
                 slot.dcModalStrikes = 0
                 PilotCore.log("[REJOINER] ${slot.username} frozen ($reasonDesc) -> killing & rejoining ONLY this clone!")
                 notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining ONLY frozen clone (cache cleared)")
-                queueStaggeredLaunch(ctx, slot, "Frozen (${slot.frozenTicks * 4}s)", gen, clearCache = true)
+                queueStaggeredLaunch(ctx, slot, "Frozen (${slot.frozenTicks * 2}s)", gen, clearCache = true)
                 continue
             }
 
+            // EXTENDED Lua Bridge Ping Check (default 360s = 6 minutes!)
             val hasFreshPing = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) < pingTimeoutMs
             if (hasFreshPing) {
                 slot.notInGameChecks = 0
@@ -2568,37 +2494,59 @@ object Rejoiner {
                 continue
             }
 
-            // FULL STARTUP + EXECUTOR LOADING GRACE (180s+ default!):
-            // NEVER rejoin or click Receive Key while Roblox is still joining or Delta is loading!
+            // FULL STARTUP + EXECUTOR LOADING GRACE (210s default!)
             if (sinceLaunch < startupGraceMs) {
                 slot.status = "ACTIVE"
                 slot.gameState = if (slot.memMb >= 220) "Loading Executor..." else "Loading Game..."
                 continue
             }
 
-            // NOTE: NEVER kill a live in-game clone just because Delta didn't execute or stopped pinging!
-            // Lua pings are a bonus telemetry/instant-kick signal — NEVER a kill condition!
+            // v1.8.2 COMMON-SENSE SIBLING-KEYED RULE (with EXTENDED 300s/360s ping windows!):
+            // If ANOTHER clone on this phone IS actively pinging, Delta is 100% KEYED!
+            //   - Never pinged after 300s (5m) AND not confirmed in-game at >=950MB -> rejoin ONLY this clone!
+            //   - Previously pinged, then went silent for >= pingTimeoutMs (360s / 6m!) AND (<950MB OR no live window)
+            //     (catches 513MB zombies with `ping 2747s ago`!) -> rejoin ONLY this clone!
+            val neverPingedSinceLaunch = slot.lastPingMs < slot.lastLaunchMs && sinceLaunch >= max(startupGraceMs, 300_000L)
+            val stalePingDied = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) >= pingTimeoutMs
+            if (anyCloneActivelyKeyed && (neverPingedSinceLaunch || stalePingDied)) {
+                val missingWinNow = slot.noWindowTicks >= 2
+                val lowRamOrMissingWin = slot.memMb < 950 || missingWinNow
+                val presCheck = if (!lowRamOrMissingWin) checkRobloxPresence(slot, requireAuth = false) else -1
+                if (lowRamOrMissingWin || presCheck != 2) {
+                    val silentSec = if (stalePingDied) (now - slot.lastPingMs) / 1000L else sinceLaunch / 1000L
+                    val reasonDesc = if (stalePingDied) {
+                        "Bridge ping died (${silentSec}s ago, ${slot.memMb}MB) while sibling clone is active"
+                    } else {
+                        "No executor ping after ${silentSec}s while sibling clone is keyed & active (${slot.memMb}MB)"
+                    }
+                    slot.status = "OFFLINE"
+                    slot.reportedOnline = false
+                    slot.gameState = "No Ping -> Rejoin"
+                    slot.lastKickReason = reasonDesc.take(160)
+                    PilotCore.log("[REJOINER] ${slot.username} silent for ${silentSec}s (${slot.memMb}MB) while Delta is keyed -> killing & rejoining ONLY this clone!")
+                    notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining unpinged/silent clone")
+                    queueStaggeredLaunch(ctx, slot, "Extended Ping Timeout", gen, clearCache = false)
+                    continue
+                }
+            }
 
-            // ROBLOX API + RAM-GROWTH HEALTH CHECK (100% LAG-SAFE & PRIVACY-SAFE!):
-            //   - presence == 2 (IN-GAME) -> healthy!
-            //   - RAM >= 950MB -> ALWAYS treated as IN-GAME (protects privacy-hidden accounts whose Roblox Presence
-            //     API returns 0 or 1 even while actively playing, AND protects clones where Delta didn't execute!)
-            //   - RAM growing (>= +50MB since last check) -> actively loading map -> reset strikes & wait calmly!
-            //   - presence == 0 or 1 AND RAM stalled < 850MB (true Roblox Home RAM!) -> 1 warm nudge at 3/6, rejoin at 6/6!
-            if ((now - slot.lastPresenceCheckMs) > 35_000L) {
+            // v1.8.2 ROBLOX API-FIRST HEALTH CHECK (every 30s):
+            //   - presence == 2 (IN-GAME) -> healthy (only when clone actually has a window!)
+            //   - presence == 0 while RAM >= 950MB & active CPU & live window -> privacy-hidden IN-GAME!
+            //   - presence == 1 (Home) or low-RAM 0 -> warm nudge at 2/4, rejoin ONLY this clone at 4/4!
+            if ((now - slot.lastPresenceCheckMs) > 30_000L) {
                 slot.lastPresenceCheckMs = now
                 val presence = checkRobloxPresence(slot, requireAuth = true)
                 val prevMem = slot.lastPresenceMemMb
                 slot.lastPresenceMemMb = slot.memMb
                 val ramActivelyGrowing = prevMem > 0 && slot.memMb >= prevMem + 50
-                // Only trust `presence == 1` to override high RAM when THIS clone's own cookie was verified
-                // VALID (when authenticated as yourself, Roblox ALWAYS returns 2 if in-game regardless of privacy!).
                 val hasVerifiedOwnCookie = cookieCheckCache[slot.pkg]?.let { (now - it.third) < 600_000L } == true
                 val verifiedAuthHome = hasVerifiedOwnCookie && presence == 1 && sinceLaunch >= 180_000L && !ramActivelyGrowing
-                val highRamActiveInGame = slot.memMb >= 950 && slot.frozenTicks < 15 && !verifiedAuthHome
+                val hasWindowOk = slot.noWindowTicks == 0
+                val highRamActiveInGame = hasWindowOk && slot.memMb >= 950 && slot.frozenTicks < 20 && !verifiedAuthHome
 
                 when {
-                    presence == 2 || highRamActiveInGame -> {
+                    (presence == 2 && hasWindowOk) || highRamActiveInGame -> {
                         slot.notInGameChecks = 0
                         slot.status = "ACTIVE"
                         slot.gameState = if (slot.lastPingMs > 0L) "In-Game (API)" else "In-Game (${slot.memMb}MB)"
@@ -2607,9 +2555,6 @@ object Rejoiner {
                             val tag = if (presence == 2) "Roblox API In-Game" else "Active In-Game"
                             PilotCore.log("Online Account - ${slot.username} ($tag, ${slot.memMb}MB)")
                         }
-                        // Self-healing early-expiry override: if a 23h timer was set earlier, but clones have been
-                        // running in-game for 2.5m+ with ZERO Lua bridge pings across the entire phone for 4m+,
-                        // the key expired early -> auto-clear the stale timer so auto Delta capture runs!
                         val anyLaunchInFlight = launchingNow.get() || list.any { it.launchPending }
                         val staleTimerExpiredEarly = DeltaKeyWatcher.isKeyTimerActive(ctx) &&
                             !anyCloneActivelyKeyed &&
@@ -2621,11 +2566,6 @@ object Rejoiner {
                             PilotCore.log("[DELTA-TIMER] No Lua bridge pings for 4m+ while clones are in-game -> auto-clearing stale timer to check Delta key!")
                             DeltaKeyWatcher.clearKeyTimer(ctx)
                         }
-
-                        // ONLY check for Delta Welcome Back card when:
-                        //   1) ZERO clones on this phone are keyed/pinging, AND
-                        //   2) 23h Delta Key Timer has EXPIRED (`!isKeyTimerActive`), AND
-                        //   3) AFTER clone is confirmed IN-GAME!
                         if (!anyCloneActivelyKeyed &&
                             !DeltaKeyWatcher.isKeyTimerActive(ctx) &&
                             cfg.autoGetDeltaKey &&
@@ -2641,26 +2581,23 @@ object Rejoiner {
                         }
                     }
                     (presence == 0 || presence == 1) && ramActivelyGrowing -> {
-                        // Actively loading 3D world (RAM climbing) -> DO NOT interrupt or count against it!
                         slot.notInGameChecks = 0
                         slot.status = "ACTIVE"
                         slot.gameState = "Loading Map (${slot.memMb}MB)..."
                     }
                     presence == 0 || presence == 1 -> {
                         slot.notInGameChecks++
-                        val canNudgeOrRejoin = (slot.memMb < 850) || verifiedAuthHome
-                        if (slot.notInGameChecks == 3 && canNudgeOrRejoin) {
-                            // ONE gentle warm nudge, then give a full 60s grace before checking again!
+                        val canNudgeOrRejoin = (slot.memMb < 950) || verifiedAuthHome || !hasWindowOk
+                        if (slot.notInGameChecks == 2 && canNudgeOrRejoin) {
                             val deepLink = buildLaunchUri(cfg, slot)
                             if (deepLink.isNotBlank() && running.get() && !forceStopped.get() && isBotActive(gen)) {
-                                PilotCore.log("[REJOINER] ${slot.username} on Home (${slot.memMb}MB, 3/6) -> sending 1 warm direct-join nudge (no kill!)")
+                                PilotCore.log("[REJOINER] ${slot.username} on Home/Loading (${slot.memMb}MB, 2/4) -> sending warm direct-join nudge (no kill!)")
                                 SuShell.exec(buildDirectLaunchShell(slot.pkg, deepLink))
-                                slot.lastPresenceCheckMs = now + 25_000L
                             }
                             slot.gameState = "Joining Game..."
-                        } else if (slot.notInGameChecks >= 6 && canNudgeOrRejoin) {
-                            val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed 6x by Roblox API)"
-                            else "Not in game / Disconnected (${slot.memMb}MB, confirmed 6x by Roblox API)"
+                        } else if (slot.notInGameChecks >= 4 && canNudgeOrRejoin) {
+                            val reasonDesc = if (presence == 1) "Stuck on Roblox Home (${slot.memMb}MB, confirmed 4x by Roblox API)"
+                            else "Not in game / Disconnected (${slot.memMb}MB, confirmed 4x by Roblox API)"
                             slot.status = "OFFLINE"
                             slot.reportedOnline = false
                             slot.notInGameChecks = 0
@@ -2671,11 +2608,10 @@ object Rejoiner {
                             queueStaggeredLaunch(ctx, slot, slot.gameState, gen, clearCache = false)
                             continue
                         } else {
-                            slot.gameState = if (presence == 1) "Joining (${slot.notInGameChecks}/6)..." else "Loading (${slot.notInGameChecks}/6)..."
+                            slot.gameState = if (presence == 1) "Joining (${slot.notInGameChecks}/4)..." else "Loading (${slot.notInGameChecks}/4)..."
                         }
                     }
                     else -> {
-                        // Roblox API unavailable -> fall back ONLY to true hard OS deadlock (120s of 0 CPU!)
                         if (slot.lastCpuTicks > 0L && slot.frozenTicks >= 60) {
                             val reasonDesc = "App hard-frozen (0 CPU activity for ${slot.frozenTicks * 2}s, ${slot.memMb}MB)"
                             slot.status = "OFFLINE"
@@ -2686,7 +2622,7 @@ object Rejoiner {
                             notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining clone (cache cleared)")
                             queueStaggeredLaunch(ctx, slot, "Hard freeze (${slot.frozenTicks * 2}s)", gen, clearCache = true)
                             continue
-                        } else if (slot.memMb >= 220) {
+                        } else if (slot.memMb >= 220 && hasWindowOk) {
                             slot.status = "ACTIVE"
                             slot.gameState = "In-Game (${slot.memMb}MB)"
                         }

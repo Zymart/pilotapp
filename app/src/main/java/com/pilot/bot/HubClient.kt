@@ -514,7 +514,9 @@ class HubClient(private val ctx: Context) {
                         return Triple("⏸️", "Paused", 0xF59E0B)
                     }
                     val (liveRss, hasWin) = liveMap[acc.pkg] ?: (0 to false)
-                    val isCloneOpen = liveRss >= 200 && (hasWin || liveRss >= 450)
+                    val hasFreshPing = s != null && s.lastPingMs > 0L && (nowMs - s.lastPingMs) < 90_000L
+                    // Require a REAL window on screen (or fresh Lua ping <90s) — NEVER treat a 513MB closed zombie as Open!
+                    val isCloneOpen = (liveRss >= 200 && hasWin) || (liveRss >= 200 && hasFreshPing)
                     if (!isCloneOpen) {
                         if (s != null) {
                             s.memMb = 0
@@ -522,14 +524,17 @@ class HubClient(private val ctx: Context) {
                             s.pingMs = 0
                             s.reportedOnline = false
                             if (s.status == "ACTIVE") {
-                                s.gameState = if (Rejoiner.isRunning()) "Closed" else "Not Open"
+                                s.gameState = if (Rejoiner.isRunning()) "Not Open" else "Stopped"
                             }
                         }
-                        val label = if (Rejoiner.isRunning()) "Not Open (Closed)" else "Not Open (Stopped)"
+                        val label = when {
+                            liveRss >= 200 -> "Not Open (Zombie ${liveRss}MB)"
+                            Rejoiner.isRunning() -> "Not Open (Closed)"
+                            else -> "Not Open (Stopped)"
+                        }
                         return Triple("⚫", label, 0xEF4444)
                     }
                     if (s != null) s.memMb = liveRss
-                    val hasFreshPing = s != null && s.lastPingMs > 0L && (nowMs - s.lastPingMs) < 90_000L
                     val isInGame = hasFreshPing || liveRss >= 900 || (s?.reportedOnline == true && liveRss >= 450)
                     return if (isInGame) {
                         Triple("🟢", "In-Game (${liveRss}MB)", 0x22C55E)

@@ -462,7 +462,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v2.1.8"
+    const val APP_VERSION = "v2.2.0"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -2113,8 +2113,10 @@ object PilotCore {
         val now = System.currentTimeMillis()
         val liveEntry = liveMap?.get(a.pkg)
         val liveRss = liveEntry?.first ?: slot?.memMb ?: 0
-        val hasWin = liveEntry?.second ?: (liveRss >= 450)
-        val isCloneOpen = liveRss >= 200 && (hasWin || liveRss >= 450)
+        val hasWin = liveEntry?.second ?: false
+        val hasFreshPing = slot != null && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 90_000L
+        // Require a REAL window on screen (or fresh Lua ping <90s) — NEVER show a closed 513MB zombie as Running!
+        val isCloneOpen = liveRss >= 200 && (hasWin || hasFreshPing)
         val telemetry = if (isCloneOpen && slot != null && slot.lastPingMs > 0L) {
             val ago = (now - slot.lastPingMs) / 1000L
             " • `${slot.fps} FPS` • `${slot.pingMs}ms` • ping `${ago}s` ago"
@@ -2128,6 +2130,8 @@ object PilotCore {
         val tag = when (a.status) {
             "ACTIVE" -> if (isCloneOpen) {
                 "🟢 *(Running • ${liveRss}MB)*$extra$telemetry"
+            } else if (liveRss >= 200) {
+                "⚫ *(Not Open / Zombie ${liveRss}MB)*$extra"
             } else {
                 "⚫ *(Not Open)*$extra"
             }
