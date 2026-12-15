@@ -832,16 +832,16 @@ object Rejoiner {
         for (src in listOf(stackList, actDump)) {
             for (block in src.split(Regex("""Stack(?:\s+id=|\s+#)""")).drop(1)) {
                 val sid = idStartRx.find(block.trimStart())?.groupValues?.get(1)?.toIntOrNull() ?: continue
-                val chunk = block.take(1200)
-                val isFreeform = chunk.contains("windowingMode=5") ||
-                    chunk.contains("mWindowingMode=freeform", ignoreCase = true) ||
-                    chunk.contains("freeform", ignoreCase = true)
-                val isHome = chunk.contains("activityType=home", ignoreCase = true) || sid == 0
+                val isFreeform = block.contains("windowingMode=5") ||
+                    block.contains("mWindowingMode=freeform", ignoreCase = true) ||
+                    block.contains("freeform", ignoreCase = true)
+                val isHome = block.contains("activityType=home", ignoreCase = true) || sid == 0
                 if (!isFreeform && !isHome && fullscreenStackId == null && sid > 0) {
                     fullscreenStackId = sid
                 }
                 if (!isFreeform) continue
-                if (aliveOtherPkgs.any { chunk.contains(it) }) continue
+                // NEVER touch a stack that contains ANY live surviving sibling clone (check FULL block, not truncated!)
+                if (aliveOtherPkgs.any { block.contains(it) }) continue
                 stackIds.add(sid)
             }
         }
@@ -2227,7 +2227,8 @@ object Rejoiner {
             val scanTargets = list.filter { s ->
                 !s.paused && !s.launchPending &&
                     liveMemMap.containsKey(s.pkg) &&
-                    (now - s.lastLaunchMs) >= 25_000L
+                    (now - s.lastLaunchMs) >= 45_000L &&
+                    now >= s.teleportGraceUntilMs
             }
             val unpingedHomeCandidates = scanTargets.filter { s ->
                 (now - s.lastLaunchMs) >= 60_000L &&
@@ -2418,8 +2419,9 @@ object Rejoiner {
             }
 
             // ULTIMATE DETECTOR Layer 3 & 5: Visual Disconnected-modal + per-PID logcat + Roblox .log check!
-            // Require >= 45s uptime before log/logcat scanning so previous-session logs NEVER false-trigger!
-            val visualDcHit = slot.pkg in visualDcPkgs
+            // NEVER fire during teleport grace (dark gray teleport loading cards look like modals!) and
+            // require >= 45s uptime so previous-session logs NEVER false-trigger!
+            val visualDcHit = (slot.pkg in visualDcPkgs) && now >= slot.teleportGraceUntilMs
             val recentlyPinged = slot.lastPingMs >= slot.lastLaunchMs && slot.lastPingMs > 0L && (now - slot.lastPingMs) < 30_000L
             val runLogErrCheck = visualDcHit || (!recentlyPinged && tickCount % 10 == 0 && sinceLaunch >= 45_000L && now >= slot.teleportGraceUntilMs)
             if (runLogErrCheck) {
@@ -2450,8 +2452,11 @@ object Rejoiner {
                         slot.lastKickReason = reasonDesc.take(160)
                         slot.reportedOnline = false
                         PilotCore.log("[REJOINER] ${slot.username} disconnected ($code${if (visualDcHit) ", visual modal" else ""}) -> rejoining ONLY this clone!")
-                        notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining ONLY this clone (cache cleared)")
-                        queueStaggeredLaunch(ctx, slot, "Disconnected ($code)", gen, clearCache = true)
+                        notifyDisconnectAlert(ctx, slot, reasonDesc, "Auto-rejoining ONLY this clone")
+                        // Avoid wiping /cache on single-clone visual/disconnect rejoins (cache wipe forces massive shader
+                        // recompilation RAM spikes that trigger Android lmkd OOM-kills on surviving sibling clones!)
+                        val shouldWipeCache = !visualDcHit && code in setOf("268", "304")
+                        queueStaggeredLaunch(ctx, slot, "Disconnected ($code)", gen, clearCache = shouldWipeCache)
                         continue
                     }
                 }
@@ -2739,7 +2744,12 @@ object Rejoiner {
                 }
 
                 val cfg = loadConfig(ctx)
-                restoreNativeWindowingDefaults()
+                // On single-clone rejoins (!isBatchItem), NEVER call restoreNativeWindowingDefaults() or
+                // purgeFreeformStacksAndTasks() — those touch shared ActivityManager stacks and can knock out
+                // the other 3 surviving Roblox clones!
+                if (isBatchItem) {
+                    restoreNativeWindowingDefaults()
+                }
                 // Always ensure this slot has valid in-screen tile bounds even if launched individually
                 if (slot.targetBounds == null) {
                     val infoNow = getLiveDisplayInfo(ctx)
@@ -2753,14 +2763,26 @@ object Rejoiner {
                 val targetRect = slot.targetBounds
                 PilotCore.log("[REJOINER] ⚡ Launching ${slot.username} (${slot.pkg.removePrefix("com.roblox.")}) — $reason")
 
+                // Shield ALL surviving sibling clones with oom_score_adj=-900 and drop Linux page cache
+                // BEFORE restarting this 1 clone so Android lmkd NEVER OOM-kills sibling clones during boot!
+                val siblingShield = if (!isBatchItem) {
+                    val siblings = slots.keys.filter { it != slot.pkg }
+                    val shieldLoop = siblings.joinToString("; ") { sp ->
+                        "for _sp in \$(pidof '$sp' 2>/dev/null); do echo -900 > /proc/\$_sp/oom_score_adj 2>/dev/null; done"
+                    }
+                    "$shieldLoop; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; "
+                } else ""
+
                 val stopCmd = StringBuilder()
+                stopCmd.append(siblingShield)
                 stopCmd.append(buildExactStopPackageCmd(slot.pkg)).append("; ")
                 if (!alreadyKilled && clearCache) {
                     stopCmd.append("rm -rf /data/data/${slot.pkg}/cache/* /data/data/${slot.pkg}/code_cache/* 2>/dev/null; ")
                 }
-                stopCmd.append("sleep 0.15")
+                stopCmd.append("sleep 0.25")
                 SuShell.exec(stopCmd.toString())
-                if (!alreadyKilled) {
+                // ONLY purge freeform stacks on full batch launches, NEVER during single-clone rejoins!
+                if (!alreadyKilled && isBatchItem) {
                     purgeFreeformStacksAndTasks(listOf(slot.pkg))
                 }
                 // ALWAYS write FloatingWindowManager bounds IMMEDIATELY after force-stop so
