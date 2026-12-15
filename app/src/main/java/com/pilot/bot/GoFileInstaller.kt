@@ -147,7 +147,7 @@ object GoFileInstaller {
         for (cid in cids) {
             for ((modeKey, wtVal) in candidates) {
                 val urlStr = "https://api.gofile.io/contents/$cid?cache=true&contentFilter=&page=1&pageSize=1000&sortField=name&sortDirection=1$pwParam"
-                val pair = runCatching {
+                val pair: Pair<Int, String> = try {
                     val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 15_000
@@ -167,16 +167,17 @@ object GoFileInstaller {
                     }.getOrDefault("")
                     conn.disconnect()
                     code to body
-                }.getOrElse {
-                    lastErr = "${it.javaClass.simpleName}: ${it.message.orEmpty()}"
+                } catch (t: Throwable) {
+                    lastErr = "${t.javaClass.simpleName}: ${t.message.orEmpty()}"
                     continue
                 }
                 val obj = runCatching { JSONObject(pair.second) }.getOrNull()
                 val status = obj?.optString("status").orEmpty()
-                if (status == "ok" && obj?.optJSONObject("data") != null) {
+                val dataObj = obj?.optJSONObject("data")
+                if (status == "ok" && dataObj != null) {
                     cachedWtMode = modeKey
                     val out = JSONObject()
-                        .put("payload", obj.getJSONObject("data"))
+                        .put("payload", dataObj)
                         .put("cid", cid)
                         .put("token", token)
                         .put("ua", GOFILE_UA)
