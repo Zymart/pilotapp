@@ -98,42 +98,50 @@ object GoFileInstaller {
         throw RuntimeException("GoFile guest token failed ($lastErr)")
     }
 
-    private fun collectWtCandidates(token: String): List<Pair<Pair<String, String>, String>> {
+    private fun collectFastWtCandidates(token: String): List<Pair<Pair<String, String>, String>> {
         val modes = LinkedHashSet<Pair<String, String>>()
         cachedWtMode?.let { modes.add(it) }
+        // Try static GoFile wt FIRST (1 instant HTTP call!), then the 4 known dynamic salts — ZERO JS downloads!
+        modes.add("static" to "4fd6sg89d7s6")
         listOf("5d4f7g8sd45fsd", "9844d94d963d30", "12af056dacea0b", "gf2026x").forEach { modes.add("dyn" to it) }
-        val staticWts = mutableListOf<String>()
-        for (jsUrl in listOf("https://gofile.io/dist/js/config.js", "https://gofile.io/dist/js/wt.obf.js")) {
-            runCatching {
-                val conn = (URL(jsUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 8_000
-                    readTimeout = 8_000
-                    setRequestProperty("User-Agent", GOFILE_UA)
-                }
-                if (conn.responseCode == 200) {
-                    val txt = conn.inputStream.bufferedReader().readText()
-                    Regex("""wt["']?\s*[:=]\s*["']([A-Za-z0-9_-]{6,32})["']""").find(txt)?.groupValues?.get(1)?.let {
-                        staticWts.add(it)
-                    }
-                    Regex("""["']([0-9a-f]{12,16})["']""").findAll(txt).forEach { m ->
-                        modes.add("dyn" to m.groupValues[1])
-                    }
-                }
-                conn.disconnect()
-            }
-        }
-        (staticWts + "4fd6sg89d7s6").forEach { modes.add("static" to it) }
         return modes.map { m ->
             val wtVal = if (m.first == "dyn") calcDynamicWt(token, m.second) else m.second
             m to wtVal
         }
     }
 
+    private fun collectFallbackJsWtCandidates(token: String, alreadyTried: Set<Pair<String, String>>): List<Pair<Pair<String, String>, String>> {
+        val modes = LinkedHashSet<Pair<String, String>>()
+        for (jsUrl in listOf("https://gofile.io/dist/js/config.js", "https://gofile.io/dist/js/wt.obf.js")) {
+            runCatching {
+                val conn = (URL(jsUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5_000
+                    readTimeout = 5_000
+                    setRequestProperty("User-Agent", GOFILE_UA)
+                }
+                if (conn.responseCode == 200) {
+                    val txt = conn.inputStream.bufferedReader().readText()
+                    Regex("""wt["']?\s*[:=]\s*["']([A-Za-z0-9_-]{6,32})["']""").find(txt)?.groupValues?.get(1)?.let {
+                        modes.add("static" to it)
+                    }
+                    Regex("""["']([0-9a-f]{12,16})["']""").findAll(txt).take(3).forEach { m ->
+                        modes.add("dyn" to m.groupValues[1])
+                    }
+                }
+                conn.disconnect()
+            }
+        }
+        return modes.filter { it !in alreadyTried }.map { m ->
+            val wtVal = if (m.first == "dyn") calcDynamicWt(token, m.second) else m.second
+            m to wtVal
+        }
+    }
+
     /**
-     * Fetches GoFile folder/file contents directly from this UGPhone's network (fallback when
-     * Bot-Hosting's datacenter IP is blocked or timed out by GoFile).
+     * Fetches GoFile folder/file contents directly from this UGPhone's network (~0.5-1.5s!).
      */
     fun browseContents(contentId: String, fallbackId: String = "", password: String = ""): Pair<Boolean, JSONObject> {
+        val tStart = System.currentTimeMillis()
         val cids = listOf(contentId.trim(), fallbackId.trim()).filter { it.isNotEmpty() }.distinct()
         if (cids.isEmpty()) return false to JSONObject().put("error", "Invalid GoFile content ID")
         val token = try {
@@ -142,55 +150,69 @@ object GoFileInstaller {
             return false to JSONObject().put("error", t.message ?: t.javaClass.simpleName)
         }
         val pwParam = if (password.trim().isNotEmpty()) "&password=${URLEncoder.encode(sha256Hex(password.trim()), "UTF-8")}" else ""
-        val candidates = collectWtCandidates(token)
+        val fastCandidates = collectFastWtCandidates(token)
+        val tried = HashSet<Pair<String, String>>()
         var lastErr = "GoFile browse failed"
-        for (cid in cids) {
-            for ((modeKey, wtVal) in candidates) {
-                val urlStr = "https://api.gofile.io/contents/$cid?cache=true&contentFilter=&page=1&pageSize=1000&sortField=name&sortDirection=1$pwParam"
-                val pair: Pair<Int, String> = try {
-                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 15_000
-                        readTimeout = 15_000
-                        setRequestProperty("User-Agent", GOFILE_UA)
-                        setRequestProperty("Accept", "*/*")
-                        setRequestProperty("Accept-Language", "$GOFILE_LANG,en;q=0.5")
-                        setRequestProperty("Authorization", "Bearer $token")
-                        setRequestProperty("X-Website-Token", wtVal)
-                        setRequestProperty("X-BL", GOFILE_LANG)
-                        setRequestProperty("Origin", "https://gofile.io")
-                        setRequestProperty("Referer", "https://gofile.io/")
+
+        fun tryList(list: List<Pair<Pair<String, String>, String>>): Pair<Boolean, JSONObject>? {
+            for (cid in cids) {
+                for ((modeKey, wtVal) in list) {
+                    tried.add(modeKey)
+                    val urlStr = "https://api.gofile.io/contents/$cid?cache=true&contentFilter=&page=1&pageSize=1000&sortField=name&sortDirection=1$pwParam"
+                    val pair: Pair<Int, String> = try {
+                        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 6_000
+                            readTimeout = 8_000
+                            setRequestProperty("User-Agent", GOFILE_UA)
+                            setRequestProperty("Accept", "*/*")
+                            setRequestProperty("Accept-Language", "$GOFILE_LANG,en;q=0.5")
+                            setRequestProperty("Authorization", "Bearer $token")
+                            setRequestProperty("X-Website-Token", wtVal)
+                            setRequestProperty("X-BL", GOFILE_LANG)
+                            setRequestProperty("Origin", "https://gofile.io")
+                            setRequestProperty("Referer", "https://gofile.io/")
+                        }
+                        val code = conn.responseCode
+                        val body = runCatching {
+                            (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
+                        }.getOrDefault("")
+                        conn.disconnect()
+                        code to body
+                    } catch (t: Throwable) {
+                        lastErr = "${t.javaClass.simpleName}: ${t.message.orEmpty()}"
+                        continue
                     }
-                    val code = conn.responseCode
-                    val body = runCatching {
-                        (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
-                    }.getOrDefault("")
-                    conn.disconnect()
-                    code to body
-                } catch (t: Throwable) {
-                    lastErr = "${t.javaClass.simpleName}: ${t.message.orEmpty()}"
-                    continue
-                }
-                val obj = runCatching { JSONObject(pair.second) }.getOrNull()
-                val status = obj?.optString("status").orEmpty()
-                val dataObj = obj?.optJSONObject("data")
-                if (status == "ok" && dataObj != null) {
-                    cachedWtMode = modeKey
-                    val out = JSONObject()
-                        .put("payload", dataObj)
-                        .put("cid", cid)
-                        .put("token", token)
-                        .put("ua", GOFILE_UA)
-                    return true to out
-                }
-                lastErr = "${status.ifBlank { "HTTP ${pair.first}" }} (id=$cid)"
-                if (status in listOf("error-passwordRequired", "error-passwordWrong")) {
-                    return false to JSONObject().put("error", "GoFile returned `$status`")
-                }
-                if (status in listOf("error-notFound", "error-notPublic", "error-notOwner")) {
-                    break
+                    val obj = runCatching { JSONObject(pair.second) }.getOrNull()
+                    val status = obj?.optString("status").orEmpty()
+                    val dataObj = obj?.optJSONObject("data")
+                    if (status == "ok" && dataObj != null) {
+                        cachedWtMode = modeKey
+                        val out = JSONObject()
+                            .put("payload", dataObj)
+                            .put("cid", cid)
+                            .put("token", token)
+                            .put("ua", GOFILE_UA)
+                            .put("wt_mode", "${modeKey.first}:${modeKey.second}")
+                            .put("elapsed_ms", System.currentTimeMillis() - tStart)
+                        return true to out
+                    }
+                    lastErr = "${status.ifBlank { "HTTP ${pair.first}" }} (id=$cid)"
+                    if (status in listOf("error-passwordRequired", "error-passwordWrong")) {
+                        return false to JSONObject().put("error", "GoFile returned `$status`")
+                    }
+                    if (status in listOf("error-notFound", "error-notPublic", "error-notOwner")) {
+                        break
+                    }
                 }
             }
+            return null
+        }
+
+        tryList(fastCandidates)?.let { return it }
+        val fallbackList = collectFallbackJsWtCandidates(token, tried)
+        if (fallbackList.isNotEmpty()) {
+            tryList(fallbackList)?.let { return it }
         }
         return false to JSONObject().put("error", lastErr)
     }
