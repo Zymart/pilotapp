@@ -1190,6 +1190,85 @@ class HubClient(private val ctx: Context) {
                 handleCommand(JSONObject(pkt.toString()).put("cmd", "get_config"))
             }
 
+            "nousigi_list" -> {
+                val res = NousigiConfigHelper.listConfigs(ctx)
+                val count = res.optJSONArray("files")?.length() ?: 0
+                reply(reqId, true, "🧩 Nousigi Configs ($cl)", "Found **$count** config file(s).", 0x38BDF8, data = res)
+            }
+
+            "nousigi_read" -> {
+                val acct = args.optString("account").trim()
+                val fname = args.optString("filename").trim()
+                val game = args.optString("game").trim()
+                val (ok, dataObj) = NousigiConfigHelper.readConfig(ctx, acct, fname, game)
+                if (ok) {
+                    reply(reqId, true, "🧩 Nousigi Read ($cl)", "Loaded `${dataObj.optString("filename")}`.", 0x22C55E, data = dataObj)
+                } else {
+                    reply(reqId, false, "❌ Nousigi Read Failed ($cl)", dataObj.optString("error", "Read failed"), 0xEF4444, data = dataObj)
+                }
+            }
+
+            "nousigi_patch" -> {
+                val acct = args.optString("account").trim()
+                val fname = args.optString("filename").trim()
+                val game = args.optString("game").trim()
+                val allAccts = args.optBoolean("target_all_accounts", false)
+                val pathArr = args.optJSONArray("section_path")
+                val secPath = mutableListOf<String>()
+                if (pathArr != null) {
+                    for (i in 0 until pathArr.length()) {
+                        val seg = pathArr.optString(i).trim()
+                        if (seg.isNotEmpty()) secPath.add(seg)
+                    }
+                }
+                val updatesObj = args.optJSONObject("updates") ?: run {
+                    val raw = args.optString("updates_json").trim()
+                    if (raw.isNotEmpty()) runCatching { JSONObject(raw) }.getOrNull() else null
+                }
+                if (updatesObj == null) {
+                    reply(reqId, false, "❌ Invalid Nousigi Patch", "No valid `updates` JSON provided.", 0xEF4444)
+                    return
+                }
+                val (ok, dataObj) = NousigiConfigHelper.patchConfig(ctx, acct, fname, game, secPath, updatesObj, allAccts)
+                if (ok) {
+                    reply(reqId, true, "✅ Nousigi Updated ($cl)", "Updated **${dataObj.optInt("count")}** config file(s).", 0x22C55E, data = dataObj)
+                } else {
+                    reply(reqId, false, "❌ Nousigi Patch Failed ($cl)", dataObj.optString("error", "Patch failed"), 0xEF4444, data = dataObj)
+                }
+            }
+
+            "nousigi_import" -> {
+                val acct = args.optString("account").trim()
+                val fname = args.optString("filename").trim()
+                val game = args.optString("game").trim()
+                val mode = args.optString("mode", "exact").trim()
+                val preserveWh = args.optBoolean("preserve_webhook", true)
+                val preserveParty = args.optBoolean("preserve_party", false)
+                val allAccts = args.optBoolean("target_all_accounts", false)
+                val cfgObj = args.optJSONObject("config") ?: run {
+                    val raw = args.optString("config_json").trim()
+                    if (raw.isNotEmpty()) runCatching { JSONObject(raw) }.getOrNull() else null
+                }
+                if (cfgObj == null) {
+                    reply(reqId, false, "❌ Invalid Nousigi Config", "Could not parse imported JSON config.", 0xEF4444)
+                    return
+                }
+                val (ok, dataObj) = NousigiConfigHelper.importConfig(
+                    ctx, acct, fname, game, cfgObj, mode, preserveWh, preserveParty, allAccts
+                )
+                if (ok) {
+                    reply(
+                        reqId, true,
+                        "✅ Nousigi Config Imported ($cl)",
+                        "Applied (${dataObj.optString("mode")}) to **${dataObj.optInt("count")}** file(s).",
+                        0x22C55E,
+                        data = dataObj
+                    )
+                } else {
+                    reply(reqId, false, "❌ Nousigi Import Failed ($cl)", dataObj.optString("error", "Import failed"), 0xEF4444, data = dataObj)
+                }
+            }
+
             else -> reply(reqId, false, "⚠️ Unknown Command", "Unsupported command `$cmd` on **$cl**.")
         }
     }
