@@ -2032,7 +2032,8 @@ object PilotCore {
                 val outFile = encodeMaximizedContent(bmp, preHeaderOverlay, blue)
                 bmp.recycle()
                 rawFile.delete()
-                return (outFile ?: return null to "Capture Failed") to "Full Screen"
+                if (outFile == null) return null to "Capture Failed"
+                return outFile to "Full Screen"
             }
 
             val orig = origRect!!
@@ -2183,21 +2184,23 @@ object PilotCore {
                 probe = probeMaximized()
             }
 
-            if (!probe.didMaximize || probe.bmp == null) {
+            val finalProbe = probe
+            val maxBmp = finalProbe.bmp
+            if (!finalProbe.didMaximize || maxBmp == null) {
                 log("[CHECKSTATUS] Maximize tap genuinely did not expand window -> falling back to window crop")
                 beforeBmp?.recycle()
-                probe.bmp?.recycle()
-                val rawForCrop = probe.rawFile ?: captureFullScreenRaw(c) ?: return null to "Capture Failed"
+                maxBmp?.recycle()
+                val rawForCrop = finalProbe.rawFile ?: captureFullScreenRaw(c) ?: return null to "Capture Failed"
                 return cropToCloneWindow(c, rawForCrop, pkg, explicitBounds = orig) to "Window Crop"
             }
 
             // Encode the FULL maximized clone view (NEVER crop back to the old small `orig` quadrant!)
-            val outFile = encodeMaximizedContent(probe.bmp, probe.postHdr, probe.blueBar)
-            probe.bmp.recycle()
-            probe.rawFile?.delete()
+            val outFile = encodeMaximizedContent(maxBmp, finalProbe.postHdr, finalProbe.blueBar)
+            maxBmp.recycle()
+            finalProbe.rawFile?.delete()
 
             // Immediately restore the clone back to its exact normal tiled size & position!
-            val restoredOk = restoreMaximizedAndVerify(probe.postHdr, probe.blueBar)
+            val restoredOk = restoreMaximizedAndVerify(finalProbe.postHdr, finalProbe.blueBar)
             beforeBmp?.recycle()
 
             if (outFile == null) return null to "Capture Failed"
