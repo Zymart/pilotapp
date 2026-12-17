@@ -437,10 +437,18 @@ object Rejoiner {
     fun loadConfig(ctx: Context): RejoinConfig {
         val p = PilotCore.prefs(ctx)
         val flagArmed = PilotCore.isRejoinArmedOnDisk()
+        val rawPlace = p.getString("rj_place", "8304191830").orEmpty().trim()
+        val healedPlace = if (rawPlace.isNotEmpty() && rawPlace.all { it.isDigit() } && rawPlace.length <= 4) {
+            p.edit().putString("rj_place", "8304191830").apply()
+            PilotCore.log("[REJOINER] Auto-healed invalid short placeId '$rawPlace' -> 8304191830")
+            "8304191830"
+        } else {
+            rawPlace
+        }
         return RejoinConfig(
             enabled = p.getBoolean("rj_enabled", false) || flagArmed,
             autoStartOnBoot = p.getBoolean("rj_boot", true),
-            targetPlaceId = p.getString("rj_place", "8304191830").orEmpty(),
+            targetPlaceId = healedPlace,
             privateServerLinks = p.getString("rj_vip", "").orEmpty(),
             accountTargets = parseAccountTargetsJson(p.getString("rj_account_targets", "").orEmpty()),
             fpsOptimization = p.getBoolean("rj_fps", true),
@@ -1850,7 +1858,7 @@ object Rejoiner {
         liveBoundsMap: Map<String, Rect> = emptyMap()
     ): Pair<Set<String>, Pair<Set<String>, Set<String>>> {
         val emptyRes = emptySet<String>() to (emptySet<String>() to emptySet<String>())
-        if (allLiveCandidates.isEmpty()) return emptyRes
+        if (allLiveCandidates.isEmpty() || PilotCore.screenshotInProgress) return emptyRes
         val ts = System.nanoTime()
         val tmpPath = "/data/local/tmp/pilot_dcscan_$ts.png"
         val localFile = File(ctx.cacheDir, "dcscan_$ts.png")
@@ -2821,9 +2829,10 @@ object Rejoiner {
         skipAccountVerify: Boolean = false,
         isBatchItem: Boolean = false,
         allowWhenStopped: Boolean = false,
-        paceAfterSec: Int = 0
+        paceAfterSec: Int = 0,
+        ignoreGlobalPause: Boolean = false
     ) {
-        if ((!allowWhenStopped && (!running.get() || forceStopped.get())) || isPaused()) {
+        if ((!allowWhenStopped && (!running.get() || forceStopped.get())) || (!ignoreGlobalPause && isPaused())) {
             slot.launchPending = false
             slot.launchPendingSinceMs = 0L
             return
@@ -2842,7 +2851,7 @@ object Rejoiner {
             var launchedOk = false
             try {
                 if ((!allowWhenStopped && (!running.get() || forceStopped.get())) ||
-                    isPaused() ||
+                    (!ignoreGlobalPause && isPaused()) ||
                     launchGeneration.get() != expectedLaunchGen
                 ) return@execute
                 slot.launchPendingSinceMs = System.currentTimeMillis()

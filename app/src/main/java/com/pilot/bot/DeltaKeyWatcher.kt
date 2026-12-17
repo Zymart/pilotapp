@@ -763,6 +763,7 @@ object DeltaKeyWatcher {
      *   3. Computes dead-center pixel coords for Focus header, Enter key, Continue, and Receive Key!
      */
     private fun detectDeltaWelcomePanel(appCtx: Context, box: Rect): DeltaPanelCoords? {
+        if (PilotCore.screenshotInProgress) return null
         val ts = System.nanoTime()
         val tmpPath = "/data/local/tmp/pilot_dscan_$ts.png"
         val localFile = File(appCtx.cacheDir, "dscan_$ts.png")

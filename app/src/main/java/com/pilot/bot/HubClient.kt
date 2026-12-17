@@ -479,7 +479,32 @@ class HubClient(private val ctx: Context) {
             }
 
             "ss" -> {
-                val list = PilotCore.cachedScan.ifEmpty { PilotCore.scanRbx(ctx) }
+                val target = args.optString("target").trim()
+                val list = PilotCore.scanRbx(ctx, fastCheck = true).sortedBy { it.pkg }
+                if (target.isNotEmpty() && !target.equals("all", true)) {
+                    val slotNum = Regex("""^(?:slot|clone|roblox|#)?\s*(\d{1,2})$""", RegexOption.IGNORE_CASE)
+                        .matchEntire(target)?.groupValues?.get(1)?.toIntOrNull()
+                    val q = target.lowercase()
+                    val match = list.firstOrNull { it.pkg.equals(q, true) || it.pkg.removePrefix("com.roblox.").equals(q, true) }
+                        ?: (if (slotNum != null && slotNum in 1..list.size) list[slotNum - 1] else null)
+                        ?: list.firstOrNull { it.user != "Empty" && it.user.equals(q, true) }
+                        ?: list.firstOrNull { q.length >= 2 && it.user != "Empty" && it.user.lowercase().contains(q) }
+                    if (match != null) {
+                        val (img, modeLabel) = PilotCore.captureMaximizedCloneScreenshot(ctx, match.pkg)
+                        if (img != null) {
+                            reply(
+                                reqId, true,
+                                "📸 $cl — ${match.user} (${match.pkg.removePrefix("com.roblox.")})",
+                                "Capture mode: **$modeLabel**",
+                                0x38BDF8, imageFile = img
+                            )
+                            img.delete()
+                        } else {
+                            reply(reqId, false, "📸 $cl — Capture Failed", "Could not capture `${match.pkg}` (`$modeLabel`).", 0xEF4444)
+                        }
+                        return
+                    }
+                }
                 val summary = if (list.isNotEmpty()) PilotCore.fmtAll(list) else "No Roblox slots found."
                 val img = PilotCore.captureFullScreen(ctx)
                 if (img != null) {
@@ -646,8 +671,14 @@ class HubClient(private val ctx: Context) {
 
             "rejoin" -> {
                 val target = args.optString("target").trim()
+                val slotOnly = args.optBoolean("slot_only", false)
+                val slotIdxArg = args.optInt("slot_index", 0)
                 val cfg = Rejoiner.loadConfig(ctx)
-                if (target.isEmpty() || target.equals("all", true)) {
+                val isPlaceOrVip = !slotOnly && (
+                    target.startsWith("http", true) ||
+                        (target.all { it.isDigit() } && target.length >= 5)
+                    )
+                if ((target.isEmpty() || target.equals("all", true)) && !slotOnly && slotIdxArg <= 0) {
                     if (!cfg.enabled) Rejoiner.saveConfig(ctx, cfg.copy(enabled = true))
                     PilotCore.setRejoinArmedOnDisk(true)
                     if (!Rejoiner.isRunning()) {
@@ -656,7 +687,7 @@ class HubClient(private val ctx: Context) {
                         Rejoiner.killAllAndStaggeredRejoin(ctx, "Slash /rejoin")
                     }
                     reply(reqId, true, "🔁 Rejoin All Started ($cl)", "Launching all logged-in clones in tiled positions...", 0x38BDF8)
-                } else if (target.startsWith("http", true) || target.all { it.isDigit() }) {
+                } else if (isPlaceOrVip) {
                     val updated = if (target.startsWith("http", true)) {
                         cfg.copy(enabled = true, privateServerLinks = target)
                     } else {
@@ -667,18 +698,53 @@ class HubClient(private val ctx: Context) {
                     if (!Rejoiner.isRunning()) Rejoiner.start(ctx) else Rejoiner.killAllAndStaggeredRejoin(ctx, "Target changed: $target")
                     reply(reqId, true, "🔁 Target Updated & Rejoining ($cl)", "Target: `$target`", 0x22C55E)
                 } else {
-                    val list = PilotCore.scanRbx(ctx)
+                    val list = PilotCore.scanRbx(ctx, fastCheck = true).sortedBy { it.pkg }
                     val q = target.lowercase()
-                    val match = list.firstOrNull {
-                        it.user != "Empty" && (it.user.equals(q, true) || it.user.lowercase().contains(q) || PilotCore.similarity(q, it.user.lowercase()) >= 0.45)
-                    } ?: list.firstOrNull { it.pkg.equals(target, true) || it.pkg.endsWith(".$q", true) }
+                    val parsedSlotNum = Regex("""^(?:slot|clone|roblox|#)?\s*(\d{1,2})$""", RegexOption.IGNORE_CASE)
+                        .matchEntire(target)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: if (slotIdxArg > 0) slotIdxArg else null
 
-                    if (match != null) {
-                        val slot = Rejoiner.slots.getOrPut(match.pkg) { CloneSlot(match.pkg, username = match.user, status = "ACTIVE") }
-                        Rejoiner.queueStaggeredLaunch(ctx, slot, "Slash /rejoin", allowWhenStopped = true)
-                        reply(reqId, true, "🔁 Rejoining ${match.user} ($cl)", "Restarting `${match.pkg}`...", 0x38BDF8)
+                    val match = list.firstOrNull {
+                        q.isNotEmpty() && (it.pkg.equals(q, true) || it.pkg.removePrefix("com.roblox.").equals(q, true))
+                    } ?: (if (parsedSlotNum != null && parsedSlotNum in 1..list.size) list[parsedSlotNum - 1] else null)
+                        ?: list.firstOrNull { q.isNotEmpty() && it.user != "Empty" && it.user.equals(q, true) }
+                        ?: list.firstOrNull { q.length >= 2 && it.user != "Empty" && it.user.lowercase().contains(q) }
+                        ?: list.firstOrNull { q.length >= 3 && it.user != "Empty" && PilotCore.similarity(q, it.user.lowercase()) >= 0.55 }
+
+                    if (match == null) {
+                        reply(reqId, false, "⚠️ Slot / Account Not Found ($cl)", "No slot or account matching `$target` on **$cl** (no clones were restarted).", 0xF59E0B)
+                    } else if (match.user == "Empty" || match.status == "EMPTY") {
+                        reply(reqId, false, "⚪ Slot Empty ($cl)", "Slot `${match.pkg.removePrefix("com.roblox.")}` has no logged-in account (other clones untouched).", 0xF59E0B)
                     } else {
-                        reply(reqId, false, "⚠️ Account Not Found", "No account matching `$target` on **$cl**.", 0xF59E0B)
+                        val lockedOut = match.status == "LOGGED OUT" || Rejoiner.isSlotLockedLoggedOut(ctx, match.pkg)
+                        val verifiedLoggedIn = if (lockedOut) Rejoiner.hasLoggedInAccount(ctx, match.pkg, fastCheck = false) else true
+                        if (!verifiedLoggedIn) {
+                            reply(reqId, false, "🔴 Account Logged Out ($cl)", "**${match.user}** (`${match.pkg.removePrefix("com.roblox.")}`) is logged out — skipped without touching other clones.", 0xEF4444)
+                        } else {
+                            val slot = Rejoiner.slots.getOrPut(match.pkg) { CloneSlot(match.pkg, username = match.user, status = "ACTIVE") }
+                            slot.username = match.user
+                            slot.status = "ACTIVE"
+                            slot.paused = false
+                            slot.launchPending = false
+                            slot.launchPendingSinceMs = 0L
+                            PilotCore.log("[HUB-REJOIN] Single-slot rejoin ONLY: ${match.user} (${match.pkg.removePrefix("com.roblox.")}) [query='$target']")
+                            Rejoiner.queueStaggeredLaunch(
+                                ctx,
+                                slot,
+                                "Slash /rejoin (slot only)",
+                                isBatchItem = false,
+                                allowWhenStopped = true,
+                                skipAccountVerify = true,
+                                ignoreGlobalPause = true
+                            )
+                            val slotPos = list.indexOfFirst { it.pkg == match.pkg } + 1
+                            reply(
+                                reqId, true,
+                                "🔁 Rejoining Slot [$slotPos] — ${match.user} ($cl)",
+                                "Restarting **ONLY** `${match.pkg.removePrefix("com.roblox.")}` — all other clones stay untouched.",
+                                0x38BDF8
+                            )
+                        }
                     }
                 }
             }

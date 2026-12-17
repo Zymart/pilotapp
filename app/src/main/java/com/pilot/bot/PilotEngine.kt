@@ -462,7 +462,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v2.2.4"
+    const val APP_VERSION = "v2.2.5"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -482,6 +482,7 @@ object PilotCore {
     @Volatile var onHandlerIdentityChanged: (() -> Unit)? = null
     @Volatile var onSlotsChanged: (() -> Unit)? = null
     @Volatile var cachedScan: List<AccInfo> = emptyList()
+    @Volatile var screenshotInProgress: Boolean = false
 
     private val logLines = CopyOnWriteArrayList<String>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -1766,12 +1767,215 @@ object PilotCore {
     }
 
     /**
-     * Temporarily maximizes a tiled App Cloner FloatingApp window to full screen (via its exact
-     * TouchListenerTop `[ □ ]` maximize button: `x = rect.right - 1.40 * headerH`,
-     * `y = rect.top - 0.50 * headerH`, guaranteed safe from Close button at `right - 1.0 * headerH`),
-     * takes a crisp full-screen screenshot WITHOUT disturbing any other clones, and immediately
-     * restores the clone back to its exact normal size and position!
+     * Finds App Cloner's live floating title bar overlay (`TYPE_APPLICATION_OVERLAY` / `ty=2038`)
+     * for `pkg` directly from `dumpsys window windows` (without the >=140px height filter used for
+     * Roblox game windows). Returns exact live screen pixel bounds `[left, top, right, bottom]` of
+     * the title bar both when tiled AND when maximized.
      */
+    internal fun findAppClonerHeaderOverlayRect(
+        pkg: String,
+        expectedHeaderH: Int,
+        winDumpOverride: String? = null
+    ): Rect? {
+        val winDump = winDumpOverride ?: SuShell.exec("dumpsys window windows 2>/dev/null")
+        if (winDump.isEmpty()) return null
+        val pkgRx = Regex("""\b${Regex.escape(pkg)}\b""")
+        val minBarH = max(18, (expectedHeaderH * 0.55f).toInt())
+        val maxBarH = max(96, (expectedHeaderH * 2.10f).toInt())
+        val frameRxList = listOf(
+            Regex("""mFrame=\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]"""),
+            Regex("""\bframe=\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]"""),
+            Regex("""(?:mBounds|mCompatFrame|mShownFrame|mVisibleFrame|Bounds)=Rect\((-?\d+),\s*(-?\d+)\s*-\s*(-?\d+),\s*(-?\d+)\)"""),
+            Regex("""(?:Frames:\s*containing|containing|frame|display)=\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]""")
+        )
+        var best: Rect? = null
+        var bestW = 0
+        for (block in winDump.split("Window #").drop(1)) {
+            if (!pkgRx.containsMatchIn(block)) continue
+            if (block.contains("mHasSurface=false") || block.contains("mViewVisibility=0x8") || block.contains("isVisible=false")) continue
+            val isOverlay = block.contains("APPLICATION_OVERLAY") ||
+                block.contains("ty=2038") ||
+                block.contains("SYSTEM_ALERT") ||
+                block.contains("SYSTEM_OVERLAY")
+            if (!isOverlay) continue
+            for (rx in frameRxList) {
+                var matchedInRx = false
+                for (m in rx.findAll(block)) {
+                    val l = m.groupValues[1].toIntOrNull() ?: continue
+                    val t = m.groupValues[2].toIntOrNull() ?: continue
+                    val r = m.groupValues[3].toIntOrNull() ?: continue
+                    val b = m.groupValues[4].toIntOrNull() ?: continue
+                    val w = r - l
+                    val h = b - t
+                    // Title bar is wide (>=180px) and thin (around 40dp), NOT a square minimized icon
+                    if (w >= 180 && h in minBarH..maxBarH && w > h * 2) {
+                        matchedInRx = true
+                        if (w > bestW) {
+                            bestW = w
+                            best = Rect(l, t, r, b)
+                        }
+                    }
+                }
+                if (matchedInRx) break
+            }
+        }
+        return best
+    }
+
+    /**
+     * Detects a FULL-WIDTH focused App Cloner Material Blue (`#2196F3`) title bar near the top of
+     * a live screenshot bitmap. Requires bright blue across BOTH left (14%-46%) AND right (54%-86%)
+     * halves of the screen so a half-width tiled clone or small blue Roblox icon NEVER false-matches!
+     * Returns exact pixel Rect `[left, top, right, bottom]` of the maximized title bar on screen.
+     */
+    internal fun detectMaximizedBlueTitleBar(bmp: Bitmap, expectedHeaderH: Int): Rect? {
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 300 || h < 200) return null
+        fun isBlueTitlePx(px: Int): Boolean {
+            val r = (px shr 16) and 0xFF
+            val g = (px shr 8) and 0xFF
+            val b = px and 0xFF
+            return b >= 165 && (b - r) >= 65 && (g - r) >= 30 && r <= 105
+        }
+        val maxScanY = min(h / 3, 240)
+        val lStart = (w * 0.14f).toInt()
+        val lEnd = (w * 0.46f).toInt()
+        val rStart = (w * 0.54f).toInt()
+        val rEnd = (w * 0.86f).toInt()
+        val minBandH = max(16, (expectedHeaderH * 0.45f).toInt())
+        val maxBandH = max(140, (expectedHeaderH * 2.30f).toInt())
+
+        var bestTop = -1
+        var bestBot = -1
+        var curTop = -1
+        var curBot = -1
+        var gap = 0
+
+        for (y in 0 until maxScanY) {
+            var lTot = 0
+            var lBlue = 0
+            var x = lStart
+            while (x <= lEnd) {
+                lTot++
+                if (isBlueTitlePx(bmp.getPixel(x, y))) lBlue++
+                x += 4
+            }
+            var rTot = 0
+            var rBlue = 0
+            x = rStart
+            while (x <= rEnd) {
+                rTot++
+                if (isBlueTitlePx(bmp.getPixel(x, y))) rBlue++
+                x += 4
+            }
+            val rowIsFullBlue = lTot > 0 && rTot > 0 &&
+                (lBlue.toFloat() / lTot.toFloat()) >= 0.45f &&
+                (rBlue.toFloat() / rTot.toFloat()) >= 0.45f
+            if (rowIsFullBlue) {
+                if (curTop < 0) curTop = y
+                curBot = y
+                gap = 0
+            } else if (curTop >= 0) {
+                gap++
+                if (gap > 2) {
+                    val bandH = curBot - curTop + 1
+                    if (bandH in minBandH..maxBandH && bandH > (bestBot - bestTop + 1)) {
+                        bestTop = curTop
+                        bestBot = curBot
+                    }
+                    curTop = -1
+                    curBot = -1
+                    gap = 0
+                }
+            }
+        }
+        if (curTop >= 0) {
+            val bandH = curBot - curTop + 1
+            if (bandH in minBandH..maxBandH && bandH > (bestBot - bestTop + 1)) {
+                bestTop = curTop
+                bestBot = curBot
+            }
+        }
+        if (bestTop < 0) return null
+
+        val midY = (bestTop + bestBot) / 2
+        val sampleYs = listOf(
+            (bestTop + 2).coerceAtMost(bestBot),
+            midY,
+            (bestBot - 2).coerceAtLeast(bestTop)
+        ).distinct()
+        var leftEdge = 0
+        for (pxX in 0 until w / 4) {
+            if (sampleYs.any { isBlueTitlePx(bmp.getPixel(pxX, it)) }) {
+                leftEdge = pxX
+                break
+            }
+        }
+        var rightEdge = w - 1
+        for (pxX in (w - 1) downTo (w * 3 / 4)) {
+            if (sampleYs.any { isBlueTitlePx(bmp.getPixel(pxX, it)) }) {
+                rightEdge = pxX
+                break
+            }
+        }
+        val barW = rightEdge - leftEdge + 1
+        return if (barW >= (w * 0.72f).toInt()) Rect(leftEdge, bestTop, rightEdge + 1, bestBot + 1) else null
+    }
+
+    /**
+     * Measures what fraction of screen pixels strictly OUTSIDE `excludeRect` (and its title bar)
+     * changed between two full-screen captures. When a tiled clone maximizes to cover the screen,
+     * pixels outside its old quadrant change dramatically (>=40%); when it restores, they return!
+     */
+    private fun computeOutsideDiffRatio(a: Bitmap, b: Bitmap, excludeRect: Rect, excludeHeaderH: Int): Float {
+        if (a.width != b.width || a.height != b.height || a.width < 100 || a.height < 100) return 0f
+        val w = a.width
+        val h = a.height
+        val exclL = excludeRect.left - 14
+        val exclT = excludeRect.top - excludeHeaderH - 14
+        val exclR = excludeRect.right + 14
+        val exclB = excludeRect.bottom + 14
+        val yMin = (h * 0.08f).toInt().coerceAtLeast(28)
+        val yMax = (h * 0.90f).toInt().coerceAtLeast(yMin + 10)
+        val xMin = 16
+        val xMax = (w - 16).coerceAtLeast(xMin + 10)
+        val cols = 22
+        val rows = 14
+        var total = 0
+        var changed = 0
+        for (ri in 0 until rows) {
+            val y = yMin + ((yMax - yMin) * ri) / max(1, rows - 1)
+            for (ci in 0 until cols) {
+                val x = xMin + ((xMax - xMin) * ci) / max(1, cols - 1)
+                if (x in exclL..exclR && y in exclT..exclB) continue
+                val p1 = a.getPixel(x, y)
+                val p2 = b.getPixel(x, y)
+                val diff = abs(((p1 shr 16) and 0xFF) - ((p2 shr 16) and 0xFF)) +
+                    abs(((p1 shr 8) and 0xFF) - ((p2 shr 8) and 0xFF)) +
+                    abs((p1 and 0xFF) - (p2 and 0xFF))
+                total++
+                if (diff > 48) changed++
+            }
+        }
+        return if (total < 10) 0f else changed.toFloat() / total.toFloat()
+    }
+
+    /**
+     * Temporarily maximizes a tiled App Cloner FloatingApp window to full screen (via its exact
+     * TouchListenerTop `[ □ ]` maximize button), verifies maximize LIVE via `dumpsys` overlay +
+     * full-width blue title bar pixels + outside-quadrant screen diff (NEVER trusting stale XML
+     * prefs!), encodes the FULL maximized screen (never cropped back to the small quadrant!), and
+     * immediately taps & live-verifies Restore `[ □ ]` back to its exact normal size and position!
+     */
+    private data class MaxProbe(
+        val rawFile: File?,
+        val bmp: Bitmap?,
+        val didMaximize: Boolean,
+        val postHdr: Rect?,
+        val blueBar: Rect?
+    )
+
     @Synchronized
     fun captureMaximizedCloneScreenshot(c: Context, pkg: String): Pair<File?, String> {
         val isRunning = SuShell.exec("pidof $pkg 2>/dev/null").isNotBlank()
@@ -1779,93 +1983,228 @@ object PilotCore {
             return captureFullScreen(c) to "Full Screen (App Closed)"
         }
 
-        Rejoiner.hold3dRenderForScreenshot(10_000L)
-        if (Rejoiner.loadConfig(c).render3dOff) {
-            runCatching { Thread.sleep(1_800L) }
-        }
+        screenshotInProgress = true
+        try {
+            Rejoiner.hold3dRenderForScreenshot(12_000L)
+            if (Rejoiner.loadConfig(c).render3dOff) {
+                runCatching { Thread.sleep(1_800L) }
+            }
 
-        val info = Rejoiner.getLiveDisplayInfo(c)
-        val headerH = info.headerH
-        val origRect = readAppClonerSavedBounds(pkg)
-            ?: findOuterWindowBounds(pkg)
-            ?: Rejoiner.slots[pkg]?.targetBounds
+            val info = Rejoiner.getLiveDisplayInfo(c)
+            val headerH = info.headerH
+            if (findLiveActivityWindowBounds(pkg) == null) {
+                restoreMinimizedCloneIfNeeded(pkg)
+            }
 
-        val alreadyFull = origRect == null || (
-            origRect.width() >= info.landW - 64 &&
-                origRect.height() >= info.landH - info.headerH - info.statusBarH - 64
+            val origRect = readAppClonerSavedBounds(pkg)
+                ?: Rejoiner.slots[pkg]?.targetBounds
+                ?: findOuterWindowBounds(pkg)
+            val preHeaderOverlay = findAppClonerHeaderOverlayRect(pkg, headerH)
+
+            val alreadySingleFull = origRect == null || (
+                origRect.width() >= info.landW - 80 &&
+                    origRect.height() >= info.landH - headerH - info.statusBarH - 80
+                )
+
+            fun encodeMaximizedContent(bmp: Bitmap, hdr: Rect?, blue: Rect?): File? {
+                val topBar = hdr ?: blue
+                val cLeft = (topBar?.left ?: 0).coerceIn(0, (bmp.width * 0.06f).toInt())
+                val cRight = (topBar?.right ?: bmp.width).coerceIn((bmp.width * 0.90f).toInt(), bmp.width)
+                val cTop = (topBar?.bottom ?: (info.statusBarH + headerH)).coerceIn(0, (bmp.height * 0.22f).toInt())
+                val cBottom = if (info.landH in (bmp.height - 108)..bmp.height) info.landH else bmp.height
+                val cw = (cRight - cLeft).coerceAtLeast(1)
+                val ch = (cBottom - cTop).coerceAtLeast(1)
+                val contentBmp = if (cw >= (bmp.width * 0.82f).toInt() && ch >= (bmp.height * 0.68f).toInt()) {
+                    Bitmap.createBitmap(bmp, cLeft, cTop, cw, ch)
+                } else {
+                    bmp
+                }
+                val jpg = encodeDiscordJpeg(c, contentBmp, "clone_full")
+                if (contentBmp !== bmp) contentBmp.recycle()
+                return jpg
+            }
+
+            if (alreadySingleFull) {
+                val rawFile = captureFullScreenRaw(c) ?: return null to "Capture Failed"
+                val bmp = BitmapFactory.decodeFile(rawFile.absolutePath)
+                if (bmp == null) return rawFile to "Full Screen"
+                val blue = detectMaximizedBlueTitleBar(bmp, headerH)
+                val outFile = encodeMaximizedContent(bmp, preHeaderOverlay, blue)
+                bmp.recycle()
+                rawFile.delete()
+                return (outFile ?: return null to "Capture Failed") to "Full Screen"
+            }
+
+            val orig = origRect!!
+            val beforeRaw = captureFullScreenRaw(c)
+            val beforeBmp = beforeRaw?.let { BitmapFactory.decodeFile(it.absolutePath) }
+            beforeRaw?.delete()
+            val screenW = beforeBmp?.width ?: info.landW
+            val screenH = beforeBmp?.height ?: info.landH
+
+            // Helper to restore a currently-maximized clone back to `orig` with LIVE verification!
+            fun restoreMaximizedAndVerify(postHdr: Rect?, blueBar: Rect?, beforeWasTiled: Boolean = true): Boolean {
+                val pts = mutableListOf<Pair<Int, Int>>()
+                fun addPt(rxRaw: Int, ryRaw: Int) {
+                    val rx = rxRaw.coerceIn(40, screenW - max(headerH, 26) - 6)
+                    val ry = ryRaw.coerceIn(10, (screenH / 4).coerceAtLeast(96))
+                    if (pts.none { abs(it.first - rx) <= 6 && abs(it.second - ry) <= 6 }) {
+                        pts.add(rx to ry)
+                    }
+                }
+                // Priority 1: Exact live dumpsys overlay title bar (works regardless of color/DPI/immersive)
+                if (postHdr != null && postHdr.width() >= (screenW * 0.72f).toInt()) {
+                    val bh = postHdr.height().coerceIn(24, 120)
+                    addPt(postHdr.right - (bh * 1.36f).toInt(), postHdr.centerY())
+                }
+                // Priority 2: Exact pixel-measured bright blue maximized title bar on screen!
+                if (blueBar != null) {
+                    val bh = blueBar.height().coerceIn(24, 120)
+                    addPt(blueBar.right - (bh * 1.36f).toInt(), blueBar.centerY())
+                }
+                // Priority 3: Standard statusBarH + headerH/2 and immersive 0 + headerH/2 fallbacks
+                val baseRight = postHdr?.right ?: blueBar?.right ?: screenW
+                val baseBarH = (postHdr?.height() ?: blueBar?.height() ?: headerH).coerceIn(24, 120)
+                addPt(baseRight - (baseBarH * 1.36f).toInt(), info.statusBarH + (headerH * 0.50f).toInt())
+                addPt(baseRight - (baseBarH * 1.36f).toInt(), (headerH * 0.50f).toInt())
+                // Priority 4: Slightly further left inside [1.0..1.8]*barH (safely AWAY from Close X)
+                val bestY = postHdr?.centerY() ?: blueBar?.centerY() ?: (info.statusBarH + (headerH * 0.50f).toInt())
+                addPt(baseRight - (baseBarH * 1.52f).toInt(), bestY)
+                addPt(baseRight - (baseBarH * 1.22f).toInt(), bestY)
+
+                var restoredOk = false
+                for ((idx, pt) in pts.take(4).withIndex()) {
+                    val (rx, ry) = pt
+                    log("[CHECKSTATUS] Restore tap #${idx + 1} on ${pkg.removePrefix("com.roblox.")} @ ($rx,$ry)")
+                    SuShell.exec("input swipe $rx $ry $rx $ry 120")
+                    runCatching { Thread.sleep(620L) }
+
+                    val curHdr = findAppClonerHeaderOverlayRect(pkg, headerH)
+                    if (curHdr != null && curHdr.width() <= orig.width() + 90) {
+                        restoredOk = true
+                        break
+                    }
+                    val verRaw = captureFullScreenRaw(c)
+                    val verBmp = verRaw?.let { BitmapFactory.decodeFile(it.absolutePath) }
+                    verRaw?.delete()
+                    if (verBmp != null) {
+                        val stillBlue = detectMaximizedBlueTitleBar(verBmp, headerH)
+                        val barGone = (blueBar != null && stillBlue == null)
+                        val diffFromBefore = if (beforeBmp != null) {
+                            computeOutsideDiffRatio(beforeBmp, verBmp, orig, headerH)
+                        } else if (beforeWasTiled) 1f else 0f
+                        val screenBackToTiled = if (beforeWasTiled) diffFromBefore < 0.35f else diffFromBefore >= 0.35f
+                        val shrunk = barGone || screenBackToTiled
+                        verBmp.recycle()
+                        if (shrunk) {
+                            restoredOk = true
+                            break
+                        }
+                    }
+                }
+                if (!restoredOk) {
+                    Rejoiner.syncAppClonerBounds(pkg, orig)
+                }
+                log("[CHECKSTATUS] Restored ${pkg.removePrefix("com.roblox.")} back to normal (ok=$restoredOk)")
+                return restoredOk
+            }
+
+            // Self-heal case: if this tiled clone was ALREADY left maximized on screen before this command!
+            val preBlueBar = beforeBmp?.let { detectMaximizedBlueTitleBar(it, headerH) }
+            val preAlreadyMax = preHeaderOverlay != null &&
+                preHeaderOverlay.width() > orig.width() + 100 &&
+                preHeaderOverlay.width() >= (screenW * 0.78f).toInt()
+            if (preAlreadyMax && beforeBmp != null) {
+                log("[CHECKSTATUS] ${pkg.removePrefix("com.roblox.")} was already maximized -> capturing full screen & restoring to normal")
+                val outFile = encodeMaximizedContent(beforeBmp, preHeaderOverlay, preBlueBar)
+                val restoredOk = restoreMaximizedAndVerify(preHeaderOverlay, preBlueBar, beforeWasTiled = false)
+                beforeBmp.recycle()
+                return outFile to if (restoredOk) "Full-Screen (Auto-Restored)" else "Full-Screen"
+            }
+
+            // Locate exact current tiled title bar (prefer live dumpsys overlay over saved XML!)
+            val tiledHeader = if (preHeaderOverlay != null &&
+                preHeaderOverlay.width() in (orig.width() - 90).coerceAtLeast(160)..(orig.width() + 90)
+            ) {
+                preHeaderOverlay
+            } else {
+                Rect(orig.left, (orig.top - headerH).coerceAtLeast(0), orig.right, orig.top)
+            }
+            val tiledBarH = tiledHeader.height().coerceIn(24, 120)
+            val titleY = tiledHeader.centerY().coerceIn(8, screenH - 8)
+            val titleMidX = tiledHeader.centerX().coerceIn(
+                tiledHeader.left + 14,
+                (tiledHeader.right - tiledBarH * 2).coerceAtLeast(tiledHeader.left + 14)
+            )
+            // Exact TouchListenerTop hitbox: Close=[right-1.0*h, right], Maximize=[right-1.8*h, right-1.0*h]
+            val maxX = (tiledHeader.right - (tiledBarH * 1.36f).toInt()).coerceIn(
+                tiledHeader.left + 8,
+                tiledHeader.right - tiledBarH - 4
             )
 
-        if (alreadyFull) {
-            val rawFile = captureFullScreenRaw(c) ?: return null to "Capture Failed"
-            val outFile = if (origRect != null) cropToCloneWindow(c, rawFile, pkg, explicitBounds = origRect) else encodeDiscordJpegFromRaw(c, rawFile)
-            return outFile to "Full Screen"
-        }
-
-        val orig = origRect!!
-        // Exact TouchListenerTop hitbox from Rolbox Delta Global secondary.dex:
-        //   Close button:    [rect.right - 1.0 * headerH, rect.right]
-        //   Maximize button: [rect.right - 1.8 * headerH, rect.right - 1.0 * headerH] -> center = right - 1.40 * headerH
-        val titleY = (orig.top - (headerH * 0.50f).toInt()).coerceIn(6, info.landH - 6)
-        val titleMidX = ((orig.left + orig.right) / 2).coerceIn(orig.left + 12, (orig.right - headerH * 2).coerceAtLeast(orig.left + 12))
-        val maxX = (orig.right - (headerH * 1.40f).toInt()).coerceIn(orig.left + 8, orig.right - headerH - 4)
-
-        log("[CHECKSTATUS] Maximizing ${pkg.removePrefix("com.roblox.")} from [${orig.left},${orig.top},${orig.right},${orig.bottom}] via tap ($maxX,$titleY)")
-        // Focus title bar safely first, then 120ms stationary press on Maximize [□]
-        SuShell.exec("input swipe $titleMidX $titleY $titleMidX $titleY 80")
-        runCatching { Thread.sleep(220L) }
-        SuShell.exec("input swipe $maxX $titleY $maxX $titleY 120")
-        runCatching { Thread.sleep(700L) }
-
-        fun readCurrentBoundsNow(): Rect? = readAppClonerSavedBounds(pkg) ?: findOuterWindowBounds(pkg)
-
-        var maxRect = readCurrentBoundsNow()
-        var didMaximize = maxRect != null && (maxRect.width() > orig.width() + 60 || maxRect.height() > orig.height() + 60)
-        if (!didMaximize) {
+            log("[CHECKSTATUS] Maximizing ${pkg.removePrefix("com.roblox.")} from [${orig.left},${orig.top},${orig.right},${orig.bottom}] via tap ($maxX,$titleY)")
+            SuShell.exec("input swipe $titleMidX $titleY $titleMidX $titleY 80")
+            runCatching { Thread.sleep(220L) }
             SuShell.exec("input swipe $maxX $titleY $maxX $titleY 120")
-            runCatching { Thread.sleep(700L) }
-            maxRect = readCurrentBoundsNow()
-            didMaximize = maxRect != null && (maxRect.width() > orig.width() + 60 || maxRect.height() > orig.height() + 60)
-        }
+            runCatching { Thread.sleep(850L) }
 
-        if (!didMaximize) {
-            log("[CHECKSTATUS] Maximize tap did not expand window -> falling back to window crop")
-            val rawFile = captureFullScreenRaw(c) ?: return null to "Capture Failed"
-            return cropToCloneWindow(c, rawFile, pkg, explicitBounds = orig) to "Window Crop"
-        }
-
-        // Let Roblox redraw 1-2 crisp full-screen frames before capturing
-        runCatching { Thread.sleep(400L) }
-        val rawFile = captureFullScreenRaw(c)
-
-        // Immediately restore the clone back to its exact normal size & position!
-        // When maximized, App Cloner's blue title bar sits directly BELOW the Android status bar
-        // (`y = statusBarH .. statusBarH + headerH`), NOT at `curMax.top - 20 = 6` (which hit the status bar!).
-        val curMax = maxRect!!
-        val restX = (info.landW - (headerH * 1.40f).toInt()).coerceIn(40, info.landW - headerH - 4)
-        val primaryRestY = (info.statusBarH + (headerH * 0.50f).toInt()).coerceIn(18, info.landH - 12)
-        val altRestY1 = (curMax.top - (headerH * 0.50f).toInt()).coerceIn(18, info.landH - 12)
-        val altRestY2 = (primaryRestY + 14).coerceIn(18, info.landH - 12)
-        val restoreCandidates = listOf(primaryRestY, altRestY1, altRestY2).distinct()
-
-        var restoredOk = false
-        for (ry in restoreCandidates) {
-            SuShell.exec("input swipe $restX $ry $restX $ry 120")
-            runCatching { Thread.sleep(500L) }
-            val after = readCurrentBoundsNow()
-            if (after != null && after.width() <= orig.width() + 60 && after.height() <= orig.height() + 60) {
-                restoredOk = true
-                break
+            fun probeMaximized(): MaxProbe {
+                val rf = captureFullScreenRaw(c)
+                val bmp = rf?.let { BitmapFactory.decodeFile(it.absolutePath) }
+                if (bmp == null) {
+                    rf?.delete()
+                    return MaxProbe(null, null, false, null, null)
+                }
+                val postHdr = findAppClonerHeaderOverlayRect(pkg, headerH)
+                val blueBar = detectMaximizedBlueTitleBar(bmp, headerH)
+                val postSaved = readAppClonerSavedBounds(pkg)
+                val hdrExpanded = postHdr != null && (
+                    postHdr.width() > orig.width() + 100 ||
+                        (postHdr.width() >= (bmp.width * 0.78f).toInt() && postHdr.top < orig.top - headerH - 36)
+                    )
+                val blueExpanded = blueBar != null && (
+                    orig.width() < (bmp.width * 0.72f).toInt() ||
+                        blueBar.top < orig.top - headerH - 36
+                    )
+                val diffOut = if (beforeBmp != null) computeOutsideDiffRatio(beforeBmp, bmp, orig, headerH) else 0f
+                val savedExpanded = postSaved != null &&
+                    (postSaved.width() > orig.width() + 80 || postSaved.height() > orig.height() + 80)
+                val isMax = hdrExpanded || blueExpanded || diffOut >= 0.38f || savedExpanded
+                log("[CHECKSTATUS] MaxVerify ${pkg.removePrefix("com.roblox.")}: max=$isMax (hdr=$hdrExpanded blue=$blueExpanded diff=${(diffOut * 100).toInt()}% xml=$savedExpanded)")
+                return MaxProbe(rf, bmp, isMax, postHdr, blueBar)
             }
-        }
-        // Always ensure saved App Cloner bounds match exact normal tile
-        if (!restoredOk) {
-            Rejoiner.syncAppClonerBounds(pkg, orig)
-        }
-        log("[CHECKSTATUS] Restored ${pkg.removePrefix("com.roblox.")} back to normal size & position (ok=$restoredOk)")
 
-        if (rawFile == null) return null to "Capture Failed"
-        val outFile = cropToCloneWindow(c, rawFile, pkg, explicitBounds = curMax)
-        return outFile to "Full-Screen (Auto-Maximized & Restored)"
+            var probe = probeMaximized()
+            if (!probe.didMaximize) {
+                probe.bmp?.recycle()
+                probe.rawFile?.delete()
+                SuShell.exec("input swipe $maxX $titleY $maxX $titleY 120")
+                runCatching { Thread.sleep(850L) }
+                probe = probeMaximized()
+            }
+
+            if (!probe.didMaximize || probe.bmp == null) {
+                log("[CHECKSTATUS] Maximize tap genuinely did not expand window -> falling back to window crop")
+                beforeBmp?.recycle()
+                probe.bmp?.recycle()
+                val rawForCrop = probe.rawFile ?: captureFullScreenRaw(c) ?: return null to "Capture Failed"
+                return cropToCloneWindow(c, rawForCrop, pkg, explicitBounds = orig) to "Window Crop"
+            }
+
+            // Encode the FULL maximized clone view (NEVER crop back to the old small `orig` quadrant!)
+            val outFile = encodeMaximizedContent(probe.bmp, probe.postHdr, probe.blueBar)
+            probe.bmp.recycle()
+            probe.rawFile?.delete()
+
+            // Immediately restore the clone back to its exact normal tiled size & position!
+            val restoredOk = restoreMaximizedAndVerify(probe.postHdr, probe.blueBar)
+            beforeBmp?.recycle()
+
+            if (outFile == null) return null to "Capture Failed"
+            return outFile to if (restoredOk) "Full-Screen (Auto-Maximized & Restored)" else "Full-Screen (Auto-Maximized)"
+        } finally {
+            screenshotInProgress = false
+        }
     }
 
     private fun encodeDiscordJpegFromRaw(c: Context, rawFile: File): File {
