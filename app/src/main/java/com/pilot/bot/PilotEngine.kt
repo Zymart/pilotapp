@@ -462,7 +462,7 @@ object AppUpdater {
 }
 
 object PilotCore {
-    const val APP_VERSION = "v2.2.3"
+    const val APP_VERSION = "v2.2.4"
     const val DEFAULT_DELTA_PING_ROLE = "1381256734403854436"
     const val DEFAULT_HUB_URL = "http://fi6.bot-hosting.cloud:25086"
     const val DEFAULT_HUB_SECRET = "pilot-hub-2026"
@@ -679,7 +679,7 @@ object PilotCore {
               pid=${'$'}(pidof com.pilot.bot 2>/dev/null)
               if [ -z "${'$'}pid" ]; then
                 am start-foreground-service -n com.pilot.bot/.PilotService >/dev/null 2>&1 || am startservice -n com.pilot.bot/.PilotService >/dev/null 2>&1
-                sleep 10
+                sleep 15
                 continue
               fi
 
@@ -687,17 +687,12 @@ object PilotCore {
                 echo -1000 > /proc/${'$'}p/oom_score_adj 2>/dev/null
               done
 
-              # Protect ALL live Roblox clones from Android 10 lmkd OOM kills when sibling clones launch!
-              for f in /proc/[0-9]*/cmdline; do
-                pkg=${'$'}(tr '\0' '\n' < "${'$'}f" 2>/dev/null | head -n 1)
-                case "${'$'}pkg" in com.roblox.clie*)
-                  rdir=${'$'}{f%/cmdline}
-                  echo -800 > "${'$'}rdir/oom_score_adj" 2>/dev/null
-                  ;;
-                esac
+              # Zero-fork OOM protection via single pidof (replaces old 500-fork /proc/*/cmdline loop!)
+              for rp in ${'$'}(pidof com.roblox.clienv com.roblox.clienw com.roblox.clienx com.roblox.clieny com.roblox.clienz com.roblox.client 2>/dev/null); do
+                echo -800 > "/proc/${'$'}rp/oom_score_adj" 2>/dev/null
               done
 
-              sleep 3
+              sleep 15
             done
         """.trimIndent()
         val local = File(c.cacheDir, "pilot_watchdog.sh")
@@ -2329,26 +2324,24 @@ class PilotService : Service() {
 
         syncExec.scheduleAtFixedRate({
             PilotCore.touchHeartbeat()
-        }, 1, 2, TimeUnit.SECONDS)
+        }, 2, 10, TimeUnit.SECONDS)
 
         // 24/7 Liveness Self-Healer: if Rejoiner's watchdog or launch executor ever stalls >90s,
         // automatically resets hung SuShell / wedged threads and resumes monitoring seamlessly!
         syncExec.scheduleAtFixedRate({
             runCatching { Rejoiner.checkAndHealLiveness(this) }
-        }, 30, 30, TimeUnit.SECONDS)
+        }, 45, 45, TimeUnit.SECONDS)
 
-        // Passive Delta key link watcher (catches manual staff/user Receive Key clicks; skips automatically when keyed!)
+        // Passive Delta key link watcher (ultra-light 15s single-command check; catches manual staff Receive Key!)
         syncExec.scheduleAtFixedRate({
             runCatching { DeltaKeyWatcher.checkPassiveDeltaLink(this) }
-        }, 6, 6, TimeUnit.SECONDS)
+        }, 12, 15, TimeUnit.SECONDS)
 
         var last: List<AccInfo>? = null
-        var syncCounter = 0
         syncExec.scheduleAtFixedRate({
             if (Rejoiner.isLaunching() || DeltaKeyWatcher.isFetching()) return@scheduleAtFixedRate
-            syncCounter++
-            // Light 60s disk sync while Rejoiner is active (prevents I/O contention with 4 live Roblox clones!)
-            val useFast = Rejoiner.isRunning() && (syncCounter % 6 != 0)
+            // Fast 90s local disk sync while Rejoiner is active (zero HTTP/I/O lag on live Roblox clones!)
+            val useFast = Rejoiner.isRunning()
             val cur = PilotCore.scanRbx(this, fastCheck = useFast)
             if (cur != last) {
                 last = cur
@@ -2359,7 +2352,7 @@ class PilotService : Service() {
                     runCatching { hub?.sendHelloOrPing("ping") }
                 }
             }
-        }, 12, 60, TimeUnit.SECONDS)
+        }, 15, 90, TimeUnit.SECONDS)
 
         syncExec.scheduleAtFixedRate({
             AppUpdater.checkAndInstall(this, force = false)

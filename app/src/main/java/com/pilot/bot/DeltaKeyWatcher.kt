@@ -524,13 +524,34 @@ object DeltaKeyWatcher {
     fun checkPassiveDeltaLink(ctx: Context) {
         if (fetching.get()) return
         val now = System.currentTimeMillis()
-        // NEVER skip on isKeyTimerActive / lastAnyBridgePingMs — if user or staff manually taps
-        // Receive Key at ANY time (even when a stale timer was set), we MUST capture & send the link!
-        if ((now - lastPassiveCheckMs) < 5_000L) return
+        // Ultra-light 14s check: ONE single shell call (~15ms) unless clipboard actually changed or a browser spawned!
+        if ((now - lastPassiveCheckMs) < 14_000L) return
         lastPassiveCheckMs = now
         val appCtx = ctx.applicationContext
 
-        // 1. Direct root clipboard read (zero UI, catches immediately if ROM allows)
+        val probe = SuShell.exec(
+            "echo '===CLIP==='; " +
+                "dumpsys clipboard 2>/dev/null | grep -iE 'primary|ClipData|ClipDescription|com\\.roblox|mPrimaryClip|label=|http' | head -n 14; " +
+                "echo '===BRW==='; " +
+                "pidof com.android.chrome com.android.browser org.chromium.webview_shell 2>/dev/null; " +
+                "echo '===END==='",
+            timeoutMs = 5_000L
+        )
+        if (!probe.contains("===CLIP===")) return
+        val clipSig = probe.substringAfter("===CLIP===", "").substringBefore("===BRW===").trim()
+        val brwPids = probe.substringAfter("===BRW===", "").substringBefore("===END===").trim()
+
+        val clipChanged = clipSig.isNotEmpty() && clipSig != lastClipboardDumpSig
+        val isFirstScan = lastClipboardDumpSig.isEmpty()
+        if (clipSig.isNotEmpty()) lastClipboardDumpSig = clipSig
+        val browserRunning = brwPids.isNotEmpty()
+
+        // Fast idle exit (~15ms total, 0 logcat / 0 dumpsys window!) when clipboard didn't change and no browser is open
+        if (!clipChanged && !browserRunning && !(isFirstScan && clipSig.contains("com.roblox.", ignoreCase = true))) {
+            return
+        }
+
+        // 1. Direct root clipboard read (catches immediately if ROM allows)
         val clip = readClipboardViaRoot().trim()
         if (isDeltaPortalUrl(clip) && !isRecentlyHandledClip(clip)) {
             detectedPortalUrl = clip
@@ -540,22 +561,13 @@ object DeltaKeyWatcher {
             return
         }
 
-        // 2. Check `dumpsys clipboard` metadata change + `logcat` (last 150 lines) + foreground browser
-        // (On Android 10, `dumpsys clipboard` shows when a clone wrote to clipboard without revealing text,
-        // `logcat` shows Delta/Chrome portal intents, and Chrome popping in front is a 100% Receive Key signal!)
-        val clipSig = SuShell.exec(
-            "dumpsys clipboard 2>/dev/null | grep -iE 'primary|ClipData|ClipDescription|com\\.roblox|mPrimaryClip|label=|http' | head -n 14"
-        ).trim()
-        val clipChanged = clipSig.isNotEmpty() && clipSig != lastClipboardDumpSig
-        val isFirstScan = lastClipboardDumpSig.isEmpty()
-        if (clipSig.isNotEmpty()) lastClipboardDumpSig = clipSig
-
+        // 2. Check recent logcat ONLY when clipboard changed or a browser is actually running
         val logRecent = SuShell.exec(
             "logcat -d -t 150 -s ActivityTaskManager:I ActivityManager:I 2>/dev/null | " +
-                "grep -iE 'platorelay|platoboost|plato\\.gg|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar|keyrblx|rekonise|linkunlocker' | tail -n 3"
+                "grep -iE 'platorelay|platoboost|plato\\.gg|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|bstlar|keyrblx|rekonise|linkunlocker' | tail -n 3",
+            timeoutMs = 5_000L
         ).trim()
 
-        // Full unredacted URL directly in logcat?
         val fullLogUrl = Regex("""https?://[^ }"'\s]+(platorelay|platoboost|plato\.gg|deltaexploit|lootlabs|loot-link|lootdest|linkvertise|work\.ink|bstlar|keyrblx|rekonise|linkunlocker)[^ }"'\s]*""")
             .find(logRecent)?.value.orEmpty().trim()
         if (isDeltaPortalUrl(fullLogUrl) && !isRecentlyHandledClip(fullLogUrl)) {
@@ -567,16 +579,11 @@ object DeltaKeyWatcher {
             return
         }
 
-        val fgPkg = getFocusedPackage()
-        val browserPoppedUp = fgPkg == "com.android.chrome" ||
-            fgPkg == "com.android.browser" ||
-            fgPkg == "org.chromium.webview_shell"
+        val browserPoppedUp = if (browserRunning) {
+            val fgPkg = getFocusedPackage()
+            fgPkg == "com.android.chrome" || fgPkg == "com.android.browser" || fgPkg == "org.chromium.webview_shell"
+        } else false
 
-        // Trigger 60ms invisible ClipboardPeekActivity whenever:
-        //  - Clipboard metadata changed (user/staff just tapped Receive Key and Delta copied the link!), OR
-        //  - Logcat saw a Delta portal intent (even if Android 10 redacted it with `...`!), OR
-        //  - Chrome/Browser just popped up on top of Roblox (Delta opened the browser after Receive Key!), OR
-        //  - First scan and dumpsys clipboard mentions a Roblox clone wrote the current clip!
         val shouldPeek = (clipChanged && !isFirstScan) ||
             logRecent.isNotEmpty() ||
             browserPoppedUp ||

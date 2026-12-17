@@ -120,12 +120,17 @@ class MainActivity : Activity() {
 
     private val refreshTick = object : Runnable {
         override fun run() {
+            val rjActive = Rejoiner.isRunning()
+            // Never burn GPU rendering animated aurora shaders underneath 4 live Roblox clones!
+            if (rjActive) {
+                flowClock.stop()
+            }
             runCatching {
                 PilotCore.touchHeartbeat()
                 syncPowerButton()
                 refreshTelemetry()
             }
-            uiHandler.postDelayed(this, 650L)
+            uiHandler.postDelayed(this, if (rjActive) 2500L else 1200L)
         }
     }
 
@@ -490,6 +495,16 @@ class MainActivity : Activity() {
         runCatching {
             val tok = PilotCore.getToken(this)
             if (tok.length >= 30 && !PilotCore.isRunning) PilotCore.startService(this)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (safeMode) return
+        if (!hasFocus || Rejoiner.isRunning()) {
+            flowClock.stop()
+        } else if (!isOnboardingActive) {
+            flowClock.start()
         }
     }
 
